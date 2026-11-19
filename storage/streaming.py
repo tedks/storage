@@ -211,6 +211,7 @@ class PrefetchSession:
     prefetch_complete: bool = False
     finalized: bool = False
     stop_requested: bool = False
+    cache_full: bool = False
     error: Optional[Exception] = None
     background_cursor: int = 0
     background_wrapped: bool = False
@@ -266,10 +267,6 @@ class PrefetchSession:
     # Demand access can arrive before the index row exists. Carry the last
     # timestamp into the new row even if the pending index batch has flushed.
     last_access: float = 0.0
-    # Bytes charged to the cache (CacheManager.hold_unlinked_bytes) while
-    # this session is replaced with readers still on its unlinked partial;
-    # released when its descriptor closes.
-    unlinked_charge: int = 0
 
     def __post_init__(self):
         self.lock = threading.RLock()
@@ -716,7 +713,6 @@ class StreamingReadManager:
         # Whole-file fills (CacheManager.cache_file_result) can make room by
         # stopping readerless retained fills, which the cache's own eviction
         # cannot touch: they have no index row.
-        self.cache_manager.reclaim_space = self._reclaim_retained_space_for_cache
 
     def init(self):
         if self._mountpoint_unavailable is not None:
@@ -1218,26 +1214,24 @@ class StreamingReadManager:
         with self._streaming_stats_lock:
             self._streaming_stats[key] = self._streaming_stats.get(key, 0) + value
 
-    def _write_session_bytes(self, session: PrefetchSession, offset: int, data: bytes):
-        if not data:
-            return
-
+    def _write_session_bytes(self, session: PrefetchSession, offset: int, data: bytes) -> bool:
         with session.io_lock:
-            remaining = memoryview(data)
-            if hasattr(os, "pwrite"):
-                while remaining:
-                    written = os.pwrite(session.io_fd, remaining, offset)
-                    if written <= 0:
-                        raise OSError(errno.EIO, "partial cache write made no progress")
-                    remaining = remaining[written:]
-                    offset += written
-            else:
-                os.lseek(session.io_fd, offset, os.SEEK_SET)
-                while remaining:
-                    written = os.write(session.io_fd, remaining)
-                    if written <= 0:
-                        raise OSError(errno.EIO, "partial cache write made no progress")
-                    remaining = remaining[written:]
+            if session.stop_requested or session.io_fd < 0:
+                return False
+            try:
+                cached = self.cache_manager.write_streaming_chunk(session.io_fd, offset, data)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                cached = False
+            with session.lock:
+                session.cache_full = not cached
+                if cached:
+                    self._add_available_range(session.available_ranges, offset, offset + len(data))
+                    if self._is_range_available(session.available_ranges, 0, session.file_size):
+                        session.prefetch_complete = True
+                session.condition.notify_all()
+            return cached
 
     def _read_member_range(self, session: PrefetchSession, start: int, end: int):
         """The member's bytes for [start, end): (chunks, fetched end), or None if stopped.
@@ -1272,27 +1266,24 @@ class StreamingReadManager:
         return chunks, cursor
 
     def _store_member_range(self, session: PrefetchSession, start: int, chunks, fetched_end: int,
-                            source: str) -> int:
-        """Write bytes read by _read_member_range to the partial; return their end.
-
-        Returns start, writing nothing, for an empty read or a session
-        stopped since the read.
-        """
+                            source: str) -> Tuple[int, List[Tuple[int, bytes]]]:
+        """Cache fetched bytes after returning the member lease, or serve them transiently."""
         if fetched_end == start or session.stop_requested:
-            return start
-        for chunk_offset, chunk_data in chunks:
-            self._write_session_bytes(session, chunk_offset, chunk_data)
+            return start, []
 
-        with session.lock:
-            self._add_available_range(session.available_ranges, start, fetched_end)
-            if self._is_range_available(session.available_ranges, 0, session.file_size):
-                session.prefetch_complete = True
-            session.condition.notify_all()
+        transient: List[Tuple[int, bytes]] = []
+        stored_end = fetched_end
+        for offset, data in chunks:
+            if not self._write_session_bytes(session, offset, data):
+                if source == "background":
+                    stored_end = offset
+                    break
+                transient.append((offset, data))
 
         self._record_streaming_stat(f"{source}_fetches", 1)
         self._record_streaming_stat(f"{source}_remote_bytes", fetched_end - start)
         self._update_streaming_state_xattr(session, "prefetching")
-        return fetched_end
+        return stored_end, transient
 
     def _fetch_range_into_session(
         self,
@@ -1300,10 +1291,10 @@ class StreamingReadManager:
         start: int,
         end: int,
         source: str,
-    ) -> int:
+    ) -> Tuple[int, List[Tuple[int, bytes]]]:
         read = self._read_member_range(session, start, end)
         if read is None:
-            return start
+            return start, []
         chunks, fetched_end = read
         return self._store_member_range(session, start, chunks, fetched_end, source)
 
@@ -1418,11 +1409,14 @@ class StreamingReadManager:
             covered = StreamingReadManager._covered_ranges(session)
         return StreamingReadManager._first_missing_range(covered, start, end)
 
-    def _ensure_streaming_range(self, session: PrefetchSession, start: int, end: int):
+    def _ensure_streaming_range(
+        self, session: PrefetchSession, start: int, end: int,
+    ) -> List[Tuple[int, bytes]]:
         if start >= end:
-            return
+            return []
 
         recorded = False
+        transient: List[Tuple[int, bytes]] = []
         while True:
             with session.lock:
                 if not recorded:
@@ -1433,9 +1427,12 @@ class StreamingReadManager:
                     recorded = True
                 session.has_foreground_read = True
 
-                if self._is_range_available(session.available_ranges, start, end):
+                available = session.available_ranges
+                if transient:
+                    available = sorted(available + [(pos, pos + len(data)) for pos, data in transient])
+                if self._first_missing_range(available, start, end) is None:
                     self._schedule_background(session)
-                    return
+                    return transient
 
                 if session.stop_requested:
                     raise FuseOSError(errno.EINTR)
@@ -1444,14 +1441,14 @@ class StreamingReadManager:
 
                 # Only what the reader asked for: not rounded up to a chunk,
                 # which is what made a 4 KiB sniff cost a whole chunk.
-                covered = self._covered_ranges(session)
+                covered = sorted(available + session.in_flight_ranges)
                 fetch = self._first_unclaimed_missing_range(session, start, end, covered)
                 if fetch is None:
                     # The rest is in flight; its fetch notifies when done.
                     self._schedule_background(session)
                     session.condition.wait(timeout=0.05)
                     continue
-                if len(session.available_ranges) > STREAMING_MAX_FOREGROUND_FRAGMENTS:
+                if not transient and len(session.available_ranges) > STREAMING_MAX_FOREGROUND_FRAGMENTS:
                     # The missing run around the read, out to its chunk.
                     chunk_start = (fetch[0] // session.chunk_size) * session.chunk_size
                     chunk_end = min(chunk_start + session.chunk_size, session.file_size)
@@ -1464,12 +1461,13 @@ class StreamingReadManager:
                 self._schedule_background(session)
 
             try:
-                _ = self._fetch_range_into_session(
+                _, uncached = self._fetch_range_into_session(
                     session,
                     fetch[0],
                     fetch[1],
                     source="foreground",
                 )
+                transient.extend(uncached)
             except Exception as exc:
                 self.logger.warning("streaming foreground range failed errno=%d", streaming_errno(exc))
                 with session.lock:
@@ -1497,17 +1495,14 @@ class StreamingReadManager:
             with session.lock:
                 io_fd = session.io_fd
                 session.io_fd = -1
-                charge = session.unlinked_charge
-                session.unlinked_charge = 0
 
         if io_fd >= 0:
             try:
-                os.close(io_fd)
+                # Releases the partial's block charge if it is unlinked.
+                self.cache_manager.close_streaming_fd(io_fd)
             except OSError:
                 pass
             self._count_session_descriptor(-1)
-        if charge:
-            self.cache_manager.release_unlinked_bytes(charge)
 
     def open_session_inode(self, session: PrefetchSession, flags: int) -> int:
         """Open the session's own file for a reader that holds a ref on it.
@@ -1601,16 +1596,8 @@ class StreamingReadManager:
         short of finalizing; destroy refuses every open from its start, so
         no successor owns the path and the unlink is still ours.
 
-        The cache size is marked stale here too, not only by the callers
-        after the lock: space reclaim (_reclaim_retained_space) measures the
-        deficit after a scan under this lock, and must see a partial
-        unlinked before it as freed. The mark takes no cache lock (see
-        CacheManager.mark_cache_size_dirty), so this lock never waits on a
-        rescan or an eviction.
-
-        For a replaced session, the old reader pins the unlinked inode
-        and its bytes are already reserved. A fresh scan avoids charging
-        both the old name and the reservation on the replacement's open.
+        Mark the scan stale for a removed name. A held inode remains
+        charged through its descriptor, including after replacement.
         """
         if self.prefetch_sessions.get(session.canonical_path) is session:
             self.prefetch_sessions.pop(session.canonical_path, None)
@@ -1747,7 +1734,7 @@ class StreamingReadManager:
         try:
             if io_fd >= 0:
                 with session.io_lock:
-                    os.ftruncate(io_fd, contiguous_bytes)
+                    self.cache_manager.truncate_streaming_fd(io_fd, contiguous_bytes)
                     # A full fetch that loses the install race to this
                     # prefix must not index it (StorageFS._ensure_file_in_cache);
                     # an unmarked prefix is not kept.
@@ -1940,7 +1927,7 @@ class StreamingReadManager:
 
         if metadata is not None:
             self._replay_session_access(session)
-        self.cache_manager.mark_cache_size_dirty()
+        self.cache_manager.publish_streaming_fd(io_fd)
 
         with session.lock:
             session.prefetch_complete = True
@@ -2037,7 +2024,7 @@ class StreamingReadManager:
 
     def _next_background_fetch(self, session: PrefetchSession):
         """Return a missing span and its wrap flag. Caller holds session.lock."""
-        if self._download_terminal(session) or not session.read_ahead_started:
+        if self._download_terminal(session) or session.cache_full or not session.read_ahead_started:
             return None
         wrapped = session.background_wrapped
         if not session.readers_consumed:
@@ -2084,10 +2071,11 @@ class StreamingReadManager:
         """Write a background read to the partial; the caller still holds its claim."""
         if read is None:
             return
-        fetched_end = self._store_member_range(session, fetch[0], *read, source="background")
+        fetched_end, _ = self._store_member_range(session, fetch[0], *read, source="background")
         with session.lock:
-            session.background_cursor = max(fetched_end, fetch[0] + 1)
-            session.background_wrapped = wrapped
+            if fetched_end > fetch[0]:
+                session.background_cursor = fetched_end
+                session.background_wrapped = wrapped
 
     def _run_download_turn(self, session: PrefetchSession, inline: bool = False):
         """One turn: a chunk, or the publication of a terminal session.
@@ -2176,6 +2164,12 @@ class StreamingReadManager:
             finally:
                 for fetch_range, _, _ in done:
                     self._release_claim(session, fetch_range)
+
+            with self.prefetch_sessions_lock, session.lock:
+                if session.cache_full and session.refcount == 0 and not self._download_terminal(session):
+                    # The running turn owns the descriptor until its cleanup below.
+                    idle = self._stop_background_locked(session)
+                    assert not idle, "a session stopped from its own turn cannot be idle"
 
         with session.lock:
             if not self._download_terminal(session):
@@ -2437,12 +2431,10 @@ class StreamingReadManager:
                 raise _CleanupPending(session)
             if session.error is not None and not session.prefetch_complete:
                 if self._claim_detach(session):
-                    if session.io_fd >= 0 and session.unlinked_charge == 0:
-                        # Its readers keep the partial's blocks once it is
-                        # unlinked. Charged first: a cache scan after the
-                        # unlink no longer sees the file.
-                        session.unlinked_charge = session.file_size
-                        self.cache_manager.hold_unlinked_bytes(session.file_size)
+                    # Its readers keep the partial's blocks once it is
+                    # unlinked. They stay charged through the session's
+                    # descriptor (CacheManager tracks it from its first
+                    # grant), which closes at the last release.
                     self._unregister_and_unlink(session)
                 self._record_streaming_stat("streaming_failed_sessions_replaced")
                 self.logger.info(
@@ -2485,96 +2477,6 @@ class StreamingReadManager:
                 elif not self._download_terminal(session):
                     retained += 1
         return active, retained
-
-    @staticmethod
-    def _downloaded_bytes(session: PrefetchSession) -> int:
-        """Bytes the session holds. Caller holds session.lock."""
-        return sum(end - start for start, end in session.available_ranges)
-
-    @staticmethod
-    def _retained(session: PrefetchSession) -> bool:
-        """A readerless fill still fetching. Caller holds session.lock."""
-        return session.refcount == 0 and not StreamingReadManager._download_terminal(session)
-
-    def _reclaim_retained_space_for_cache(self, file_size: int) -> bool:
-        """CacheManager.reclaim_space: room for a whole-file fill.
-
-        Called by cache_file_result without the cache lock held, after its
-        eviction fell short. It takes the registry and session locks, then
-        (cancelling) the cache lock briefly, the order every streaming path
-        uses. True means it stopped enough fills, or space was already
-        there: the caller asks the cache again.
-        """
-        return self._reclaim_retained_space(file_size)
-
-    def _reclaim_retained_space(self, file_size: int) -> bool:
-        """Make space for a reader or a whole-file fill by stopping retained fills.
-
-        Fills are stopped fewest bytes first. The deficit is measured before the registry
-        lock, so space can come free while the candidates are chosen (a
-        cancellation, a finalize, an eviction). A selection whose fills fall
-        short measures again: True if the space is there now, another
-        selection against the new deficit if it shrank, False if it did
-        not (see the loop for why this ends). A stop unlinks its partial
-        under the registry lock and marks the cache size stale
-        there (_unregister_and_unlink), so that measurement counts it. The
-        measurement is not taken under the registry lock because a stale
-        size means a scan of the whole cache. A deficit that shrank this
-        way can still stop more fills than needed.
-        """
-        missing = self.cache_manager.get_free_space_needed(file_size)
-        if missing == 0:
-            return True
-
-        # Bounded by progress, not by a count: every pass that goes round
-        # again found the deficit strictly smaller than the pass before, and
-        # a deficit is a whole number of bytes, at least 1 while short, so
-        # there are finitely many passes. In practice far fewer: space comes
-        # free from a finite set of sources (the finitely many retained
-        # fills and other cache files), and a pass that sees no new space
-        # returns False.
-        while True:
-            cancelled = []
-            with self.prefetch_sessions_lock:
-                if self._destroying:
-                    return False
-                candidates = []
-                for session in self.prefetch_sessions.values():
-                    with session.lock:
-                        if self._retained(session):
-                            candidates.append((self._downloaded_bytes(session), session))
-                candidates = [session for _, session in sorted(candidates, key=lambda entry: entry[0])]
-                short = sum(session.file_size for session in candidates) < missing
-                if not short:
-                    for session in candidates:
-                        with session.lock:
-                            if self._retained(session):
-                                idle, _ = self._stop_background_locked(session)
-                                cancelled.append((session, idle))
-                                missing -= session.file_size
-                                if missing <= 0:
-                                    break
-            if not short:
-                break
-            # After the lock: a stale size means a scan of the cache.
-            now = self.cache_manager.get_free_space_needed(file_size)
-            if now == 0:
-                return True
-            if now >= missing or not candidates:
-                # With no retained fill left to stop, another pass could
-                # only rescan the cache while unrelated activity (a dirty
-                # file truncated in steps) shrinks the deficit: one
-                # remeasurement catches space freed meanwhile, then stop.
-                return False
-            # Space came free meanwhile but not enough: the fills that
-            # could not cover the old deficit may cover this one.
-            missing = now
-        for session, idle in cancelled:
-            self._record_streaming_stat("streaming_retained_space_cancellations")
-            self._complete_cancellation(session, idle)
-        # A candidate may have finished while we chose what to cancel.
-        # Retry the cache admission, which accounts for the new final file.
-        return True
 
     def _create_or_attach_prefetch_session(
         self,
@@ -2682,30 +2584,11 @@ class StreamingReadManager:
         io_fd = -1
         try:
             final_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            for attempt in range(2):
-                with self.cache_manager.admit_streaming_partial(file_size) as admitted:
-                    if admitted:
-                        io_fd = os.open(str(staging_path), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
-                        self._count_session_descriptor(1)
-                        os.ftruncate(io_fd, file_size)
-                        # Charged by reservation, not by name, until it is
-                        # registered or discarded (released below).
-                        reservation = self.cache_manager.reserve_new_file(file_size, os.fstat(io_fd))
-                        break
-                # No room for a partial of our own. A concurrent open of the
-                # same file may have registered one since the lookup above
-                # (its partial is what filled the budget): join it. Not
-                # reachable through StorageFS.open (see the docstring).
-                with self.prefetch_sessions_lock:
-                    existing = None if self._destroying else self.prefetch_sessions.get(canonical_path)
-                    attached = self._attach(existing) if existing is not None else None
-                if attached is not None:
-                    return attached
-                if attempt or not self._reclaim_retained_space(file_size):
-                    # A concurrent cache winner needs no additional space.
-                    if os.path.lexists(final_cache_path):
-                        return self._final_path_outcome(canonical_path, final_cache_path)
-                    raise OSError(errno.ENOSPC, "streaming cache budget exhausted")
+            io_fd = os.open(str(staging_path), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+            self._count_session_descriptor(1)
+            # Sparse: nothing is charged until fetched bytes need blocks
+            # (CacheManager.write_streaming_chunk).
+            os.ftruncate(io_fd, file_size)
         except BaseException as exc:
             # Until the session owns it, the staging file is ours to remove,
             # whatever was raised (OverflowError from ftruncate, say).
@@ -2729,10 +2612,7 @@ class StreamingReadManager:
                 member_stat=member_stat,
             )
         except BaseException as exc:
-            try:
-                self._discard_staging_file(io_fd, staging_path)
-            finally:
-                self.cache_manager.release_new_file(reservation)
+            self._discard_staging_file(io_fd, staging_path)
             if isinstance(exc, MemoryError):
                 self.report_open_error("cache_prepare", exc)
                 raise OSError(errno.ENOMEM, "streaming session allocation failed") from exc
@@ -2742,6 +2622,7 @@ class StreamingReadManager:
         # file) is this open's: every way out below that does not register
         # it discards it, whatever was raised.
         registered = False
+        replaced_orphan = False
         try:
             with self.prefetch_sessions_lock:
                 if self._destroying:
@@ -2758,6 +2639,7 @@ class StreamingReadManager:
                 # No registered session owns the name. An orphan left by an
                 # earlier unlink failure can be replaced safely here.
                 try:
+                    replaced_orphan = os.path.lexists(partial_cache_path)
                     os.replace(staging_path, partial_cache_path)
                 except OSError as exc:
                     self.report_open_error("cache_register", exc)
@@ -2766,17 +2648,15 @@ class StreamingReadManager:
                 self.prefetch_sessions[canonical_path] = session
                 registered = True
         finally:
-            # Keep the reservation through discard or rename, then let
-            # scans count the named partial. The registry lock is released.
-            try:
-                if not registered:
-                    self._discard_unregistered_prefetch_session(session)
-            finally:
-                self.cache_manager.release_new_file(reservation)
+            if not registered:
+                self._discard_unregistered_prefetch_session(session)
 
         # Registered: the caller owns the ref, and bookkeeping does not fail the open.
         try:
-            self.cache_manager.mark_cache_size_dirty()
+            # A new sparse partial holds no blocks; only an orphan it
+            # replaced changes what the tree holds.
+            if replaced_orphan:
+                self.cache_manager.mark_cache_size_dirty()
             self._record_streaming_stat("streaming_sessions_started", 1)
             self.logger.info(
                 "streaming session started for %s via backend %s (size=%d, chunk=%d)",
@@ -2805,7 +2685,8 @@ class StreamingReadManager:
             and not session.finalized
             and not session.prefetch_complete
             and session.error is None
-            and (not session.readers_consumed or self._retained_descriptors_low(session))
+            and (session.cache_full or not session.readers_consumed
+                 or self._retained_descriptors_low(session))
         )
 
     def _retained_descriptors_low(self, session: PrefetchSession) -> bool:

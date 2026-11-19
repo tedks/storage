@@ -282,6 +282,11 @@ class StateManager:
                 UPDATE files SET cache_absent = 0 WHERE rowid = NEW.rowid;
             END
         ''')
+        self.conn.execute('''
+            CREATE INDEX IF NOT EXISTS idx_clean_cache_access
+            ON files(sync_status, last_access, virtual_path)
+            WHERE link_target IS NULL AND size > 0 AND cache_absent = 0
+        ''')
         self.conn.commit()
 
     def _flush_access_updates(self, force: bool = False):
@@ -1079,14 +1084,14 @@ class StateManager:
         LIMIT 1
     '''
 
-    def iter_lru_paths(self, *, recomputable: bool = False) -> Iterator[str]:
+    def iter_lru_paths(self, *, recomputable: Optional[bool] = False) -> Iterator[str]:
         """Walk candidate paths in access order."""
         for candidate in self.iter_lru_candidates(recomputable=recomputable):
             if candidate is not None:
                 yield candidate[0]
 
     def iter_lru_candidates(
-        self, *, recomputable: bool = False,
+        self, *, recomputable: Optional[bool] = False,
     ) -> Iterator[Optional[Tuple[str, float]]]:
         """Walk CLEAN regular-file candidates as (path, selected access time).
 
@@ -1117,18 +1122,21 @@ class StateManager:
             bound = self._access_high_water
         self._flush_access_updates(force=True)
         cursor: Tuple[float, str] = (float('-inf'), '')
+        kind = (int(recomputable),) if recomputable is not None else ()
+        page_sql = self._LRU_PAGE_SQL if kind else self._LRU_PAGE_SQL.replace(' AND recomputable = ?', '')
+        newer_sql = self._LRU_NEWER_SQL if kind else self._LRU_NEWER_SQL.replace(' AND recomputable = ?', '')
         while True:
             with self._db_lock:
-                rows = self.conn.execute(self._LRU_PAGE_SQL, (
-                    SyncStatus.CLEAN.value, int(recomputable), cursor[0], cursor[1],
+                rows = self.conn.execute(page_sql, (
+                    SyncStatus.CLEAN.value, *kind, cursor[0], cursor[1],
                     bound, self.WRITE_BATCH_SIZE,
                 )).fetchall()
             for row in rows:
                 yield row['virtual_path'], row['last_access']
             if len(rows) < self.WRITE_BATCH_SIZE:
                 with self._db_lock:
-                    newer = self.conn.execute(self._LRU_NEWER_SQL, (
-                        SyncStatus.CLEAN.value, int(recomputable), bound,
+                    newer = self.conn.execute(newer_sql, (
+                        SyncStatus.CLEAN.value, *kind, bound,
                     )).fetchone()
                 if newer is not None:
                     yield None
