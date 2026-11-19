@@ -505,8 +505,7 @@ def test_profile_selection_and_atomic_set_request(cache, explicit_config, monkey
         assert result.exit_code == 0, result.output
         assert json.loads(result.output)["ok"] is True
 
-        result = runner.invoke(main, options + ["set", "--max-streaming-sessions", "3",
-                                                "--max-retained-streaming-sessions", "0"])
+        result = runner.invoke(main, options + ["set", "--max-download-workers", "auto"])
         assert result.exit_code == 0, result.output
         # Only the mutation's own response is printed, not the identity check.
         assert json.loads(result.output)["ok"] is True
@@ -516,7 +515,7 @@ def test_profile_selection_and_atomic_set_request(cache, explicit_config, monkey
             identity,
             identity,
             {"command": "streaming.set", **named, "limits": {
-                "max_streaming_sessions": 3, "max_retained_streaming_sessions": 0,
+                "max_download_workers": None,
             }},
         ]
         assert runner.invoke(main, options + ["--cache", str(cache)]).exit_code == 2
