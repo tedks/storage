@@ -20,7 +20,9 @@ from .backends.base import (
 )
 from .backends.local import NOREPLACE_UNSUPPORTED
 from .backends.local import rename_noreplace as _rename_noreplace
-from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error
+from .backends.ssh_pool import (
+    BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error, member_failure_errno,
+)
 from .cache_metadata import (
     PREFIX_XATTR, confirm_member_stat, copy_member_attributes, streaming_prefix_marker,
 )
@@ -155,24 +157,8 @@ def streaming_read_errno(exc: Exception) -> int:
     """
     if isinstance(exc, FileNotFoundError):
         return errno.ESTALE
-    error = streaming_errno(exc)
+    error = member_failure_errno(exc)
     return errno.ESTALE if error == errno.ENOENT else error
-
-
-def streaming_errno(exc: Exception) -> int:
-    if isinstance(exc, BulkCapacityCancelled):
-        return errno.EINTR
-    if isinstance(exc, BulkCapacityTimeout):
-        return errno.EAGAIN
-    if isinstance(exc, OSError) and exc.errno:
-        return exc.errno
-    if isinstance(exc, TimeoutError):
-        return errno.ETIMEDOUT
-    if isinstance(exc, ConnectionError) or is_connection_error(exc):
-        return errno.EHOSTUNREACH
-    if isinstance(exc, MemoryError):
-        return errno.ENOMEM
-    return errno.EIO
 
 
 def _unique_control_fields(pairs):
@@ -1469,7 +1455,7 @@ class StreamingReadManager:
                 )
                 transient.extend(uncached)
             except Exception as exc:
-                self.logger.warning("streaming foreground range failed errno=%d", streaming_errno(exc))
+                self.logger.warning("streaming foreground range failed errno=%d", member_failure_errno(exc))
                 with session.lock:
                     if session.error is None:
                         session.error = exc
@@ -2440,7 +2426,7 @@ class StreamingReadManager:
                     self._unregister_and_unlink(session)
                 self._record_streaming_stat("streaming_failed_sessions_replaced")
                 self.logger.info(
-                    "streaming replacing failed session errno=%d", streaming_errno(session.error),
+                    "streaming replacing failed session errno=%d", member_failure_errno(session.error),
                 )
                 return None
             session.refcount += 1
@@ -2459,7 +2445,7 @@ class StreamingReadManager:
         return True
 
     def report_open_error(self, reason: str, exc: Exception):
-        error = streaming_errno(exc)
+        error = member_failure_errno(exc)
         if error in (errno.EMFILE, errno.ENFILE):
             reason = "descriptors"
         elif error == errno.ENOSPC and reason in ("cache_prepare", "cache_register", "cache_open"):
@@ -2551,7 +2537,7 @@ class StreamingReadManager:
             # recompute the file).
             if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
                 return StreamingOpen.CACHED
-            raise StreamSourceError(streaming_errno(exc), "streaming source probe failed") from exc
+            raise StreamSourceError(member_failure_errno(exc), "streaming source probe failed") from exc
         if source is None:
             if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
                 return StreamingOpen.CACHED
