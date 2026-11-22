@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fuse import FuseOSError
 
@@ -67,6 +67,36 @@ class SlowRangeLocalBackend(LocalBackend):
         if self.copy_delay:
             time.sleep(self.copy_delay)
         return super().copy_to_local(virtual_path, local_path)
+
+
+class TestDownloadPoolCapacity(unittest.TestCase):
+    def test_members_sharing_transport_do_not_amplify_worker_demand(self):
+        def session(name, scope):
+            backend = Mock(name=name)
+            backend.name = name
+            backend.background_range_capacity.return_value = 1
+            backend.io_capacity_scope.return_value = scope
+            return PrefetchSession(
+                canonical_path=f"/{name}", virtual_path=f"/{name}", backend=backend,
+                file_size=1, final_cache_path=Path(name),
+                partial_cache_path=Path(f"{name}.partial"), chunk_size=1, io_fd=-1,
+            )
+
+        shared = object()
+        first = session("root1", shared)
+        sibling = session("root2", shared)
+        separate = session("other", object())
+
+        pool = _DownloadPool(None, None, None)
+        pool.running[first] = False
+        pool.ready = {sibling: (True, False), separate: (True, False)}
+        self.assertEqual(list(pool._eligible()), [separate])
+        self.assertIs(pool._take(), separate)
+        self.assertIsNone(pool._take())
+
+        del pool.running[first]
+        self.assertEqual(list(pool._eligible()), [sibling])
+        self.assertIs(pool._take(), sibling)
 
 
 class TestFSStreamingIntegration(unittest.TestCase):
@@ -2672,7 +2702,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
     @staticmethod
     def _probe_session(budget):
-        backend = SimpleNamespace(name="backend", interactive_wait_budget=lambda: budget)
+        backend = SimpleNamespace(name="backend", io_capacity_scope=lambda: "backend",
+                                  interactive_wait_budget=lambda: budget)
         return SimpleNamespace(stop_requested=False, backend=backend,
                                confirmation_waited=0.0, confirmation_timed_out=False)
 
