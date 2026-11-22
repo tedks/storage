@@ -43,6 +43,7 @@ from .backends.ssh_pool import (
     BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error,
 )
 from .cache import PARTIAL_SUFFIX, CacheFetch, CacheManager
+from .control import canonical_mountpoint
 from .foreground_admission import AdmissionClosed, ForegroundAdmission, validate_cap
 from .locks import NamespaceLock, PathLocks, UploadLocks
 from .cache_metadata import (
@@ -253,7 +254,8 @@ class StorageFS(Operations):
                  max_download_workers: Optional[int] = None,
                  mountpoint: Optional[str] = None,
                  streaming_read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
-                 progressive_listings: bool = False):
+                 progressive_listings: bool = False,
+                 desktop_mountpoint: Optional[Path] = None):
         """
         Initialize Storage filesystem
 
@@ -474,6 +476,7 @@ class StorageFS(Operations):
             checksum_lock=self._checksum_lock,
             listing_max_stale=max(0.0, float(listing_max_stale)),
             progressive_listings=progressive_listings,
+            desktop_mountpoint=desktop_mountpoint,
             # Finite even with watchers (an infinite fresh window): see
             # NamespaceService.negative_window.
             negative_window=listing_fresh_window(readdir_ttl, revalidate_after),
@@ -501,6 +504,8 @@ class StorageFS(Operations):
             ),
             partial_suffix=self._PARTIAL_SUFFIX,
             stream_state_xattr=self._STREAM_STATE_XATTR,
+            poll_desktop_additions=(self.namespace.poll_desktop_additions
+                                    if desktop_mountpoint is not None else None),
         )
         self._streaming_reads = self._streaming_manager.streaming_reads
         self._streaming_chunk_size = self._streaming_manager.chunk_size
@@ -516,6 +521,10 @@ class StorageFS(Operations):
         Args:
             path: Mount path provided by FUSE (unused in this implementation).
         """
+        if self.namespace.desktop_additions is not None:
+            # Stamp the active generation after FUSE's mount/fork, before
+            # making it visible through the control socket.
+            self.namespace.desktop_additions.started_us = time.monotonic_ns() // 1000
         self._streaming_manager.init()
 
         if not self._sync_started:
@@ -4287,6 +4296,15 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
         negative_timeout=negative_timeout,
     )
 
+    control_mountpoint = str(mountpoint if reported_mountpoint is None else reported_mountpoint)
+    desktop_mountpoint = None
+    if os.environ.get("STORAGE_EXPERIMENTAL_DESKTOP_ADDITIONS") == "1":
+        if not progressive_listings or fuse_options["negative_timeout"] != 0:
+            raise ValueError("Desktop listing delivery requires progressive listings and negative_timeout=0")
+        desktop_mountpoint = Path(canonical_mountpoint(control_mountpoint))
+        if len(os.fsencode(desktop_mountpoint)) > 768:
+            raise ValueError("Desktop listing mount path exceeds 768 bytes")
+
     is_root = os.geteuid() == 0
 
     # Auto-detect allow_other if not specified
@@ -4348,11 +4366,12 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
         revalidate_after=revalidate_after,
         listing_max_stale=listing_max_stale,
         progressive_listings=progressive_listings,
+        desktop_mountpoint=desktop_mountpoint,
         checksum_reverify_interval=checksum_reverify_interval,
         bulk_cold_copies=fuse_threads,
         max_foreground_operations=max_foreground_operations,
         max_sync_workers=max_sync_workers,
-        mountpoint=str(mountpoint if reported_mountpoint is None else reported_mountpoint),
+        mountpoint=control_mountpoint,
     )
     fs.mount_lock_file = lock_file
     if unclean_shutdown:

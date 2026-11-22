@@ -622,6 +622,7 @@ class StreamingReadManager:
         mountpoint: Optional[str] = None,
         read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
         is_unindexed_prefix: Optional[Callable[[str, Path], bool]] = None,
+        poll_desktop_additions: Optional[Callable[[dict], dict]] = None,
     ):
         self.cache_manager = cache_manager
         # Reported to control clients, which refuse a socket that answers
@@ -692,6 +693,7 @@ class StreamingReadManager:
             "foreground_fetches": 0,
             "background_fetches": 0,
         }
+        self._poll_desktop_additions = poll_desktop_additions
         self._control_server = ControlServer(
             self.cache_manager.cache_root, self._handle_control_request, self.logger,
         )
@@ -1163,6 +1165,10 @@ class StreamingReadManager:
                 )
         if command in ("status", "streaming.get", "downloads.list") and arguments:
             raise ControlError("Unexpected arguments for control command")
+        if command == "desktop.additions.v1":
+            if self._poll_desktop_additions is None:
+                raise ControlError("Desktop listing delivery is disabled on this mount")
+            return self._poll_desktop_additions(arguments)
         if command == "status":
             identity = self._control_server.cache_identity
             published = list(identity) if identity is not None else None

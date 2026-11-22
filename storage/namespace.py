@@ -1,3 +1,4 @@
+import bisect
 import concurrent.futures
 import contextvars
 import errno
@@ -19,6 +20,7 @@ from .cache_metadata import (
     stale_record_mode,
 )
 from .checksums import ChecksumBasis, ChecksumRecord
+from .desktop_additions import DesktopAdditions
 from .models import SyncStatus
 from .pathing import ResolvedPath, canonicalize_virtual_path
 from .member_repairs import fsync_directories
@@ -161,6 +163,7 @@ class NamespaceService:
         listing_limit: int = DEFAULT_LISTING_LIMIT,
         stat_memo_limit: int = DEFAULT_STAT_MEMO_LIMIT,
         progressive_listings: bool = False,
+        desktop_mountpoint: Optional[Path] = None,
     ):
         self.backends = backends
         self.cache_manager = cache_manager
@@ -245,6 +248,8 @@ class NamespaceService:
         # or background, from the moment a background refresh is queued
         # until it ends or is cancelled.
         self.progressive_listings = progressive_listings
+        self.desktop_additions = (DesktopAdditions(desktop_mountpoint)
+                                  if desktop_mountpoint is not None else None)
         # First publication shared by foreground callers in the same generation.
         self._first_publications: Dict[str, Tuple[int, concurrent.futures.Future]] = {}
         self._listings_in_flight: Dict[str, int] = {}
@@ -1282,7 +1287,10 @@ class NamespaceService:
                     elif finished or not isinstance(result, Exception):
                         entries = self._publish_listing(
                             path, ticket, started_at, listed_wall, cache_names,
-                            outcomes, complete=finished, first=first,
+                             outcomes, complete=finished, first=first,
+                             late_member_names=(result[0]
+                                                if first.done() and not isinstance(result, Exception)
+                                                else ()),
                         )
                         self._release_member_receiver((path, member), future)
                         if not first.done():
@@ -1303,6 +1311,22 @@ class NamespaceService:
                 future.set_exception(RuntimeError("member listing executor unavailable"))
             future.add_done_callback(lambda done, member=member: completed(member, done))
         return first.result()
+
+    def poll_desktop_additions(self, arguments):
+        with self.listing_lock:
+            return self.desktop_additions.poll(arguments, self._current_desktop_addition)
+
+    def _current_desktop_addition(self, path, revision, name):
+        snapshot = self.readdir_snapshot.get(path)
+        listing = self.entry_attrs.get(path)
+        if (
+            snapshot is None or listing is None or snapshot[0] != revision
+            or name in listing[2] or self.listing_state(revision, time.monotonic()) == "expired"
+        ):
+            return False
+        names = snapshot[1]
+        index = bisect.bisect_left(names, name)
+        return index < len(names) and names[index] == name
 
     def _finish_progressive(self, path, first):
         with self.listing_lock:
@@ -1699,7 +1723,7 @@ class NamespaceService:
         return entries
 
     def _publish_listing(self, path, ticket, started_at, listed_wall, cache_names, outcomes,
-                         *, complete=True, verify_out=None, first=None):
+                         *, complete=True, verify_out=None, first=None, late_member_names=()):
         entries = set(cache_names)
         backend_attrs: Dict[str, Dict[str, dict]] = {}
         member_observations: Dict[str, _Observation] = {}
@@ -1814,6 +1838,8 @@ class NamespaceService:
                             attrs_by_name.pop(name, None)
                     self.dir_cache.pop(path, None)  # re-inserted: most recently used
                     self.dir_cache[path] = member_entries
+                    previous_scan = self._listing_as_of.get(path)
+                    previous_snapshot = self.readdir_snapshot.get(path)
                     self._listing_as_of[path] = started_at
                     # A progressive member can finish after the scan's
                     # entire serving window. Age the names from publication;
@@ -1826,6 +1852,13 @@ class NamespaceService:
                     self.entry_attrs[path] = _EntryAttrs(
                         started_at, backend_attrs, raced, member_observations,
                     )
+                    if (
+                        self.desktop_additions is not None and late_member_names
+                        and previous_snapshot is not None and previous_scan == started_at
+                    ):
+                        additions = visible_entries.intersection(late_member_names)
+                        additions.difference_update(previous_snapshot[1], raced, (".", ".."))
+                        self.desktop_additions.record(path, started_at, additions)
                 # A listing that began later was published while this one
                 # ran: answer with it, so a readdir never shows names older
                 # than what getattr now answers from.
