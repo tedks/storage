@@ -1576,6 +1576,10 @@ class StreamingReadManager:
         unlinked before it as freed. The mark takes no cache lock (see
         CacheManager.mark_cache_size_dirty), so this lock never waits on a
         rescan or an eviction.
+
+        For a replaced session, the old reader pins the unlinked inode
+        and its bytes are already reserved. A fresh scan avoids charging
+        both the old name and the reservation on the replacement's open.
         """
         if self.prefetch_sessions.get(session.canonical_path) is session:
             self.prefetch_sessions.pop(session.canonical_path, None)
