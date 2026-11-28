@@ -2076,9 +2076,9 @@ class StreamingReadManager:
             return
         fetched_end, _ = self._store_member_range(session, fetch[0], *read, source="background")
         with session.lock:
-            if fetched_end > fetch[0]:
-                session.background_cursor = fetched_end
-                session.background_wrapped = wrapped
+            # A refused chunk resumes from its first byte once space returns.
+            session.background_cursor = fetched_end
+            session.background_wrapped = wrapped
 
     def _run_download_turn(self, session: PrefetchSession, inline: bool = False):
         """One turn: a chunk, or the publication of a terminal session.
