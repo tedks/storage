@@ -2242,6 +2242,9 @@ class StorageFS(Operations):
                         return True
                 except (BulkCapacityCancelled, BulkCapacityTimeout):
                     raise
+                except OSError as exc:
+                    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                        raise FuseOSError(exc.errno) from exc
                 except Exception:
                     pass
 
@@ -2268,17 +2271,24 @@ class StorageFS(Operations):
                     member_stat = backend.stat(canonical_path)
                 except Exception:
                     member_stat = None
-            # Download to cache
+            # Carry the post-copy confirmation into the baseline.
             confirmed: list = []
-            outcome = self._fetch_canonical_file(
-                resolved, backend, member_stat, confirmed, preserve_prefix=require_whole,
-            )
-            if outcome == CacheFetch.ALREADY_CACHED and self._is_unindexed_prefix(canonical_path, cache_path):
-                # A failed stream's prefix was installed before this copy
-                # (whose link then found it): once more, for the whole file.
+            try:
                 outcome = self._fetch_canonical_file(
-                    resolved, backend, member_stat, confirmed, preserve_prefix=True,
+                    resolved, backend, member_stat, confirmed, preserve_prefix=require_whole,
                 )
+                if (outcome == CacheFetch.ALREADY_CACHED
+                        and self._is_unindexed_prefix(canonical_path, cache_path)):
+                    # A failed stream's prefix won the link race. Retry once.
+                    outcome = self._fetch_canonical_file(
+                        resolved, backend, member_stat, confirmed, preserve_prefix=True,
+                    )
+            except FuseOSError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                    raise FuseOSError(exc.errno) from exc
+                raise
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
                 # and state rows belong to them.
