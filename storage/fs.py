@@ -2751,7 +2751,7 @@ class StorageFS(Operations):
 
         try:
             # Promotion uses the index lock to install the prefix.
-            with self.cache_manager.cache_size_change(), self.state_manager.metadata_lock:
+            with self.cache_manager.cache_size_change(cache_path), self.state_manager.metadata_lock:
                 self._refuse_prefix_write(resolved)
                 self._require_imported_write_permission(cache_path)
                 with open(cache_path, 'r+b') as f:
@@ -2877,7 +2877,7 @@ class StorageFS(Operations):
             # so that _invalidate_file_cache (which also holds _fd_lock)
             # cannot unlink the cache file between os.open and registration.
             # Account for O_TRUNC before taking the index and descriptor locks.
-            allocation = (self.cache_manager.cache_size_change() if flags & os.O_TRUNC
+            allocation = (self.cache_manager.cache_size_change(cache_path) if flags & os.O_TRUNC
                           else contextlib.nullcontext())
             check_prefix = not read_only or (require_whole and real_fd < 0)
             index_guard = self.state_manager.metadata_lock if check_prefix else contextlib.nullcontext()
@@ -2944,7 +2944,7 @@ class StorageFS(Operations):
         cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
 
         try:
-            with self.cache_manager.cache_size_change(), self.state_manager.metadata_lock, self._fd_lock:
+            with self.cache_manager.cache_size_change(cache_path), self.state_manager.metadata_lock, self._fd_lock:
                 self._refuse_prefix_write(resolved)
                 real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
                 vfd = self._fd_counter
@@ -3069,7 +3069,9 @@ class StorageFS(Operations):
         try:
             # Positional: a descriptor's offset is shared state, and
             # concurrent writes through one fh must not move each other's.
-            with self.cache_manager.cache_size_change():
+            with self.cache_manager.cache_size_change(
+                fd=entry.real_fd, span=(offset, offset + len(data)),
+            ):
                 written = os.pwrite(entry.real_fd, data, offset)
 
             if entry.backend_name is None:
@@ -3110,7 +3112,9 @@ class StorageFS(Operations):
                     # (an alias that survived, then moved out of the fence).
                     raise FuseOSError(errno.EBUSY)
                 try:
-                    with self.cache_manager.cache_size_change():
+                    with self.cache_manager.cache_size_change(
+                        fd=entry.real_fd, span=(offset, offset + len(data)),
+                    ):
                         written = os.pwrite(entry.real_fd, data, offset)
                 except OSError as e:
                     raise FuseOSError(e.errno)
@@ -3175,6 +3179,8 @@ class StorageFS(Operations):
             os.close(entry.real_fd)
         except OSError as exc:
             close_error = exc
+        # The copy may be an eviction victim now that this descriptor is gone.
+        self.cache_manager.note_evictable_change()
 
         if entry.prefetch_session is not None:
             self._release_prefetch_session(entry.prefetch_session)
