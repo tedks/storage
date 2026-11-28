@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import re
+import resource
 import secrets
 import threading
 import time
@@ -66,6 +67,13 @@ DOWNLOAD_TURN_YIELD_SECONDS = 0.5
 # confirmation yields only to one on another member (it needs the same
 # interactive channel; see _publication_wait_probe).
 LOCAL_PUBLICATION = object()
+# Automatic worker mode: turns at once on a member that reports no
+# background_range_capacity of its own (local directories). SSH and rsync
+# members are bounded by their bulk SFTP capacity instead.
+AUTOMATIC_UNLIMITED_MEMBER_WORKERS = 4
+# Retained fills stop being kept once registered sessions (one partial
+# descriptor each) reach 1/this of the soft RLIMIT_NOFILE.
+STREAMING_DESCRIPTOR_SHARE = 2
 # How long an open waits for a claimed failed-session cleanup (a local
 # truncate, fsync and link of the prefix) before it returns EAGAIN.
 STREAMING_CLEANUP_WAIT_SECONDS = 30.0
@@ -297,6 +305,20 @@ class _DownloadPool:
         """Turns per member that may hold a member channel (not local ones)."""
         return Counter(session.backend.name for session, local in self.running.items() if not local)
 
+    def _member_capacity(self, session):
+        """Concurrent turns allowed on the session's member; None for no member bound.
+
+        A member that sets no limit of its own (a local directory) gets
+        AUTOMATIC_UNLIMITED_MEMBER_WORKERS while the pool is automatic, so
+        demand alone (one ready file each) cannot start a thread per
+        retained fill. Under an explicit max_download_workers that limit is
+        such a member's only bound, as before.
+        """
+        capacity = session.backend.background_range_capacity()
+        if capacity is None and self.limit is None:
+            return AUTOMATIC_UNLIMITED_MEMBER_WORKERS
+        return capacity
+
     def _eligible(self):
         running_by_member = self._member_load()
         for session, (_, local) in self.ready.items():
@@ -304,7 +326,7 @@ class _DownloadPool:
                 yield session
                 continue
             member = session.backend.name
-            capacity = session.backend.background_range_capacity()
+            capacity = self._member_capacity(session)
             if capacity is None or running_by_member[member] < capacity:
                 yield session
                 running_by_member[member] += 1
@@ -480,7 +502,7 @@ class _DownloadPool:
             if chosen is not None:
                 # Its priority's choice is made; no capacity check for it.
                 continue
-            capacity = session.backend.background_range_capacity()
+            capacity = self._member_capacity(session)
             if capacity is not None and running_by_member[session.backend.name] >= capacity:
                 continue
             if has_reader and active is None:
@@ -2628,8 +2650,34 @@ class StreamingReadManager:
             and not session.finalized
             and not session.prefetch_complete
             and session.error is None
-            and not session.readers_consumed
+            and (not session.readers_consumed or self._retained_descriptors_low(session))
         )
+
+    def _retained_descriptors_low(self, session: PrefetchSession) -> bool:
+        """Whether retaining this fill would leave too few descriptors for the mount.
+
+        Caller holds prefetch_sessions_lock. Every registered session holds
+        one descriptor on its partial whether or not it has readers, so
+        retained fills are refused once the registry holds
+        1 / STREAMING_DESCRIPTOR_SHARE of the soft RLIMIT_NOFILE: the rest
+        stays for readers' descriptors, the database, member connections
+        and whole-file copies. The fill is discarded as an unqualified one
+        is; nothing else changes.
+        """
+        try:
+            soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        except (OSError, ValueError):
+            return False
+        if soft == resource.RLIM_INFINITY or soft <= 0:
+            return False
+        if len(self.prefetch_sessions) * STREAMING_DESCRIPTOR_SHARE < soft:
+            return False
+        self._record_streaming_stat("streaming_retained_descriptor_cancellations")
+        self.logger.warning(
+            "streaming not retaining an unfinished fill: %d sessions hold descriptors (soft limit %d)",
+            len(self.prefetch_sessions), soft,
+        )
+        return True
 
     def _stop_background_locked(self, session: PrefetchSession) -> tuple[bool, OSError | None]:
         """Unregister a stopped session. Return whether its worker is idle and any unlink error.
