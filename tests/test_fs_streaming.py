@@ -24,12 +24,11 @@ from storage.cache_metadata import MEMBER_ATTRS_XATTR
 from storage.control import CONTROL_SOCKET_NAME, STAGE_PREFIX, ControlError, request_control_payload
 from storage.fs import StorageFS
 from storage.models import SyncStatus
+from storage.mount_profiles import parse_keep_after_close
 from storage.streaming import (
-    ACTIVE_DOWNLOAD_BURST, PrefetchSession, _DownloadPool, _PublicationYielded,
+    ACTIVE_DOWNLOAD_BURST, PrefetchSession, StreamingOpen, StreamSource, _DownloadPool, _PublicationYielded,
     validate_download_limits,
 )
-from storage.mount_profiles import parse_keep_after_close
-from storage.streaming import PrefetchSession, StreamingOpen
 
 
 class SlowRangeLocalBackend(LocalBackend):
@@ -637,50 +636,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(session.detached)
         return session
 
-    def test_reader_displaces_fill_retained_over_a_lowered_limit(self):
-        manager = self.fs._streaming_manager
-        manager.update_download_limits(
-            max_streaming_sessions=1, max_retained_streaming_sessions=1, max_download_workers=1,
-        )
-        self.backend.worker_gate = threading.Event()
-        payload = os.urandom(384 * 1024)
-        retained = self._open_retained_fill("retained.bin", payload)
-        manager.update_download_limits(max_retained_streaming_sessions=0)
-        # Lowering alone lets it drain.
-        self.assertFalse(retained.detached)
-
-        (self.backend_dir / "reader.bin").write_bytes(payload)
-        fd = self.fs.open("/reader.bin", os.O_RDONLY)
-        reader = self._session_for(fd)
-        self.assertTrue(retained.detached)
-        self.assertFalse((self.cache_dir / "retained.bin.storage.partial").exists())
-        self.assertEqual(
-            self.fs._streaming_stats_snapshot()["streaming_retained_reader_cancellations"], 1)
-        self.assertEqual(self.fs.read("/reader.bin", 4096, 0, fd), payload[:4096])
-        self.assertEqual([entry["id"] for entry in manager.list_download_sessions()],
-                         [reader.session_id])
-        self.fs.release("/reader.bin", fd)
-
-        self.backend.worker_gate.set()
-        self.assertTrue(retained.background_finished.wait(timeout=3))
-        self.assertEqual(retained.io_fd, -1)
-        self.assertFalse((self.cache_dir / "retained.bin").exists())
-
-    def test_reader_is_refused_only_by_readers_not_by_retained_fills(self):
-        manager = self.fs._streaming_manager
-        manager.update_download_limits(max_streaming_sessions=1, max_retained_streaming_sessions=0)
-        payload = os.urandom(64 * 1024)
-        (self.backend_dir / "first.bin").write_bytes(payload)
-        (self.backend_dir / "second.bin").write_bytes(payload)
-        fd = self.fs.open("/first.bin", os.O_RDONLY)
-        first = self._session_for(fd)
-        other = self.fs.open("/second.bin", os.O_RDONLY)
-        with self.fs._fd_lock:
-            self.assertIsNone(self.fs._fd_map[other].prefetch_session)
-        self.assertFalse(first.detached)
-        self.fs.release("/second.bin", other)
-        self.fs.release("/first.bin", fd)
-
     def test_whole_file_fill_reclaims_space_held_by_retained_fills(self):
         self.fs.cache_manager.max_size_bytes = 512 * 1024
         self.backend.worker_gate = threading.Event()
@@ -759,9 +714,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
             return fetch()
 
         def select(path):
-            return other if path == "/free.bin" else self.backend
+            backend = other if path == "/free.bin" else self.backend
+            st = backend.stat(path)
+            return StreamSource(backend, st, st.st_size)
 
-        with patch.object(manager, "select_backend_for_read", side_effect=select), \
+        with patch.object(manager, "select_stream_source", side_effect=select), \
                 patch.object(self.backend, "run_background_range_read", side_effect=await_bulk):
             blocked_fd = self.fs.open("/blocked.bin", os.O_RDONLY)
             blocked = self._session_for(blocked_fd)
@@ -983,9 +940,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         start, started = self._fail_worker_starts(after=1)
 
         def select(path):
-            return other if path == "/free.bin" else self.backend
+            backend = other if path == "/free.bin" else self.backend
+            st = backend.stat(path)
+            return StreamSource(backend, st, st.st_size)
 
-        with patch.object(manager, "select_backend_for_read", side_effect=select), \
+        with patch.object(manager, "select_stream_source", side_effect=select), \
                 patch.object(self.backend, "run_background_range_read", side_effect=await_bulk), \
                 patch.object(threading.Thread, "start", start):
             blocked_fd = self.fs.open("/blocked.bin", os.O_RDONLY)
@@ -1143,84 +1102,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertTrue(more.background_finished.wait(timeout=5))
         self.assertTrue(more.finalized)
 
-    def test_reader_that_cannot_fit_displaces_no_retained_fill(self):
-        manager = self.fs._streaming_manager
-        manager.update_download_limits(max_streaming_sessions=1, max_retained_streaming_sessions=1)
-
-        def fake(name, **state):
-            session = PrefetchSession(
-                canonical_path="/" + name, virtual_path="/" + name, backend=self.backend,
-                file_size=4096, final_cache_path=self.cache_dir / name,
-                partial_cache_path=self.cache_dir / (name + ".storage.partial"),
-                chunk_size=4096, io_fd=-1,
-            )
-            for key, value in state.items():
-                setattr(session, key, value)
-            return session
-
-        # Two readerless files still publishing fill the bound of two with
-        # no reader; stopping the retained fill could not make room.
-        sessions = [fake("publishing-0", prefetch_complete=True),
-                    fake("publishing-1", prefetch_complete=True),
-                    fake("retained")]
-        with manager.prefetch_sessions_lock:
-            for session in sessions:
-                manager.prefetch_sessions[session.canonical_path] = session
-            try:
-                displaced = []
-                self.assertFalse(manager._reader_fits_locked(displaced))
-                self.assertEqual(displaced, [])
-                self.assertFalse(sessions[2].stop_requested)
-            finally:
-                for session in sessions:
-                    manager.prefetch_sessions.pop(session.canonical_path, None)
-
-    def test_registration_survives_a_retained_fill_completing_before_the_victim_scan(self):
-        manager = self.fs._streaming_manager
-        manager.update_download_limits(
-            max_streaming_sessions=1, max_retained_streaming_sessions=1, max_download_workers=1,
-        )
-        self.backend.worker_gate = threading.Event()
-        retained = self._open_retained_fill("retained.bin", os.urandom(384 * 1024))
-        manager.update_download_limits(max_retained_streaming_sessions=0)
-        payload = os.urandom(64 * 1024)
-        (self.backend_dir / "reader.bin").write_bytes(payload)
-        real_counts = manager._download_session_counts
-        real_fits = manager._reader_fits_locked
-        displacing = threading.local()
-        counted = []
-
-        def fits(displaced=None):
-            displacing.active = displaced is not None
-            try:
-                return real_fits(displaced)
-            finally:
-                displacing.active = False
-
-        def counts():
-            result = real_counts()
-            # In the displacing call: the fill completes (under its own
-            # lock only) after the count and before the victim scan.
-            if not counted and getattr(displacing, "active", False):
-                counted.append(result)
-                with retained.lock:
-                    retained.prefetch_complete = True
-            return result
-
-        with patch.object(manager, "_reader_fits_locked", fits), \
-                patch.object(manager, "_download_session_counts", counts):
-            fd = self.fs.open("/reader.bin", os.O_RDONLY)
-        self.assertEqual(counted, [(0, 1)])
-        with self.fs._fd_lock:
-            # Refused (the completed fill still holds the slot): the
-            # whole-file path, with the renamed partial unlinked.
-            self.assertIsNone(self.fs._fd_map[fd].prefetch_session)
-        self.assertFalse(retained.detached)
-        self.assertEqual(sorted(path.name for path in self.cache_dir.rglob("*.storage.partial")),
-                         ["retained.bin.storage.partial"])
-        self.assertEqual(self.fs.read("/reader.bin", len(payload), 0, fd), payload)
-        self.fs.release("/reader.bin", fd)
-
     def test_reclaim_selects_again_when_a_cancellation_shrinks_the_deficit(self):
         manager = self.fs._streaming_manager
         cache = self.fs.cache_manager
@@ -1296,7 +1177,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
             return next(deficits)
 
         with patch.object(self.fs.cache_manager, "get_free_space_needed", needed):
-            self.assertFalse(manager._reclaim_retained_space(4096, for_reader=False))
+            self.assertFalse(manager._reclaim_retained_space(4096))
         self.assertEqual(len(measured), 2)
 
     def test_stalled_publication_does_not_hold_the_members_range_slot(self):
@@ -1414,9 +1295,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
             gate, lambda: threading.current_thread().name.startswith("storage-prefetch-"))
 
         def select(path):
-            return other if path == "/free.bin" else self.backend
+            backend = other if path == "/free.bin" else self.backend
+            st = backend.stat(path)
+            return StreamSource(backend, st, st.st_size)
 
-        with patch.object(manager, "select_backend_for_read", side_effect=select), \
+        with patch.object(manager, "select_stream_source", side_effect=select), \
                 patch.object(self.backend, "stat", side_effect=stat):
             gated_fd = self.fs.open("/gated.bin", os.O_RDONLY)
             gated = self._session_for(gated_fd)
@@ -1631,7 +1514,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         {"max_streaming_sessions": 0},
         {"max_streaming_sessions": 1025},
         {"max_download_workers": 0},
-        {"max_download_workers": 33},
         {"max_retained_streaming_sessions": -1},
         {"max_retained_streaming_sessions": 1025},
         {"max_download_workers": True},
@@ -1651,8 +1533,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     manager.update_download_limits(**limits)
                 self.assertEqual(manager.download_limits(), before)
-        for limits in ({"max_streaming_sessions": 1}, {"max_retained_streaming_sessions": 0},
-                       {"max_download_workers": 32}):
+        for limits in ({"max_download_workers": None}, {"max_download_workers": 33}):
             with self.subTest(limits=limits):
                 validate_download_limits(limits)
 
@@ -1694,9 +1575,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         stat, reasons = self._channel_busy_stat(busy, lambda path: path == "/waiting.bin")
 
         def select(path):
-            return other if path == "/free.bin" else self.backend
+            backend = other if path == "/free.bin" else self.backend
+            st = backend.stat(path)
+            return StreamSource(backend, st, st.st_size)
 
-        with patch.object(manager, "select_backend_for_read", side_effect=select), \
+        with patch.object(manager, "select_stream_source", side_effect=select), \
                 patch.object(self.backend, "stat", side_effect=stat):
             waiting_fd = self.fs.open("/waiting.bin", os.O_RDONLY)
             waiting = self._session_for(waiting_fd)
@@ -1720,7 +1603,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
     def test_yielded_confirmation_is_not_held_by_the_members_bulk_ceiling(self):
         manager = self.fs._streaming_manager
-        manager.update_download_limits(max_download_workers=2, max_streaming_sessions=3)
+        manager.update_download_limits(max_download_workers=2)
         other = SlowRangeLocalBackend("other", str(self.backend_dir), range_delay=0.0)
         payload = os.urandom(64 * 1024)
         for name in ("bulk.bin", "confirming.bin", "free.bin"):
@@ -1731,9 +1614,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         await_bulk, released, waiting, _ = self._bulk_gate(poll_probe=False)
 
         def select(path):
-            return other if path == "/free.bin" else self.backend
+            backend = other if path == "/free.bin" else self.backend
+            st = backend.stat(path)
+            return StreamSource(backend, st, st.st_size)
 
-        with patch.object(manager, "select_backend_for_read", side_effect=select), \
+        with patch.object(manager, "select_stream_source", side_effect=select), \
                 patch.object(self.backend, "stat", side_effect=stat), \
                 patch.object(self.backend, "background_range_capacity", return_value=1), \
                 patch.object(self.backend, "run_background_range_read", side_effect=await_bulk):
@@ -2009,12 +1894,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
             return real_replace(src, dst)
 
         with patch("storage.streaming.os.replace", side_effect=replace):
-            fd = self.fs.open("/planted.bin", os.O_RDONLY)
+            with self.assertRaises(FuseOSError) as failed:
+                self.fs.open("/planted.bin", os.O_RDONLY)
+        self.assertEqual(failed.exception.errno, errno.EIO)
         self.assertEqual(needed, [88 * 1024])
-        with self.fs._fd_lock:
-            self.assertIsNone(self.fs._fd_map[fd].prefetch_session)
-        self.fs.release("/planted.bin", fd)
-        self.assertTrue(planted.exists())
+        self.assertEqual(list(self.cache_dir.rglob("*.storage.partial")), [planted])
         self.assertEqual(cache._reserved_bytes, 0)
         on_disk = sum(path.stat().st_size for path in self.cache_dir.rglob("*")
                       if path.is_file() and not path.is_symlink())
@@ -3563,8 +3447,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     StreamingReadManager(
                         cache_manager=mock.Mock(), state_manager=mock.Mock(),
                         logger=mock.Mock(), get_config=mock.Mock(),
-                        select_backend_for_read=mock.Mock(), streaming_reads=True,
-                        streaming_chunk_size=1024 * 1024, max_streaming_sessions=4,
+                        select_stream_source=mock.Mock(), streaming_reads=True,
+                        streaming_chunk_size=1024 * 1024,
                         partial_suffix=".partial", stream_state_xattr="user.storage.stream",
                         read_ahead_window=bad,
                     )
@@ -5234,7 +5118,6 @@ class TestControlRequests(unittest.TestCase):
             start_sync=False,
             streaming_reads=True,
             streaming_chunk_size=32 * 1024,
-            max_streaming_sessions=2,
             mountpoint="/example",
         )
         self.manager = self.fs._streaming_manager
@@ -5286,17 +5169,17 @@ class TestControlRequests(unittest.TestCase):
             ({"command": "streaming.set", "limits": {"self": 1}}, "unknown download limit: self"),
             ({"command": "streaming.set", "limits": {"limits": 1}}, "unknown download limit: limits"),
             ({"command": "streaming.set", "limits": {"max_download_workers": True}},
-             "max_download_workers must be an integer between"),
+             "max_download_workers must be a positive integer or automatic"),
             ({"command": "streaming.set", "limits": {
                 "streaming_keep_after_close": "0", "max_download_workers": True,
-            }}, "max_download_workers must be an integer"),
+            }}, "max_download_workers must be a positive integer or automatic"),
             ({"command": "streaming.set", "limits": {"max_streaming_sessions": 2.0}},
-             "max_streaming_sessions must be an integer between"),
+             "obsolete streaming setting: max_streaming_sessions"),
             ({"command": "streaming.set", "limits": {"max_streaming_sessions": 0}},
-             "max_streaming_sessions must be an integer between"),
+             "obsolete streaming setting: max_streaming_sessions"),
             ({"command": "streaming.set", "limits": {
-                "max_streaming_sessions": 3, "max_download_workers": 1000}},
-             "max_download_workers must be an integer between"),
+                "streaming_read_ahead_window": 4096, "max_download_workers": 0}},
+             "max_download_workers must be a positive integer or automatic"),
             ({"command": "downloads.cancel"}, cancel_message),
             ({"command": "downloads.cancel", "id": self.VALID_ID[:-1]}, cancel_message),
             ({"command": "downloads.cancel", "id": self.VALID_ID + "0"}, cancel_message),
@@ -5359,9 +5242,9 @@ class TestControlRequests(unittest.TestCase):
 
         changed = self.handle({"command": "streaming.set", "mountpoint": "/example",
                                "cache": [1, 2], "limits": {
-            "max_streaming_sessions": 3, "max_download_workers": 2,
+            "streaming_read_ahead_window": 4096, "max_download_workers": 2,
         }})
-        expected = {**self.initial_limits, "max_streaming_sessions": 3, "max_download_workers": 2}
+        expected = {**self.initial_limits, "streaming_read_ahead_window": 4096, "max_download_workers": 2}
         self.assertEqual(changed["limits"], expected)
         self.assertEqual(self.manager.download_limits(), expected)
 
@@ -5436,9 +5319,9 @@ class TestControlRequests(unittest.TestCase):
         self.assertEqual(self.manager.download_limits(), self.initial_limits)
 
     def test_update_download_limits_takes_a_dict_or_keywords(self):
-        expected = {**self.initial_limits, "max_download_workers": 2, "max_streaming_sessions": 3}
+        expected = {**self.initial_limits, "max_download_workers": 2, "streaming_read_ahead_window": 4096}
         self.assertEqual(self.manager.update_download_limits({"max_download_workers": 2},
-                                                             max_streaming_sessions=3), expected)
+                                                             streaming_read_ahead_window=4096), expected)
         with self.assertRaisesRegex(ValueError, "^unknown download limit: self$"):
             self.manager.update_download_limits({"self": 1})
         with self.assertRaisesRegex(ValueError, "^unknown download limit: self$"):
