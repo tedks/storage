@@ -1924,7 +1924,7 @@ class TestCacheSizeMark(unittest.TestCase):
         release.set()
         holder.join(timeout=3)
         self.assertFalse(alive)
-        self.assertEqual(self.cache_manager.get_total_cache_size(), 10)
+        self.assertEqual(self.cache_manager.get_total_cache_size(), self.cache_manager.block_size)
 
     def test_mark_during_a_rescan_is_not_lost(self):
         (self.cache_dir / "first.bin").write_bytes(b"x" * 10)
@@ -1939,5 +1939,5 @@ class TestCacheSizeMark(unittest.TestCase):
             return total
 
         with patch.object(self.cache_manager, "_scan_total_cache_size", side_effect=scan):
-            self.assertEqual(self.cache_manager.get_total_cache_size(), 10)
-        self.assertEqual(self.cache_manager.get_total_cache_size(), 30)
+            self.assertEqual(self.cache_manager.get_total_cache_size(), self.cache_manager.block_size)
+        self.assertEqual(self.cache_manager.get_total_cache_size(), 2 * self.cache_manager.block_size)

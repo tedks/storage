@@ -1074,24 +1074,28 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(session.detached)
         return session
 
-    def test_whole_file_fill_reclaims_space_held_by_retained_fills(self):
-        self.fs.cache_manager.max_size_bytes = 512 * 1024
+    def test_whole_file_fill_can_retry_after_a_retained_fill_releases_blocks(self):
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = 512 * 1024
         self.backend.worker_gate = threading.Event()
         payload = os.urandom(384 * 1024)
         retained = self._open_retained_fill("retained.bin", payload)
-
-        written = os.urandom(384 * 1024)
+        written = os.urandom(448 * 1024)
         (self.backend_dir / "write-open.bin").write_bytes(written)
-        fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertTrue(retained.detached)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.assertEqual((self.cache_dir / "write-open.bin").read_bytes(), written)
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
 
+        with self.assertRaises(FuseOSError) as full:
+            self.fs.open("/write-open.bin", os.O_RDWR)
+        self.assertEqual(full.exception.errno, errno.ENOSPC)
+        self.assertFalse(retained.detached)
+
+        manager = self.fs._streaming_manager
+        self.assertEqual(manager.cancel_download_session(retained.session_id), "cancelled")
         self.backend.worker_gate.set()
         self.assertTrue(retained.background_finished.wait(timeout=3))
         self.assertEqual(retained.io_fd, -1)
+        fd = self.fs.open("/write-open.bin", os.O_RDWR)
+        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
+        self.fs.release("/write-open.bin", fd)
 
     def test_whole_file_fill_still_fails_when_retained_fills_cannot_cover_it(self):
         self.fs.cache_manager.max_size_bytes = 512 * 1024
@@ -1220,37 +1224,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.release(path, fd)
             self.assertEqual(attempts, 2)
             self.assertEqual((self.cache_dir / "retry.bin").read_bytes(), payload)
-
-    @contextmanager
-    def _reclaim_measurements(self, on_measure):
-        """Call on_measure(deficit) after each deficit measurement space reclaim makes.
-
-        Patches the callees: _reclaim_retained_space marks its own extent
-        (per thread), and get_free_space_needed reports inside it only.
-        Inside reclaim nothing else measures the deficit.
-        """
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        real_reclaim = manager._reclaim_retained_space
-        real_needed = cache.get_free_space_needed
-        inside = threading.local()
-
-        def reclaim(*args, **kwargs):
-            inside.active = True
-            try:
-                return real_reclaim(*args, **kwargs)
-            finally:
-                inside.active = False
-
-        def needed(required):
-            result = real_needed(required)
-            if getattr(inside, "active", False):
-                on_measure(result)
-            return result
-
-        with patch.object(manager, "_reclaim_retained_space", reclaim), \
-                patch.object(cache, "get_free_space_needed", needed):
-            yield
 
     def _bulk_gate(self, poll_probe=True):
         """A run_background_range_read that waits for bulk capacity until released.
@@ -1473,35 +1446,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(manager.list_download_sessions(), [])
         self.assertEqual(pool.snapshot(), (0, 0, 0))
 
-    def test_whole_file_fill_uses_space_a_cancellation_frees_during_reclaim(self):
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 512 * 1024
-        self.backend.worker_gate = threading.Event()
-        retained = self._open_retained_fill("retained.bin", os.urandom(384 * 1024))
-        written = os.urandom(384 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        injected = []
-
-        def measured(deficit):
-            # Between reclaim's first look at the deficit and its scan of
-            # the registry, the retained fill is cancelled by hand.
-            if not injected:
-                injected.append(deficit)
-                self.assertEqual(manager.cancel_download_session(retained.session_id), "cancelled")
-
-        with self._reclaim_measurements(measured):
-            fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertEqual(len(injected), 1)
-        self.assertGreater(injected[0], 0)
-        self.assertTrue(retained.detached)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.assertEqual((self.cache_dir / "write-open.bin").read_bytes(), written)
-        self.assertNotIn("streaming_retained_space_cancellations", self.fs._streaming_stats_snapshot())
-        self.backend.worker_gate.set()
-        self.assertTrue(retained.background_finished.wait(timeout=3))
-
     def test_cancel_reports_a_partial_unlink_failure_after_detaching(self):
         manager = self.fs._streaming_manager
         self.backend.worker_gate = threading.Event()
@@ -1537,100 +1481,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         self._remake_fs()
         self.assertFalse(partial.exists())
-
-    def test_space_reclaim_stops_the_retained_fill_with_fewest_bytes_first(self):
-        self.fs.cache_manager.max_size_bytes = 1024 * 1024
-        self.backend.worker_gate = threading.Event()
-        more = self._open_retained_fill("more.bin", os.urandom(384 * 1024), read_bytes=256 * 1024)
-        fewer = self._open_retained_fill("fewer.bin", os.urandom(384 * 1024))
-        written = os.urandom(384 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.fs.release("/write-open.bin", fd)
-        self.assertTrue(fewer.detached)
-        self.assertFalse(more.detached)
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
-        self.backend.worker_gate.set()
-        self.assertTrue(more.background_finished.wait(timeout=5))
-        self.assertTrue(more.finalized)
-
-    def test_reclaim_selects_again_when_a_cancellation_shrinks_the_deficit(self):
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 1024 * 1024
-        self.backend.worker_gate = threading.Event()
-        large = self._open_retained_fill("large.bin", os.urandom(512 * 1024))
-        small = self._open_retained_fill("small.bin", os.urandom(192 * 1024), read_bytes=96 * 1024)
-        written = os.urandom(896 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        injected = []
-
-        def measured(deficit):
-            # The large fill is cancelled by hand after reclaim's first
-            # look: the deficit drops from 576 KiB, which the small fill
-            # cannot cover, to 64 KiB, which it can.
-            if not injected:
-                injected.append(deficit)
-                self.assertEqual(manager.cancel_download_session(large.session_id), "cancelled")
-
-        with self._reclaim_measurements(measured):
-            fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertEqual(injected, [576 * 1024])
-        self.assertTrue(small.detached)
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.backend.worker_gate.set()
-        self.assertTrue(small.background_finished.wait(timeout=3))
-        self.assertTrue(large.background_finished.wait(timeout=3))
-
-    def test_reclaim_keeps_selecting_while_cancellations_shrink_the_deficit(self):
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 1024 * 1024
-        self.backend.worker_gate = threading.Event()
-        fills = [self._open_retained_fill(f"fill-{index}.bin", os.urandom(256 * 1024))
-                 for index in range(4)]
-        written = os.urandom(992 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        measured = []
-
-        def measure(deficit):
-            measured.append(deficit)
-            # After each of the first three measurements a different fill
-            # is cancelled by hand before reclaim scans, so each of those
-            # selections falls short of a deficit that then shrinks by a
-            # fill. The fourth is covered by the last.
-            if len(measured) <= 3:
-                self.assertEqual(
-                    manager.cancel_download_session(fills[len(measured) - 1].session_id), "cancelled")
-
-        with self._reclaim_measurements(measure):
-            fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertEqual(measured, [kib * 1024 for kib in (992, 736, 480, 224)])
-        self.assertTrue(all(fill.detached for fill in fills))
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.backend.worker_gate.set()
-        for fill in fills:
-            self.assertTrue(fill.background_finished.wait(timeout=3))
-
-    def test_reclaim_without_retained_fills_measures_once_more_and_stops(self):
-        # No retained fill exists; unrelated activity keeps shrinking the
-        # deficit without clearing it. Reclaim remeasures once, then gives
-        # up instead of rescanning for as long as the deficit shrinks.
-        manager = self.fs._streaming_manager
-        deficits = iter([5000, 4000, 3000, 2000, 1000])
-        measured = []
-
-        def needed(required):
-            measured.append(required)
-            return next(deficits)
-
-        with patch.object(self.fs.cache_manager, "get_free_space_needed", needed):
-            self.assertFalse(manager._reclaim_retained_space(4096))
-        self.assertEqual(len(measured), 2)
 
     def test_stalled_publication_does_not_hold_the_members_range_slot(self):
         manager = self.fs._streaming_manager
@@ -1985,46 +1835,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(set(writes), {False})
         self.assertEqual((self.cache_dir / "lease.bin").read_bytes(), payload)
 
-    def test_partial_is_charged_once_while_registration_renames_it(self):
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 512 * 1024
-        payload = os.urandom(384 * 1024)
-        (self.backend_dir / "charged.bin").write_bytes(payload)
-        real_replace = os.replace
-        needed = {}
-
-        def scan_and_measure(label, scan):
-            with cache._lock:
-                if scan:
-                    cache._size_dirty = True
-                else:
-                    # A scan that saw neither name: the staging file is
-                    # leaving, the partial not yet there.
-                    cache._current_size_bytes = 0
-                    cache._size_dirty = False
-                needed[label] = cache.get_free_space_needed(256 * 1024)
-
-        def replace(src, dst):
-            if ".storage-staging-" not in str(src):
-                return real_replace(src, dst)
-            scan_and_measure("staging name", scan=True)
-            scan_and_measure("neither name", scan=False)
-            result = real_replace(src, dst)
-            scan_and_measure("partial name", scan=True)
-            return result
-
-        with patch("storage.streaming.os.replace", side_effect=replace):
-            fd = self.fs.open("/charged.bin", os.O_RDONLY)
-        self._session_for(fd)
-        # 512 KiB - 384 KiB charged once leaves 128 KiB of a 256 KiB
-        # request short, whichever name the scan saw, or neither.
-        self.assertEqual(needed, {label: 128 * 1024
-                                  for label in ("staging name", "neither name", "partial name")})
-        # After registration the partial is counted by name, once.
-        self.assertEqual(cache._reserved_bytes, 0)
-        self.assertEqual(cache.get_free_space_needed(256 * 1024), 128 * 1024)
-        self.fs.release("/charged.bin", fd)
-
     def test_retained_fill_whose_turn_raises_is_not_stranded(self):
         manager = self.fs._streaming_manager
         self.backend.worker_gate = threading.Event()
@@ -2221,33 +2031,26 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(session.finalized)
         self.assertFalse((self.cache_dir / "unmounting.bin").exists())
 
-    def test_admission_during_registration_charges_the_replaced_partial_too(self):
+    def test_sparse_registration_releases_the_orphan_partials_charge(self):
         cache = self.fs.cache_manager
-        cache.max_size_bytes = 1024 * 1024
         payload = os.urandom(384 * 1024)
         (self.backend_dir / "replacing.bin").write_bytes(payload)
-        # A detached session's partial left at the path: the rename
-        # replaces it, and it is charged until it does.
         orphan = self.cache_dir / "replacing.bin.storage.partial"
         orphan.write_bytes(b"o" * (128 * 1024))
         cache.mark_cache_size_dirty()
         real_replace = os.replace
-        needed = []
+        before = []
 
         def replace(src, dst):
             if ".storage-staging-" in str(src):
-                with cache._lock:
-                    cache._size_dirty = True
-                    # 1024 KiB less 128 KiB (old partial) and 384 KiB (new).
-                    needed.append(cache.get_free_space_needed(600 * 1024))
+                before.append(cache.get_total_cache_size())
             return real_replace(src, dst)
 
         with patch("storage.streaming.os.replace", side_effect=replace):
             fd = self.fs.open("/replacing.bin", os.O_RDONLY)
         self._session_for(fd)
-        self.assertEqual(needed, [88 * 1024])
-        # After the replacement only the new partial is charged.
-        self.assertEqual(cache.get_free_space_needed(600 * 1024), 0)
+        self.assertEqual(before, [128 * 1024])
+        self.assertEqual(cache.get_total_cache_size(), 0)
         self.fs.release("/replacing.bin", fd)
 
     def test_destroy_landing_after_a_confirmation_yield_cleans_up(self):
@@ -2421,14 +2224,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         planted.write_bytes(b"p" * (128 * 1024))
         cache.mark_cache_size_dirty()
         real_replace = os.replace
-        needed = []
+        before = []
 
         def replace(src, dst):
             if ".storage-staging-" in str(src):
-                with cache._lock:
-                    cache._size_dirty = True
-                    # The planted file and one reservation for the new one.
-                    needed.append(cache.get_free_space_needed(600 * 1024))
+                before.append(cache.get_total_cache_size())
                 raise OSError(errno.EIO, "simulated rename failure")
             return real_replace(src, dst)
 
@@ -2436,13 +2236,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
             with self.assertRaises(FuseOSError) as failed:
                 self.fs.open("/planted.bin", os.O_RDONLY)
         self.assertEqual(failed.exception.errno, errno.EIO)
-        self.assertEqual(needed, [88 * 1024])
+        self.assertEqual(before, [128 * 1024])
         self.assertEqual(list(self.cache_dir.rglob("*.storage.partial")), [planted])
-        self.assertEqual(cache._reserved_bytes, 0)
-        on_disk = sum(path.stat().st_size for path in self.cache_dir.rglob("*")
-                      if path.is_file() and not path.is_symlink())
-        self.assertEqual(cache.get_total_cache_size(), on_disk)
-        self.assertGreaterEqual(on_disk, 128 * 1024)
+        self.assertEqual(cache.get_total_cache_size(), 128 * 1024)
 
     def test_offer_during_turn_failure_recovery_starts_no_second_turn(self):
         manager = self.fs._streaming_manager
@@ -5221,36 +5017,33 @@ class TestFSStreamingIntegration(unittest.TestCase):
         for name in ("second", "first"):
             self.fs.release('/serial.bin', results[name])
 
-    def test_replacement_open_fits_a_tight_cache(self):
-        # Lead review L-I1: replacing a failed session charged its unlinked
-        # partial as a reservation but left the last scan counting it too,
-        # so on a cache with room for two such partials (not three) the
-        # replacement's admission failed with ENOSPC, every time, while
-        # the old reader stayed open.
+    def test_replacement_read_fits_beside_a_held_failed_partial(self):
         manager = self.fs._streaming_manager
-        size = 4 * 1024 * 1024
-        payload = os.urandom(size)
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = 2 * block
+        payload = os.urandom(64 * 1024)
         (self.backend_dir / "tight.bin").write_bytes(payload)
-        self.fs.cache_manager.max_size_bytes = 10 * 1024 * 1024
-        vfd_a = self.fs.open('/tight.bin', os.O_RDONLY)
-        session_a = self._session_for(vfd_a)
-        self.assertEqual(self.fs.read('/tight.bin', 4096, 0, vfd_a), payload[:4096])
-        with session_a.lock:
-            session_a.error = OSError(errno.EIO, "simulated failure")
-            manager._schedule_background(session_a)
-        self.assertTrue(session_a.background_finished.wait(timeout=3.0))
-        # A scan now counts A's partial, as any admission meanwhile would.
-        self.assertEqual(self.fs.cache_manager.get_free_space_needed(0), 0)
+        path = "/tight.bin"
+        old_fd = self.fs.open(path, os.O_RDONLY)
+        old = self._session_for(old_fd)
+        self.assertEqual(self.fs.read(path, block, 0, old_fd), payload[:block])
+        with old.lock:
+            old.error = OSError(errno.EIO, "simulated failure")
+            manager._schedule_background(old)
+        self.assertTrue(old.background_finished.wait(timeout=3.0))
 
-        vfd_b = self.fs.open('/tight.bin', os.O_RDONLY)
-        session_b = self._session_for(vfd_b)
-        self.assertIsNot(session_b, session_a)
-        self.assertEqual(self.fs.read('/tight.bin', 4096, 0, vfd_b), payload[:4096])
-        stats = self.fs._streaming_stats_snapshot()
-        self.assertNotIn("streaming_retained_space_cancellations", stats)
-        self.assertEqual(stats.get("streaming_open_error_cache_space", 0), 0)
-        self.fs.release('/tight.bin', vfd_a)
-        self.fs.release('/tight.bin', vfd_b)
+        new_fd = self.fs.open(path, os.O_RDONLY)
+        new = self._session_for(new_fd)
+        self.assertIsNot(old, new)
+        self.assertEqual(cache.get_total_cache_size(), block)
+        self.assertEqual(self.fs.read(path, block, 0, new_fd), payload[:block])
+        self.assertEqual(cache.get_total_cache_size(), 2 * block)
+        self.assertEqual(self.fs.read(path, block, 0, old_fd), payload[:block])
+        self.fs.release(path, old_fd)
+        self.assertEqual(cache.get_total_cache_size(), block)
+        self.fs.release(path, new_fd)
+        self.assertEqual(cache.get_total_cache_size(), 0)
 
     def test_replaced_session_is_charged_before_its_partial_is_unlinked(self):
         # R3-I2: a cache scan between the unlink and the charge would see
@@ -5269,7 +5062,18 @@ class TestFSStreamingIntegration(unittest.TestCase):
             session_a.error = OSError(errno.EIO, "simulated failure")
             manager._schedule_background(session_a)
         self.assertTrue(session_a.background_finished.wait(timeout=3.0))
-        vfd_b = self.fs.open('/charged.bin', os.O_RDONLY)
+        unlink = manager._unregister_and_unlink
+        seen = []
+
+        def measure_at_unlink(session):
+            unlink(session)
+            self.assertEqual(os.fstat(session.io_fd).st_nlink, 0)
+            cache.mark_cache_size_dirty()
+            seen.append(cache.get_total_cache_size())
+
+        with patch.object(manager, "_unregister_and_unlink", side_effect=measure_at_unlink):
+            vfd_b = self.fs.open('/charged.bin', os.O_RDONLY)
+        self.assertEqual(seen, [block])
         self.assertTrue(session_a.detached)
         self.assertEqual(os.fstat(session_a.io_fd).st_nlink, 0)
         cache.mark_cache_size_dirty()
