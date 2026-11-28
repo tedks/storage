@@ -2167,7 +2167,10 @@ class StreamingReadManager:
 
             with self.prefetch_sessions_lock, session.lock:
                 if session.cache_full and session.refcount == 0 and not self._download_terminal(session):
-                    # The running turn owns the descriptor until its cleanup below.
+                    # This is the session's own pool turn; it cannot be idle.
+                    # Its terminal cleanup below closes the descriptor and
+                    # releases the charge. A stop elsewhere must complete
+                    # the cancellation itself if no turn owns the session.
                     idle = self._stop_background_locked(session)
                     assert not idle, "a session stopped from its own turn cannot be idle"
 
