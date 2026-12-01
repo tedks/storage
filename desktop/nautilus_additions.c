@@ -310,6 +310,27 @@ static gboolean poll_subscription(gpointer data)
 static char *bridge_mount;
 static char *bridge_socket;
 
+static gboolean has_loader_substitution(const char *path)
+{
+    static const char *const tokens[] = { "ORIGIN", "LIB", "PLATFORM" };
+
+    // glibc expands only these tokens. Unbraced names end at a
+    // non-identifier character; other dollar signs are literal.
+    for (const char *dollar = strchr(path, '$'); dollar != NULL;
+         dollar = strchr(dollar + 1, '$')) {
+        gboolean braced = dollar[1] == '{';
+        const char *name = dollar + (braced ? 2 : 1);
+        for (gsize i = 0; i < G_N_ELEMENTS(tokens); i++) {
+            if (!g_str_has_prefix(name, tokens[i]))
+                continue;
+            char next = name[strlen(tokens[i])];
+            if (braced ? next == '}' : !g_ascii_isalnum(next) && next != '_')
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void __attribute__((constructor)) initialize_bridge(void)
 {
     g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
@@ -345,10 +366,10 @@ static void __attribute__((constructor)) initialize_bridge(void)
         if (next != NULL)
             *next++ = '\0';
         struct stat candidate;
-        if (strcmp(entry, self.dli_fname) == 0 ||
-            (have_image && strchr(entry, '/') != NULL && strchr(entry, '$') == NULL &&
-             stat(entry, &candidate) == 0 &&
-             image.st_dev == candidate.st_dev && image.st_ino == candidate.st_ino)) {
+        if (!has_loader_substitution(entry) &&
+            (strcmp(entry, self.dli_fname) == 0 ||
+             (have_image && strchr(entry, '/') != NULL && stat(entry, &candidate) == 0 &&
+              image.st_dev == candidate.st_dev && image.st_ino == candidate.st_ino))) {
             removed = TRUE;
             if (separator == '\0' && kept->len != 0)
                 g_string_truncate(kept, kept->len - 1);
