@@ -61,6 +61,7 @@ sh_test(
     srcs = ["visible_rows.sh"],
     args = ["--monitor-probe", "probe/nautilus"],
     data = [
+        ":caller_preload",
         ":held_mount",
         ":monitor_probe_binary",
         "visible_rows.py",

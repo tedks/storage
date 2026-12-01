@@ -282,15 +282,30 @@ def main():
                         if enabled:
                             alias = root / "bridge-alias.so"
                             alias.symlink_to(args.library)
+                            literal_aliases = [root / "bridge$.so", root / "bridge$ORIGIN_suffix.so"]
+                            for path in literal_aliases:
+                                path.symlink_to(args.library)
+                            caller = root / "caller$.so"
+                            shutil.copyfile("caller-preload.so", caller)
+                            # The expanded paths name a caller library. The literal
+                            # paths are aliases of the bridge and must not match.
+                            tokens = ("$ORIGIN", "${ORIGIN}")
+                            for token in tokens:
+                                (root / token).mkdir()
+                                (root / token / caller.name).symlink_to(args.library)
+                            expected = " : ".join(
+                                ["libm.so.6", str(caller), *(f"{token}/{caller.name}" for token in tokens)]
+                            )
+                            aliases = ":".join(map(str, [alias, *literal_aliases]))
                             printenv = shutil.copy2("/usr/bin/printenv", root / "nautilus")
-                            mixed = dict(quiet_env, LD_PRELOAD=f"{args.library}:libm.so.6:{alias}")
+                            mixed = dict(quiet_env, LD_PRELOAD=f"{args.library}:{expected}:{aliases}")
                             # Multicall coreutils still select printenv from argv[0].
                             retained = subprocess.check_output(
                                 ["printenv", "LD_PRELOAD"], executable=printenv,
-                                env=mixed, text=True, timeout=10,
+                                cwd=root, env=mixed, text=True, timeout=10,
                             )
-                            assert retained == "libm.so.6\n", retained
-                            quiet_env["LD_PRELOAD"] += f":{alias}"
+                            assert retained == f"{expected}\n", retained
+                            quiet_env["LD_PRELOAD"] += f":{aliases}"
                         else:
                             # Keep the preload but change the executable name.
                             probe = Path(shutil.copy2(probe, root / "other-monitor"))

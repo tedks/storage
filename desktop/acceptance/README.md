@@ -25,8 +25,9 @@ nix develop --command bazel test //desktop/acceptance:monitor_lifecycle \
 The lifecycle test observes one late addition on a private GLib main
 context, none on a cancelled monitor, and none in another executable
 that inherited the preload.
-The opted-in probe starts with the bridge and a symlink to it in
-`LD_PRELOAD`, then verifies that the variable is unset before using GIO.
+The opted-in probe checks that bridge aliases, including literal dollar
+signs in filenames, are removed from `LD_PRELOAD`. It also checks that
+the caller list survives byte for byte, including loader substitutions.
 
 ## Verify Nautilus application launches
 
