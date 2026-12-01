@@ -162,7 +162,7 @@ def observe(root, library, nix_bash, caller_preload):
         wrapper.chmod(0o700)
         command = str(wrapper)
     with child([command, "--new-window", (root / "mount").as_uri()],
-               env=env):
+               env=env) as process:
         desktop = Atspi.get_desktop(0)
 
         def application():
