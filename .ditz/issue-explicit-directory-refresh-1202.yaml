@@ -6,8 +6,8 @@ type: feature
 component: desktop
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: in_progress
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-12-02T18:11:56-00:00
 references: []
 log_events:
@@ -19,3 +19,9 @@ log_events:
   who: Ted Smith
   what: started
   comment: ""
+- time: 2026-12-02T18:45:09-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: 'Implemented and qualified in PR #210 at 0689cef. The council cleared the
+    revision and all 49 gate targets passed. Native Nautilus 46.4 and isolated Nautilus
+    50.2.2 passed the refresh fixture. CTO integration is tracked on the PR.'
