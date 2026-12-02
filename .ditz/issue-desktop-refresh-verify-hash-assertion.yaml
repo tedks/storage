@@ -1,0 +1,20 @@
+id: desktop-refresh-verify-hash-assertion
+title: Assert hash requests during overlapping desktop refresh and conflict verification
+desc: 'Extend the two overlapping listing tests with a duplicate file and assert that
+  explicit checksum verification returns both member names and queues hashes in each
+  completion order. PR #210 now covers snapshot order and warm opens. Ordinary manual
+  checksum scheduling already has separate coverage. This follow-up adds a regression
+  for preserving verification work during publication fencing.'
+type: task
+component: desktop
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-02T18:41:58-00:00
+references: []
+log_events:
+- time: 2026-12-02T18:41:58-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
