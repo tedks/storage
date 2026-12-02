@@ -157,6 +157,10 @@ def observe(root, library):
             assert "added-row.txt" not in labels(frame)
             keyboard.ctrl("t")
             until(lambda: same_directory_tabs() == 2, "Ctrl+T did not duplicate the current location")
+            # The exported URI can arrive while the new view is still
+            # loading. Allow the tab to settle before sending Reload.
+            observe_no_scan(2, "opening the duplicate tab initiated a server scan")
+            keyboard.focus("refresh-folder")
             keyboard.ctrl("r")
             observe_no_scan(2, "Reloads accumulated across tabs")
             keyboard.ctrl("w")
@@ -185,6 +189,8 @@ def observe(root, library):
             observe_no_scan(4, "expired gestures counted")
             keyboard.ctrl("t")
             until(lambda: same_directory_tabs() == 2, "new tab did not display the current folder")
+            observe_no_scan(4, "opening the new tab initiated a server scan")
+            keyboard.focus("refresh-folder")
             keyboard.f5()
             keyboard.f5()
             keyboard.f5()
