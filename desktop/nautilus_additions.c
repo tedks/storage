@@ -12,7 +12,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define MAX_PATH_BYTES 768
+#include "nautilus_control.h"
+
 #define MAX_NAME_BYTES 255
 #define MAX_ADDITIONS 128
 #define MAX_RESPONSE_BYTES 67584
@@ -72,7 +73,7 @@ static void additions_free(gpointer data)
     g_free(additions);
 }
 
-static char *hex_encode(const char *raw)
+char *storage_hex_encode(const char *raw)
 {
     static const char alphabet[] = "0123456789abcdef";
     gsize length = strlen(raw);
@@ -166,20 +167,20 @@ static gboolean socket_ready(GSocket *socket, GIOCondition mode, gint64 deadline
 
 /* Resolve in the worker. NO_XDEV relative to the selected FUSE root
  * rejects nested mounts, and NO_SYMLINKS keeps the virtual key literal. */
-static guint64 mount_id(const Subscription *sub)
+guint64 storage_mount_id(const char *mount, const char *relative)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
         .resolve = RESOLVE_NO_SYMLINKS,
     };
-    int root = syscall(SYS_openat2, AT_FDCWD, sub->mount, &how, sizeof(how));
+    int root = syscall(SYS_openat2, AT_FDCWD, mount, &how, sizeof(how));
     if (root < 0)
         return 0;
     struct statfs fs;
     struct statx info;
     guint64 id = 0;
     how.resolve |= RESOLVE_NO_XDEV | RESOLVE_BENEATH;
-    int directory = syscall(SYS_openat2, root, sub->relative, &how, sizeof(how));
+    int directory = syscall(SYS_openat2, root, relative, &how, sizeof(how));
     if (directory >= 0 && fstatfs(root, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC &&
         statx(root, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_MNT_ID, &info) == 0 &&
         (info.stx_mask & STATX_MNT_ID))
@@ -190,12 +191,12 @@ static guint64 mount_id(const Subscription *sub)
     return id;
 }
 
-static Additions *request_additions(const Subscription *sub)
+char *storage_control_frame(const char *endpoint, const char *request, gsize limit, gsize *length)
 {
     g_autoptr(GSocketClient) client = g_socket_client_new();
     g_socket_client_set_enable_proxy(client, FALSE);
     g_socket_client_set_timeout(client, 1);
-    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(sub->endpoint);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(endpoint);
     g_autoptr(GSocketConnection) connection =
         g_socket_client_connect(client, G_SOCKET_CONNECTABLE(address), NULL, NULL);
     if (connection == NULL)
@@ -205,6 +206,37 @@ static Additions *request_additions(const Subscription *sub)
     if (peer == NULL || g_credentials_get_unix_user(peer, NULL) != geteuid())
         return NULL;
 
+    g_socket_set_blocking(socket, FALSE);
+    gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+    gsize sent = 0;
+    gsize request_length = strlen(request);
+    while (sent < request_length && socket_ready(socket, G_IO_OUT, deadline)) {
+        gssize written = g_socket_send(socket, request + sent, request_length - sent, NULL, NULL);
+        if (written <= 0)
+            return NULL;
+        sent += written;
+    }
+    if (sent != request_length)
+        return NULL;
+
+    g_autofree char *frame = g_malloc(limit);
+    gsize received = 0;
+    while (received < limit && socket_ready(socket, G_IO_IN, deadline)) {
+        gssize count = g_socket_receive(socket, frame + received, limit - received, NULL, NULL);
+        if (count <= 0)
+            return NULL;
+        char *lf = memchr(frame + received, '\n', count);
+        if (lf != NULL) {
+            *length = lf - frame;
+            return g_steal_pointer(&frame);
+        }
+        received += count;
+    }
+    return NULL;
+}
+
+static Additions *request_additions(const Subscription *sub)
+{
     g_autofree char *cursor = sub->generation == NULL
         ? g_strdup_printf("\"since_us\":%" G_GINT64_FORMAT, sub->attached)
         : g_strdup_printf("\"generation\":\"%s\",\"after\":%" G_GINT64_FORMAT,
@@ -213,32 +245,9 @@ static Additions *request_additions(const Subscription *sub)
         g_strdup_printf("{\"command\":\"desktop.additions.v1\",\"mount_hex\":\"%s\","
                         "\"directory_hex\":\"%s\",%s}\n",
                         sub->mount_hex, sub->directory_hex, cursor);
-    g_socket_set_blocking(socket, FALSE);
-    gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
-    gsize sent = 0;
-    gsize length = strlen(request);
-    while (sent < length && socket_ready(socket, G_IO_OUT, deadline)) {
-        gssize written = g_socket_send(socket, request + sent, length - sent, NULL, NULL);
-        if (written <= 0)
-            return NULL;
-        sent += written;
-    }
-    if (sent != length)
-        return NULL;
-
-    g_autofree char *frame = g_malloc(MAX_RESPONSE_BYTES);
-    gsize received = 0;
-    while (received < MAX_RESPONSE_BYTES && socket_ready(socket, G_IO_IN, deadline)) {
-        gssize count = g_socket_receive(socket, frame + received,
-                                        MAX_RESPONSE_BYTES - received, NULL, NULL);
-        if (count <= 0)
-            return NULL;
-        char *lf = memchr(frame + received, '\n', count);
-        if (lf != NULL)
-            return parse_additions(frame, lf - frame, sub);
-        received += count;
-    }
-    return NULL;
+    gsize length;
+    g_autofree char *frame = storage_control_frame(sub->endpoint, request, MAX_RESPONSE_BYTES, &length);
+    return frame != NULL ? parse_additions(frame, length, sub) : NULL;
 }
 
 static void worker(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
@@ -246,12 +255,12 @@ static void worker(GTask *task, gpointer source, gpointer data, GCancellable *ca
     (void)source;
     (void)cancellable;
     const Subscription *sub = data;
-    guint64 id = mount_id(sub);
+    guint64 id = storage_mount_id(sub->mount, sub->relative);
     Additions *additions = NULL;
     if (id != 0 && (sub->mount_id == 0 || id == sub->mount_id)) {
         additions = request_additions(sub);
         if (additions != NULL) {
-            if (additions->names->len != 0 && id != mount_id(sub))
+            if (additions->names->len != 0 && id != storage_mount_id(sub->mount, sub->relative))
                 g_clear_pointer(&additions, additions_free);
             else
                 additions->mount_id = id;
@@ -344,6 +353,7 @@ static void __attribute__((constructor)) initialize_bridge(void)
     bridge_socket = g_strdup(g_getenv("STORAGE_NAUTILUS_SOCKET"));
     g_unsetenv("STORAGE_NAUTILUS_MOUNT");
     g_unsetenv("STORAGE_NAUTILUS_SOCKET");
+    storage_observe_reload(bridge_mount, bridge_socket);
 
     const char *preload = g_getenv("LD_PRELOAD");
     Dl_info self;
@@ -431,8 +441,8 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     sub->directory = g_object_ref(file);
     sub->mount = g_strdup(mount);
     sub->relative = g_strdup(path[base] == '\0' ? "." : path + base + 1);
-    sub->mount_hex = hex_encode(mount);
-    sub->directory_hex = hex_encode(relative);
+    sub->mount_hex = storage_hex_encode(mount);
+    sub->directory_hex = storage_hex_encode(relative);
     sub->endpoint = g_strdup(socket);
     sub->attached = attached;
     GSource *poll = g_timeout_source_new(POLL_MS);

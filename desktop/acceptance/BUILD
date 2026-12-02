@@ -20,6 +20,19 @@ sh_test(
     timeout = "moderate",
 )
 
+sh_test(
+    name = "refresh_rows",
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    srcs = ["refresh_rows.sh"],
+    data = [
+        ":held_mount",
+        "refresh_rows.py",
+        "visible_rows.py",
+    ],
+    tags = ["local", "manual"],
+    timeout = "moderate",
+)
+
 genrule(
     name = "caller_preload",
     srcs = ["caller_preload.c"],
