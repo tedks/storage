@@ -9,13 +9,15 @@ A person browsing Storage can deliberately bypass the directory freshness window
 ## Progress
 
 - [x] (2026-12-02 18:00Z) Ran the initial Nautilus 46.4 tracer in a private Xvfb and D-Bus session.
-- [ ] Implement and test the bounded directory request and cached-child revalidation.
-- [ ] Prove deliberate gestures and the resulting rows in an isolated Nautilus window.
+- [x] (2026-12-02 18:14Z) Implemented the bounded directory request and lazy cached-child revalidation.
+- [x] (2026-12-02 18:17Z) Proved deliberate Ctrl+R gestures and the resulting rows on isolated Nautilus 46.4 and 50.2.2.
+- [x] (2026-12-02 18:20Z) Exercised partial refresh, retained rows and gesture expiry with F5 in native Nautilus.
 - [ ] Publish and review the staged-deployment PR and record the gate results.
 
 ## Surprises & Discoveries
 
 The private Nautilus window exported the parameterless `reload` action under `org.gtk.Actions`. Ctrl+R re-enumerated the folder. Rapid gestures can overlap, so enumeration traces cannot count gestures.
+Nautilus 50 moved the action into its tab's GTK action group. The bridge observes the documented GTK registration call and then listens to the same GAction activation signal.
 
 ## Decision Log
 
@@ -23,7 +25,7 @@ On December 2, Codex chose to test observation of the window's GTK action via it
 
 ## Outcomes & Retrospective
 
-The initial tracer established a direct action surface. The remaining milestones test whether it supports the full interaction.
+The isolated desktop tests showed the changed rows in the same view and read the replacement bytes on the next open under both day-long windows. The focused control test confirms a partial observation retains failed-member names and attributes and that an all-member outage preserves the previous snapshot.
 
 ## Context and Orientation
 
@@ -37,7 +39,11 @@ Publish immediate child names and listing attributes using existing union rules,
 
 ## Concrete Steps
 
-From the worktree run the focused control and revalidation targets through Bazel inside `nix develop`. The desktop test under `desktop/acceptance` uses temporary members, a private home and D-Bus, and Xvfb. Run `scripts/run-gates.sh` against the clean final commit under the shared gate lock.
+From the worktree run the focused control and revalidation targets.
+
+    nix develop --command bazel test //tests:storage_test_cli_control //tests:storage_test_fs_namespace_integration //tests:storage_test_fs_revalidate --test_output=errors
+
+Build `//desktop:nautilus_bridge` inside the development shell and run the `//desktop/acceptance:refresh_rows` test with the paths to the bridge and Xvfb in `--test_arg=--library=...` and `--test_arg=--xvfb=...`. The test uses temporary members, a private home and D-Bus, and Xvfb. Run `scripts/run-gates.sh` against the clean final commit under the shared gate lock.
 
 ## Validation and Acceptance
 
@@ -56,3 +62,4 @@ This branch targets `deploy/host-desktop-20261123`. Integration and deployment b
 Extend the existing owner socket with a directory-scoped start/status command. Load the adapter into the opted-in Nautilus invocation using the existing bridge launcher.
 
 2026-12-02: Added the initial tracer observations and implementation plan.
+2026-12-02: Recorded the Nautilus 50 tab action and isolated acceptance results.

@@ -351,6 +351,11 @@ default for tools that need a complete first pass. Directory lookups and writes
 keep their usual member precedence. An already-open file manager needs a refresh
 or a supported desktop notification to enumerate again.
 
+With the [Nautilus bridge](desktop/README.md), press Ctrl+R or F5 three times
+within five seconds in the same tab and folder to refresh it from Storage's
+members. Nautilus reloads the view after the scan publishes. The next new open
+can revalidate clean cached children even within `revalidate_after`.
+
 Member requests for a browse of one directory, 2 SSH members, 20 entries,
 a 6 s window (the remote gate's `test_mounted_browse_request_budget`):
 
@@ -733,6 +738,7 @@ Implemented:
 
 - Local, SSH/SFTP and rsync storage members (SFTP for reads, rsync for writes); one Paramiko connection per compatible SSH identity within the mount, with a shared pool of SFTP channels
 - Directory listings fresh for `revalidate_after` and refreshed in the background after it, answering `stat` and missing names without a member round trip
+- Opt-in Nautilus server refresh for the current folder, with direct-child revalidation on the next new open
 - Local cache with LRU eviction, revalidated against the member on open (`revalidate_after`); streaming cold reads with background prefetch that stops when readers close early (`streaming_keep_after_close`)
 - Member timestamps and stat attributes preserved on regular-file cache fills, including streaming reads. Legacy CLEAN cache entries report recovered source mtime when their recorded evidence agrees.
 - Background sync workers with retry; N-way replication configured per directory through xattrs
