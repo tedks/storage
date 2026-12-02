@@ -64,7 +64,10 @@ def observe(root, library):
     elsewhere = root / "mount/other-folder"
     first = root / "first/refresh-folder"
     warm = here / "warm-row.txt"
+    same_size = here / "mtime-row.txt"
     assert warm.read_bytes() == b"old bytes"
+    assert same_size.read_bytes() == b"mtime old"
+    until(lambda: "retained-row.txt" in os.listdir(here), "initial union is incomplete")
     env = dict(os.environ, GSETTINGS_BACKEND="keyfile")
     subprocess.run(["/usr/bin/gsettings", "set", "org.gnome.nautilus.preferences",
                     "default-folder-viewer", "list-view"], env=env, check=True)
@@ -85,6 +88,12 @@ def observe(root, library):
     def listings(directory):
         return sum(line.endswith(f" /{directory}")
                    for line in (root / "listings").read_text().splitlines())
+
+    def observe_no_scan(expected, message):
+        until_time = time.monotonic() + 0.6
+        while time.monotonic() < until_time:
+            assert listings("refresh-folder") == expected, message
+            time.sleep(0.05)
 
     with child(["/usr/bin/nautilus", "--new-window", here.as_uri()], env=env) as process:
         Atspi.init()
@@ -129,46 +138,54 @@ def observe(root, library):
         (first / "size-row.txt").write_bytes(b"x" * 53)
         (first / "added-row.txt").touch()
         (first / "warm-row.txt").write_bytes(b"new longer member bytes")
+        member_mtime = first / "mtime-row.txt"
+        old_mtime = member_mtime.stat().st_mtime
+        member_mtime.write_bytes(b"mtime new")
+        os.utime(member_mtime, (old_mtime + 5, old_mtime + 5))
         (root / "second/other-folder/unrelated-new.txt").touch()
 
         for _ in range(4):
             assert "added-row.txt" not in os.listdir(here)
         assert warm.read_bytes() == b"old bytes"
+        assert same_size.read_bytes() == b"mtime old"
         keyboard = XKeyboard()
         try:
             keyboard.focus("refresh-folder")
             keyboard.ctrl("r")
             keyboard.ctrl("r")
-            assert listings("refresh-folder") == 2
+            observe_no_scan(2, "two Reloads initiated a server scan")
             assert "added-row.txt" not in labels(frame)
             keyboard.ctrl("t")
             until(lambda: same_directory_tabs() == 2, "Ctrl+T did not duplicate the current location")
             keyboard.ctrl("r")
-            assert listings("refresh-folder") == 2, "Reloads accumulated across tabs"
+            observe_no_scan(2, "Reloads accumulated across tabs")
             keyboard.ctrl("w")
             until(lambda: same_directory_tabs() == 1, "Ctrl+W did not restore the first tab")
 
             keyboard.ctrl("r")
             keyboard.ctrl("r")
-            assert listings("refresh-folder") == 2
+            observe_no_scan(2, "the initial tab retained pre-switch gestures")
             keyboard.ctrl("r")
             until(lambda: listings("refresh-folder") == 4, "third Reload did not trigger one member scan each")
             until(lambda: {"added-row.txt", "53 bytes"} <= labels(frame)
                   and "removed-row.txt" not in labels(frame),
                   "current window did not show the addition, removal and changed size")
             assert warm.read_bytes() == b"new longer member bytes"
+            assert same_size.read_bytes() == b"mtime new"
             assert "unrelated-new.txt" not in labels(other)
             assert listings("other-folder") == 2
             keyboard.ctrl("r")
             keyboard.ctrl("r")
-            time.sleep(0.6)
-            assert listings("refresh-folder") == 4, "completion reload was counted as a gesture"
+            observe_no_scan(4, "completion reload was counted as a gesture")
             time.sleep(5.1)
             (root / "fail-second").touch()
             (root / "second/refresh-folder/retained-row.txt").unlink()
             (first / "partial-row.txt").touch()
             keyboard.f5()
-            assert listings("refresh-folder") == 4, "expired gestures counted"
+            observe_no_scan(4, "expired gestures counted")
+            keyboard.ctrl("t")
+            until(lambda: same_directory_tabs() == 2, "new tab did not display the current folder")
+            keyboard.f5()
             keyboard.f5()
             keyboard.f5()
             until(lambda: listings("refresh-folder") == 6, "three F5 presses did not reach both members")
@@ -179,8 +196,9 @@ def observe(root, library):
 
         print("Three Ctrl+R gestures refreshed one tab and two members exactly once. "
               "The same view showed an addition, removal and new size. "
-              "A new open returned new warm-file bytes. Other tabs and completion did not count. "
-              "Three F5 gestures published a partial result and retained the offline member's row.",
+              "New opens returned updated warm bytes after size and mtime-only changes. "
+              "Other tabs and completion did not count. Three F5 gestures in a new tab "
+              "published a partial result and retained the offline member's row.",
               flush=True)
 
 

@@ -9,10 +9,11 @@ set to a day, it verifies that ordinary directory reads and Reloads
 spread across tabs never request a server scan. Three Reloads in one tab
 cause one list per member and the original window shows the addition,
 removal and changed size. A new open then reads the updated bytes of a
-warm cached file. Two further keys check that the automatic reload did
+warm cached file, including a same-size change with a different mtime.
+Two further keys check that the automatic reload did
 not count toward another gesture. After those keys expire, three F5
-presses publish a healthy member's addition and retain an offline
-member's row in the same view.
+presses in a newly opened tab publish a healthy member's addition and
+retain an offline member's row.
 
 The test also needs `xwininfo` and `libXtst` to drive the private
 display. Build the bridge and run the test from the worktree.

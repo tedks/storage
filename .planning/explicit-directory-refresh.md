@@ -12,7 +12,8 @@ A person browsing Storage can deliberately bypass the directory freshness window
 - [x] (2026-12-02 18:14Z) Implemented the bounded directory request and lazy cached-child revalidation.
 - [x] (2026-12-02 18:17Z) Proved deliberate Ctrl+R gestures and the resulting rows on isolated Nautilus 46.4 and 50.2.2.
 - [x] (2026-12-02 18:20Z) Exercised partial refresh, retained rows and gesture expiry with F5 in native Nautilus.
-- [ ] Publish and review the staged-deployment PR and record the gate results.
+- [x] (2026-12-02 18:26Z) Published PR #210 and received a full gate receipt for its first implementation commit.
+- [x] (2026-12-02 18:31Z) Reproduced and corrected the first review findings. The PR records review and gate results for each pushed revision.
 
 ## Surprises & Discoveries
 
@@ -26,6 +27,7 @@ On December 2, Codex chose to test observation of the window's GTK action via it
 ## Outcomes & Retrospective
 
 The isolated desktop tests showed the changed rows in the same view and read the replacement bytes on the next open under both day-long windows. The focused control test confirms a partial observation retains failed-member names and attributes and that an all-member outage preserves the previous snapshot.
+Review reproduced in-flight child stats and warm-file checks outrunning the scan's observation time. The fix fences both at publication and keeps the observation time for freshness. Ordinary partial retries also keep the offline member's previously visible attributes.
 
 ## Context and Orientation
 
@@ -63,3 +65,4 @@ Extend the existing owner socket with a directory-scoped start/status command. L
 
 2026-12-02: Added the initial tracer observations and implementation plan.
 2026-12-02: Recorded the Nautilus 50 tab action and isolated acceptance results.
+2026-12-02: Recorded publication fencing and continued retention across partial retries.

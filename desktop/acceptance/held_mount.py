@@ -57,6 +57,7 @@ def mount_refresh_fixture(root):
     (first / "refresh-folder/removed-row.txt").write_bytes(b"old")
     (first / "refresh-folder/size-row.txt").write_bytes(b"tiny")
     (first / "refresh-folder/warm-row.txt").write_bytes(b"old bytes")
+    (first / "refresh-folder/mtime-row.txt").write_bytes(b"mtime old")
     (second / "refresh-folder/retained-row.txt").write_bytes(b"retained")
     (second / "other-folder/other-row.txt").write_bytes(b"quiet")
     os.environ["STORAGE_EXPERIMENTAL_DESKTOP_ADDITIONS"] = "1"

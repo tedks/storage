@@ -17,6 +17,8 @@ and Nautilus reloads that view automatically when Storage publishes. If
 you switch tabs or navigate away, the scan can finish in Storage without
 reloading the new view. Separate directory reads, tab openings, monitor
 events and the automatic reload do not count toward the gesture.
+Overlapping requests for the same folder share its active scan. A new
+gesture after completion starts another scan.
 The bridge observes the existing GTK Reload action, which is registered
 on the window in Nautilus 46.4 and on each tab in Nautilus 50.2.2. Both
 versions have been exercised with isolated Nautilus sessions.
