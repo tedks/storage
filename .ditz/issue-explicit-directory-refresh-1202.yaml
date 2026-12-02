@@ -6,8 +6,8 @@ type: feature
 component: desktop
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: in_progress
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-12-02T18:11:56-00:00
 references: []
 log_events:
@@ -33,3 +33,9 @@ log_events:
   who: Ted Smith
   what: started
   comment: ""
+- time: 2026-12-02T19:11:31-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: 'Closed both CTO lead findings on PR #210 at 0eb8d3c. Four synthetic cases
+    reproduced the old failures and pass with the fixes. Independent lead and council
+    cleared the exact head, and all 49 local gate targets passed.'
