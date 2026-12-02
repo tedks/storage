@@ -1862,7 +1862,8 @@ class StorageFS(Operations):
             return
 
         listed_at = self._listing_confirms_baseline(resolved, backend, members)
-        if listed_at is not None and refresh is not None and listed_at < refresh.listed_at:
+        if (listed_at is not None and refresh is not None
+                and listed_at != refresh.listed_at and listed_at < refresh.published_at):
             listed_at = None
         if listed_at is not None:
             # Dated from the member read behind the listing, not from now:

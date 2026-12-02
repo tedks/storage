@@ -361,6 +361,59 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_verify_finishing_before_refresh_leaves_the_explicit_scan_authoritative(self):
+        self.check_overlapping_verify(verify_first=True)
+
+    def test_verify_finishing_after_refresh_cannot_replace_the_explicit_result(self):
+        self.check_overlapping_verify(verify_first=False)
+
+    def check_overlapping_verify(self, *, verify_first):
+        first = self.members[0] / "here"
+        warm = first / "warm.txt"
+        warm.write_bytes(b"old")
+        self.assertEqual(b"old", self.read("/here/warm.txt"))
+        self.assertIn("warm.txt", self.fs.readdir("/here", 0))
+        namespace = self.fs.namespace
+        previous = namespace.readdir_snapshot["/here"]
+        scan_entered, release_scan = threading.Event(), threading.Event()
+        verify_read, release_verify = threading.Event(), threading.Event()
+        list_first = self.backends["first"].listdir_attrs
+
+        def list_member(path):
+            if not scan_entered.is_set():
+                scan_entered.set()
+                if not release_scan.wait(5):
+                    raise TimeoutError("test did not release the explicit scan")
+                return list_first(path)
+            older = list_first(path)
+            verify_read.set()
+            if not release_verify.wait(5):
+                raise TimeoutError("test did not release verification")
+            return older
+
+        with patch.object(self.backends["first"], "listdir_attrs", side_effect=list_member), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                refresh = self.start()
+                self.assertTrue(scan_entered.wait(5))
+                verify = pool.submit(namespace.verify_listing, "/here")
+                self.assertTrue(verify_read.wait(5))
+                warm.write_bytes(b"new and longer")
+                (first / "new.txt").touch()
+                if verify_first:
+                    release_verify.set()
+                    verify.result(timeout=5)
+                    self.assertIs(namespace.readdir_snapshot["/here"], previous)
+                release_scan.set()
+                self.assertEqual("ok", self.finish(refresh))
+                release_verify.set()
+                verify.result(timeout=5)
+            finally:
+                release_scan.set()
+                release_verify.set()
+        self.assertIn("new.txt", self.fs.readdir("/here", 0))
+        self.assertEqual(b"new and longer", self.read("/here/warm.txt"))
+
 
 class TestFSNamespaceIntegration(unittest.TestCase):
     def setUp(self):

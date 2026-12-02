@@ -1736,6 +1736,9 @@ class NamespaceService:
             with self.listing_lock:
                 if (
                     self._listing_generation[path] == ticket.generation
+                    # Manual checksum verification may scan concurrently,
+                    # but its older observation cannot settle this view.
+                    and (explicit_result is not None or path not in self._explicit_pending)
                     and started_at >= self._listing_as_of.get(path, float("-inf"))
                     # A name split by size was split from sizes read before a
                     # change to it: the listing would show the conflict view
@@ -1777,6 +1780,9 @@ class NamespaceService:
                         if retained:
                             self._explicit_retained[path] = (started_at, retained)
                     if explicit_result is not None:
+                        # Any verifier already in flight keeps its hash work
+                        # but cannot publish a listing over this refresh.
+                        self._listing_generation[path] += 1
                         # Discard only this directory's child stats. The
                         # publication time also fences stats still in flight.
                         for key in list(self._stat_memo):

@@ -28,6 +28,7 @@ On December 2, Codex chose to test observation of the window's GTK action via it
 
 The isolated desktop tests showed the changed rows in the same view and read the replacement bytes on the next open under both day-long windows. The focused control test confirms a partial observation retains failed-member names and attributes and that an all-member outage preserves the previous snapshot.
 Review reproduced in-flight child stats and warm-file checks outrunning the scan's observation time. The fix fences both at publication and keeps the observation time for freshness. Ordinary partial retries also keep the offline member's previously visible attributes.
+The second review reproduced an overlapping checksum-verification scan publishing older attributes. That scan can still schedule its hashes, while the explicit refresh fences overlapping listing publications. The regression controls both completion orders.
 
 ## Context and Orientation
 
