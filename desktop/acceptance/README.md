@@ -1,4 +1,32 @@
-# Verify late additions in a real Nautilus window
+# Verify Storage in real Nautilus windows
+
+## Explicit server refresh
+
+`refresh_rows` uses a fresh Nautilus process, private Xvfb and D-Bus,
+and a disposable two-member FUSE mount. It sends actual Ctrl+R keystrokes
+and reads the current window through AT-SPI. With both freshness windows
+set to a day, it verifies that ordinary directory reads and Reloads
+spread across tabs never request a server scan. Three Reloads in one tab
+cause one list per member and the original window shows the addition,
+removal and changed size. A new open then reads the updated bytes of a
+warm cached file, including a same-size change with a different mtime.
+Two further keys check that the automatic reload did
+not count toward another gesture. After those keys expire, three F5
+presses in a newly opened tab publish a healthy member's addition and
+retain an offline member's row.
+
+The test also needs `xwininfo` and `libXtst` to drive the private
+display. Build the bridge and run the test from the worktree.
+
+```sh
+nix develop --command bazel build //desktop:nautilus_bridge
+nix develop --command bazel test //desktop/acceptance:refresh_rows \
+  --nocache_test_results --test_output=errors \
+  --test_arg=--library="$PWD/bazel-bin/desktop/libstorage-nautilus.so" \
+  --test_arg=--xvfb="$(command -v Xvfb)"
+```
+
+## Progressive additions
 
 This opt-in Linux test opens two windows in a fresh Nautilus process under a private X display, D-Bus session and home directory. It serves two temporary Storage members and holds one listing until the first row appears. It then opens another location, releases the member, confirms a separate client can enumerate the late child and checks both original windows through AT-SPI. The test repeats with the adapter enabled. With the adapter disabled the late row must stay absent during the observation window.
 

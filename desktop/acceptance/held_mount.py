@@ -13,6 +13,9 @@ def main():
     root = Path(sys.argv[1])
     for directory in ("mount", "cache", "first", "second"):
         (root / directory).mkdir()
+    if "--refresh" in sys.argv[2:]:
+        mount_refresh_fixture(root)
+        return
     (root / "first" / "first-visible.txt").write_bytes(b"first")
 
     class HeldListing(LocalBackend):
@@ -35,6 +38,35 @@ def main():
         str(root / "mount"), root / "cache", root / "index", members,
         16 << 20, foreground=True, fuse_threads=True, allow_other=False,
         progressive_listings=True, streaming_reads=True, negative_timeout=0,
+    )
+
+
+def mount_refresh_fixture(root):
+    class TracedMember(LocalBackend):
+        def listdir_attrs(self, path):
+            with (root / "listings").open("a") as trace:
+                trace.write(f"{self.name} {path}\n")
+            if (root / f"fail-{self.name}").exists():
+                raise TimeoutError("synthetic member failure")
+            return super().listdir_attrs(path)
+
+    first, second = root / "first", root / "second"
+    for member in (first, second):
+        for name in ("refresh-folder", "other-folder"):
+            (member / name).mkdir()
+    (first / "refresh-folder/removed-row.txt").write_bytes(b"old")
+    (first / "refresh-folder/size-row.txt").write_bytes(b"tiny")
+    (first / "refresh-folder/warm-row.txt").write_bytes(b"old bytes")
+    (first / "refresh-folder/mtime-row.txt").write_bytes(b"mtime old")
+    (second / "refresh-folder/retained-row.txt").write_bytes(b"retained")
+    (second / "other-folder/other-row.txt").write_bytes(b"quiet")
+    os.environ["STORAGE_EXPERIMENTAL_DESKTOP_ADDITIONS"] = "1"
+    mount_storage(
+        str(root / "mount"), root / "cache", root / "index",
+        {member.name: TracedMember(member.name, str(member)) for member in (first, second)},
+        16 << 20, foreground=True, fuse_threads=True, allow_other=False,
+        progressive_listings=True, negative_timeout=0,
+        readdir_ttl=86400, revalidate_after=86400,
     )
 
 

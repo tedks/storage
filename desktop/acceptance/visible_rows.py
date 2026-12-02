@@ -39,7 +39,7 @@ def child(args, **options):
                     process.kill()
 
 
-def start_case(root, args, enabled):
+def start_case(root, args, enabled, *, session_script=__file__, session_timeout=45):
     home = root / "home"
     runtime = root / "runtime"
     runtime.mkdir(mode=0o700)
@@ -55,7 +55,7 @@ def start_case(root, args, enabled):
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
                XDG_STATE_HOME=str(home / ".local/state"), XDG_DATA_DIRS="/usr/local/share:/usr/share",
                XDG_CONFIG_DIRS="/etc/xdg", GSETTINGS_BACKEND="memory", GTK_A11Y="atspi", GIO_USE_VFS="local",
-               NO_AT_BRIDGE="0", GDK_BACKEND="x11", LANG="C.UTF-8", PATH="/usr/bin:/bin")
+               NO_AT_BRIDGE="0", GDK_BACKEND="x11", XDG_SESSION_TYPE="x11", LANG="C.UTF-8", PATH="/usr/bin:/bin")
     # One private cookie. The wildcard display field permits -displayfd to select a free display.
     auth = root / "xauthority"
     fields = (b"", b"", b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16))
@@ -75,13 +75,13 @@ def start_case(root, args, enabled):
             if not display.isdigit():
                 raise RuntimeError("Xvfb failed to allocate a display")
             env["DISPLAY"] = ":" + display.decode()
-            session = ["/usr/bin/dbus-run-session", "--", sys.executable, __file__,
+            session = ["/usr/bin/dbus-run-session", "--", sys.executable, session_script,
                        "--session", str(root)]
             if enabled:
                 session.extend(["--library", args.library])
             if args.nix_bash:
                 session.extend(["--nix-bash", args.nix_bash, "--caller-preload", args.caller_preload])
-            subprocess.run(session, check=True, env=env, timeout=45)
+            subprocess.run(session, check=True, env=env, timeout=session_timeout)
     finally:
         os.close(read_fd)
         if write_fd is not None:

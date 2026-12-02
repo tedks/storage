@@ -18,13 +18,510 @@ from fuse import FuseOSError
 from storage.backends.base import ChecksumUnavailable
 from storage.backends.local import LocalBackend
 from storage.checksums import ChecksumRecord, fast_checksum_bytes
-from storage.control import request_control_payload
+from storage.control import ControlError, request_control_payload
 from storage.desktop_additions import DesktopAdditions
 from storage.fs import StorageFS
 from storage.member_repairs import MemberRepairs
 from storage.links import link_checksum
 from storage.models import FileLocation, FileMetadata, SyncStatus
 from storage.sync import DirOperation
+
+
+class TestExplicitDirectoryRefresh(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="storage-refresh-", dir="/tmp")
+        self.addCleanup(self.scratch.cleanup)
+        root = Path(self.scratch.name)
+        self.mount = root / "mount"
+        self.cache = root / "cache"
+        self.cache.mkdir()
+        self.members = [root / name for name in ("first", "second")]
+        for member in self.members:
+            for folder in ("here", "elsewhere", "here/nested"):
+                (member / folder).mkdir(parents=True, exist_ok=True)
+        self.backends = {p.name: LocalBackend(p.name, str(p)) for p in self.members}
+        self.fs = StorageFS(
+            cache_root=self.cache, state_db=root / "index", backends=self.backends,
+            cache_size=10 * 1024 * 1024, start_sync=False, revalidate_after=86400,
+            readdir_ttl=86400, desktop_mountpoint=self.mount,
+        )
+        self.addCleanup(self.fs.state_manager.close)
+        self.addCleanup(self.fs.namespace.shutdown)
+        self.addCleanup(self.fs._checksum_queues.shutdown)
+        self.fs._streaming_manager.init()
+        self.addCleanup(self.fs._streaming_manager.destroy)
+
+    def request(self, path="/here", **cursor):
+        request = {"command": "desktop.refresh.v1", "mount_hex": os.fsencode(self.mount).hex(),
+                   "directory_hex": os.fsencode(path).hex(), **cursor}
+        return request_control_payload(self.cache, json.dumps(request).encode(), 2)
+
+    def start(self, path="/here"):
+        receipt = self.request(path, since_us=time.monotonic_ns() // 1000)
+        self.assertEqual("queued", receipt["status"])
+        return receipt["id"]
+
+    def finish(self, job, path="/here"):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = self.request(path, id=job)["status"]
+            if result != "queued":
+                return result
+            time.sleep(0.01)
+        self.fail("Explicit refresh did not finish")
+
+    def read(self, path):
+        fd = self.fs.open(path, os.O_RDONLY)
+        try:
+            return self.fs.read(path, 4096, 0, fd)
+        finally:
+            self.fs.release(path, fd)
+
+    def test_refresh_serves_updates_with_high_ttls_and_coalesces(self):
+        first, second = self.members
+        for name in ("changed.txt", "cold-stat.txt", "gone.txt", "warm.txt", "kept-on-second"):
+            (first / "here" / name).write_bytes(b"old")
+        (second / "here/kept-on-second").write_bytes(b"duplicate kept")
+        (first / "elsewhere/other.txt").write_bytes(b"old")
+        (first / "here/nested/nested.txt").write_bytes(b"old")
+        # Exercise a cold child stat memo as well as the listing fast path.
+        self.assertEqual(3, self.fs.getattr("/here/cold-stat.txt")["st_size"])
+        self.assertEqual(b"old", self.read("/here/warm.txt"))
+        self.assertEqual(b"old", self.read("/elsewhere/other.txt"))
+        self.assertEqual(b"old", self.read("/here/nested/nested.txt"))
+        self.assertIn("gone.txt", self.fs.readdir("/here", 0))
+        self.assertIn("other.txt", self.fs.readdir("/elsewhere", 0))
+        old_other = self.fs.namespace.readdir_snapshot["/elsewhere"]
+        for file in (first / "here/warm.txt", first / "here/changed.txt",
+                     first / "elsewhere/other.txt", first / "here/nested/nested.txt"):
+            file.write_bytes(b"changed and longer")
+        for name in ("gone.txt", "cold-stat.txt", "kept-on-second"):
+            (first / "here" / name).unlink()
+        (first / "here/new.txt").write_bytes(b"new")
+        self.assertNotIn("new.txt", self.fs.readdir("/here", 0))
+        self.assertEqual(b"old", self.read("/here/warm.txt"))
+
+        entered, release = threading.Event(), threading.Event()
+        list_first = self.backends["first"].listdir_attrs
+
+        def hold(path):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test failed to release scan")
+            return list_first(path)
+
+        with patch.object(self.backends["first"], "listdir_attrs", side_effect=hold) as one, \
+             patch.object(self.backends["second"], "listdir_attrs",
+                          wraps=self.backends["second"].listdir_attrs) as two, \
+             patch.object(self.backends["first"], "copy_to_local",
+                          wraps=self.backends["first"].copy_to_local) as copy, \
+             patch.object(self.fs.namespace, "schedule_checksum_task") as checksum:
+            try:
+                job = self.start()
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(job, self.start())
+                self.assertIn("gone.txt", self.fs.readdir("/here", 0))
+                self.assertEqual("expired", self.request("/elsewhere", id=job)["status"])
+            finally:
+                release.set()
+            self.assertEqual("ok", self.finish(job))
+            one.assert_called_once_with("/here")
+            two.assert_called_once_with("/here")
+            copy.assert_not_called()
+            checksum.assert_not_called()
+
+        self.assertIs(self.fs.namespace.readdir_snapshot["/elsewhere"], old_other)
+        self.assertEqual(b"old", self.read("/elsewhere/other.txt"))
+        self.assertEqual(b"old", self.read("/here/nested/nested.txt"))
+        entries = self.fs.readdir("/here", 0)
+        self.assertIn("new.txt", entries)
+        self.assertIn("kept-on-second", entries)
+        self.assertNotIn("gone.txt", entries)
+        with self.assertRaises(FuseOSError) as missing:
+            self.fs.getattr("/here/cold-stat.txt")
+        self.assertEqual(errno.ENOENT, missing.exception.errno)
+        self.assertEqual(18, self.fs.getattr("/here/changed.txt")["st_size"])
+        self.assertEqual(b"old", (self.cache / "here/warm.txt").read_bytes())
+        self.assertEqual(b"changed and longer", self.read("/here/warm.txt"))
+
+    def test_partial_and_offline_preserve_failed_contribution_and_cached_data(self):
+        first, second = self.members
+        (first / "here/warm.txt").write_bytes(b"before")
+        (first / "here/offline-clean.txt").write_bytes(b"cached")
+        (second / "here/from-failed.txt").write_bytes(b"offline metadata")
+        self.assertEqual(b"before", self.read("/here/warm.txt"))
+        self.assertEqual(b"cached", self.read("/here/offline-clean.txt"))
+        fd = self.fs.open("/here/warm.txt", os.O_RDWR)
+        try:
+            self.fs.write("/here/warm.txt", b"local dirty", 0, fd)
+            self.assertIn("from-failed.txt", self.fs.readdir("/here", 0))
+            (first / "here/warm.txt").write_bytes(b"remote replacement")
+            (first / "here/offline-clean.txt").write_bytes(b"remote replacement")
+            (first / "here/new.txt").touch()
+            (second / "here/from-failed.txt").unlink()
+            self.backends["second"].set_available(False)
+            with patch.object(self.backends["second"], "listdir_attrs", side_effect=TimeoutError):
+                self.assertEqual("partial", self.finish(self.start()))
+                self.assertIn("new.txt", self.fs.readdir("/here", 0))
+                self.assertIn("from-failed.txt", self.fs.readdir("/here", 0))
+                self.assertEqual(16, self.fs.getattr("/here/from-failed.txt")["st_size"])
+                snapshot = self.fs.namespace.readdir_snapshot["/here"]
+                with patch.object(self.backends["first"], "listdir_attrs", side_effect=TimeoutError):
+                    self.backends["first"].set_available(False)
+                    self.assertEqual("unavailable", self.finish(self.start()))
+                    self.assertIs(self.fs.namespace.readdir_snapshot["/here"], snapshot)
+                    self.assertEqual(b"cached", self.read("/here/offline-clean.txt"))
+                self.assertEqual(b"local dirty", self.read("/here/warm.txt"))
+        finally:
+            for backend in self.backends.values():
+                backend.set_available(True)
+            self.fs.release("/here/warm.txt", fd)
+        self.assertEqual(SyncStatus.DIRTY, self.fs.state_manager.get_file_metadata("/here/warm.txt").sync_status)
+        self.assertEqual("ok", self.finish(self.start()))
+        self.assertNotIn("from-failed.txt", self.fs.readdir("/here", 0))
+        self.assertEqual(b"remote replacement", self.read("/here/offline-clean.txt"))
+
+    def test_cold_scan_and_control_scope_validation(self):
+        (self.members[0] / "here/cold.txt").touch()
+        self.assertNotIn("/here", self.fs.namespace.readdir_snapshot)
+        with self.assertRaises(ControlError):
+            self.request("/here/../elsewhere", since_us=time.monotonic_ns() // 1000)
+        self.assertEqual("expired", self.request(since_us=0)["status"])
+        self.assertEqual("ok", self.finish(self.start()))
+        self.assertIn("cold.txt", self.fs.readdir("/here", 0))
+        self.assertNotIn("/elsewhere", self.fs.namespace.readdir_snapshot)
+
+    def test_whole_file_fill_across_refresh_revalidates_the_next_open(self):
+        backend = self.backends["first"]
+        copy = backend.copy_to_local
+
+        def pause_copy(entered, release, path, target):
+            copy(path, target)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the whole-file copy")
+
+        self.check_fill_across_refresh(backend, "copy_to_local", pause_copy)
+
+    def test_stream_finalizing_across_refresh_revalidates_the_next_open(self):
+        backend = self.backends["first"]
+        read_range = backend.read_file
+
+        def pause_read(entered, release, path, offset, size):
+            data = read_range(path, offset, size)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the streaming read")
+            return data
+
+        with patch.object(self.fs, "_streaming_reads", True):
+            self.check_fill_across_refresh(backend, "read_file", pause_read, streaming=True)
+
+    def check_fill_across_refresh(self, backend, operation, hold, *, streaming=False):
+        path = "/here/in-flight.txt"
+        remote = self.members[0] / "here/in-flight.txt"
+        old, new = b"original", b"replacement with a different size"
+        remote.write_bytes(old)
+        replacement = remote.with_name("replacement.txt")
+        replacement.write_bytes(new)
+        entered, release = threading.Event(), threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, \
+             patch.object(backend, operation, side_effect=lambda *args: hold(entered, release, *args)):
+            if streaming:
+                old_reader = self.fs.open(path, os.O_RDONLY)
+                stream = self.fs._prefetch_sessions[path]
+                read = pool.submit(self.fs.read, path, len(old), 0, old_reader)
+            else:
+                old_reader = None
+                opening = pool.submit(self.fs.open, path, os.O_RDONLY)
+            try:
+                try:
+                    self.assertTrue(entered.wait(5), "the member did not read the old bytes")
+                    replacement.replace(remote)
+                    self.assertEqual("ok", self.finish(self.start()))
+                finally:
+                    release.set()
+                    if not streaming:
+                        old_reader = opening.result(timeout=5)
+                if streaming:
+                    self.assertEqual(old, read.result(timeout=5))
+                    self.assertTrue(stream.background_finished.wait(5))
+                    self.assertTrue(stream.finalized)
+                self.assertEqual(old, (self.cache / "here/in-flight.txt").read_bytes())
+                self.assertEqual(old, self.fs.read(path, 4096, 0, old_reader))
+                self.assertEqual(new, self.read(path))
+                self.assertEqual(old, self.fs.read(path, 4096, 0, old_reader))
+            finally:
+                if old_reader is not None:
+                    self.fs.release(path, old_reader)
+
+    def test_second_explicit_partial_refresh_keeps_size_conflict(self):
+        self.check_partial_size_conflict(retry_explicitly=True)
+
+    def test_ordinary_partial_retry_after_refresh_keeps_size_conflict(self):
+        self.check_partial_size_conflict(retry_explicitly=False)
+
+    def check_partial_size_conflict(self, *, retry_explicitly):
+        first, second = self.members
+        (first / "here/x").write_bytes(b"one")
+        lost = second / "here/x"
+        lost.write_bytes(b"four")
+        namespace = self.fs.namespace
+
+        def assert_split(second_size):
+            entries = set(self.fs.readdir("/here", 0))
+            self.assertEqual({"x.first", "x.second"}, entries & {"x", "x.first", "x.second"})
+            self.assertEqual({"first": 3, "second": second_size}, namespace.size_split_markers("/here/x")[0])
+
+        with patch.object(namespace, "schedule_checksum_task") as checksum:
+            assert_split(4)
+            self.backends["second"].set_available(False)
+            try:
+                with patch.object(self.backends["second"], "listdir_attrs", side_effect=TimeoutError):
+                    self.assertEqual("partial", self.finish(self.start()))
+                    assert_split(4)
+                    if retry_explicitly:
+                        self.assertEqual("partial", self.finish(self.start()))
+                    else:
+                        previous = namespace.readdir_snapshot["/here"]
+                        namespace._schedule_refresh("/here")
+                        deadline = time.monotonic() + 5
+                        while namespace.readdir_snapshot["/here"] is previous and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertIsNot(previous, namespace.readdir_snapshot["/here"])
+                    assert_split(4)
+            finally:
+                self.backends["second"].set_available(True)
+            lost.write_bytes(b"new length")
+            self.assertEqual("ok", self.finish(self.start()))
+            assert_split(10)
+            lost.unlink()
+            self.assertEqual("ok", self.finish(self.start()))
+            self.assertEqual({"x"}, set(self.fs.readdir("/here", 0)) & {"x", "x.first", "x.second"})
+            checksum.assert_not_called()
+
+    def test_member_confirmed_missing_directory_contributes_no_names(self):
+        first, second = self.members
+        (first / "here/gone.txt").touch()
+        (second / "here/second.txt").touch()
+        self.assertIn("gone.txt", self.fs.readdir("/here", 0))
+        (first / "here/gone.txt").unlink()
+        (first / "here/nested").rmdir()
+        (first / "here").rmdir()
+        self.assertEqual("ok", self.finish(self.start()))
+        self.assertEqual({".", "..", "nested", "second.txt"}, set(self.fs.readdir("/here", 0)))
+        (second / "here/second.txt").unlink()
+        (second / "here/nested").rmdir()
+        (second / "here").rmdir()
+        (self.cache / "here").mkdir()
+        (self.cache / "here/local.txt").touch()
+        self.assertEqual("ok", self.finish(self.start()))
+        self.assertEqual({".", "..", "local.txt"}, set(self.fs.readdir("/here", 0)))
+
+    def test_forgotten_child_does_not_answer_from_retained_attributes(self):
+        remote = self.members[1] / "here/offline.txt"
+        remote.write_bytes(b"known")
+        self.assertIn("offline.txt", self.fs.readdir("/here", 0))
+        offline = self.backends["second"]
+        offline.set_available(False)
+        with patch.object(offline, "listdir_attrs", side_effect=TimeoutError):
+            self.assertEqual("partial", self.finish(self.start()))
+            self.assertEqual(5, self.fs.getattr("/here/offline.txt")["st_size"])
+            self.fs.namespace.forget_listed_attrs("/here/offline.txt")
+            with self.assertRaises(FuseOSError) as failure:
+                self.fs.getattr("/here/offline.txt")
+            self.assertEqual(errno.EHOSTUNREACH, failure.exception.errno)
+
+    def test_open_check_that_precedes_publication_cannot_hide_a_change(self):
+        remote = self.members[0] / "here/warm.txt"
+        remote.write_bytes(b"old")
+        self.assertEqual(b"old", self.read("/here/warm.txt"))
+        entered, release = threading.Event(), threading.Event()
+        list_first = self.backends["first"].listdir_attrs
+
+        def hold(path):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the listing")
+            return list_first(path)
+
+        with patch.object(self.backends["first"], "listdir_attrs", side_effect=hold):
+            try:
+                refresh = self.start()
+                self.assertTrue(entered.wait(5))
+                # A mount can have an older baseline on disk and need to
+                # verify it while a directory scan is still waiting.
+                self.fs._member_checks.pop("/here/warm.txt")
+                self.assertEqual(b"old", self.read("/here/warm.txt"))
+                remote.write_bytes(b"later and longer")
+            finally:
+                release.set()
+            self.assertEqual("ok", self.finish(refresh))
+        self.assertEqual(b"later and longer", self.read("/here/warm.txt"))
+
+    def test_child_stat_in_flight_cannot_reinstate_confirmed_absence(self):
+        remote = self.members[0] / "here/vanishing.txt"
+        remote.write_bytes(b"soon gone")
+        listing_entered, release_listing = threading.Event(), threading.Event()
+        stat_entered, release_stat = threading.Event(), threading.Event()
+        list_first = self.backends["first"].listdir_attrs
+        lstat_first = self.backends["first"].lstat
+
+        def hold_listing(path):
+            listing_entered.set()
+            if not release_listing.wait(5):
+                raise TimeoutError("test did not release the listing")
+            return list_first(path)
+
+        def hold_stat(path):
+            attrs = lstat_first(path)
+            stat_entered.set()
+            if not release_stat.wait(5):
+                raise TimeoutError("test did not release the stat")
+            return attrs
+
+        with patch.object(self.backends["first"], "listdir_attrs", side_effect=hold_listing), \
+             patch.object(self.backends["first"], "lstat", side_effect=hold_stat), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                refresh = self.start()
+                self.assertTrue(listing_entered.wait(5))
+                before = pool.submit(self.fs.getattr, "/here/vanishing.txt")
+                self.assertTrue(stat_entered.wait(5))
+                remote.unlink()
+                release_listing.set()
+                self.assertEqual("ok", self.finish(refresh))
+            finally:
+                release_listing.set()
+                release_stat.set()
+            self.assertEqual(9, before.result(timeout=5)["st_size"])
+        with self.assertRaises(FuseOSError) as missing:
+            self.fs.getattr("/here/vanishing.txt")
+        self.assertEqual(errno.ENOENT, missing.exception.errno)
+
+    def test_ordinary_retry_keeps_failed_member_attributes_from_partial_refresh(self):
+        remote = self.members[1] / "here/offline.txt"
+        remote.write_bytes(b"last known")
+        self.assertIn("offline.txt", self.fs.readdir("/here", 0))
+        remote.unlink()
+        offline = self.backends["second"]
+        offline.set_available(False)
+        namespace = self.fs.namespace
+        with patch.object(offline, "listdir_attrs", side_effect=TimeoutError):
+            self.assertEqual("partial", self.finish(self.start()))
+            self.assertEqual(10, self.fs.getattr("/here/offline.txt")["st_size"])
+            first_snapshot = namespace.readdir_snapshot["/here"]
+            namespace._schedule_refresh("/here")
+            deadline = time.monotonic() + 5
+            while (namespace.readdir_snapshot["/here"] is first_snapshot
+                   and time.monotonic() < deadline):
+                time.sleep(0.01)
+            self.assertIsNot(namespace.readdir_snapshot["/here"], first_snapshot)
+            self.assertIn("offline.txt", self.fs.readdir("/here", 0))
+            self.assertEqual(10, self.fs.getattr("/here/offline.txt")["st_size"])
+
+    def test_cold_readdir_joins_failed_scan_and_gets_last_known_names(self):
+        (self.members[0] / "here/remembered.txt").touch()
+        self.assertIn("remembered.txt", self.fs.readdir("/here", 0))
+        namespace = self.fs.namespace
+        with namespace.listing_lock:
+            # Listing expiry discards the usable snapshot but keeps member
+            # names available for fallback, as in _publish_listing.
+            del namespace.readdir_snapshot["/here"]
+            del namespace.entry_attrs["/here"]
+        namespace.refresh_member_timeout = 0.3
+        entered, release = threading.Event(), threading.Event()
+
+        def hold(_path):
+            entered.set()
+            release.wait(5)
+            raise TimeoutError("member unavailable")
+
+        with patch.object(self.backends["first"], "listdir_attrs", side_effect=hold) as one, \
+             patch.object(self.backends["second"], "listdir_attrs", side_effect=TimeoutError) as two:
+            try:
+                refresh = self.start()
+                self.assertTrue(entered.wait(5))
+                self.assertIn("remembered.txt", self.fs.readdir("/here", 0))
+                self.assertEqual("unavailable", self.finish(refresh))
+                one.assert_called_once_with("/here")
+                two.assert_called_once_with("/here")
+            finally:
+                release.set()
+
+    def test_readdir_after_explicit_member_timeout_does_not_rescan_immediately(self):
+        (self.members[0] / "here/healthy.txt").touch()
+        self.assertIn("healthy.txt", self.fs.readdir("/here", 0))
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.refresh_member_timeout = 0.4
+        release = threading.Event()
+
+        def hold(_path):
+            release.wait(5)
+            raise TimeoutError("member unavailable")
+
+        with patch.object(self.backends["second"], "listdir_attrs", side_effect=hold):
+            try:
+                self.assertEqual("partial", self.finish(self.start()))
+                self.assertIn("healthy.txt", self.fs.readdir("/here", 0))
+                with namespace.listing_lock:
+                    self.assertNotIn("/here", namespace._background_refreshes)
+            finally:
+                release.set()
+
+    def test_verify_finishing_before_refresh_leaves_the_explicit_scan_authoritative(self):
+        self.check_overlapping_verify(verify_first=True)
+
+    def test_verify_finishing_after_refresh_cannot_replace_the_explicit_result(self):
+        self.check_overlapping_verify(verify_first=False)
+
+    def check_overlapping_verify(self, *, verify_first):
+        first = self.members[0] / "here"
+        warm = first / "warm.txt"
+        warm.write_bytes(b"old")
+        self.assertEqual(b"old", self.read("/here/warm.txt"))
+        self.assertIn("warm.txt", self.fs.readdir("/here", 0))
+        namespace = self.fs.namespace
+        previous = namespace.readdir_snapshot["/here"]
+        scan_entered, release_scan = threading.Event(), threading.Event()
+        verify_read, release_verify = threading.Event(), threading.Event()
+        list_first = self.backends["first"].listdir_attrs
+
+        def list_member(path):
+            if not scan_entered.is_set():
+                scan_entered.set()
+                if not release_scan.wait(5):
+                    raise TimeoutError("test did not release the explicit scan")
+                return list_first(path)
+            older = list_first(path)
+            verify_read.set()
+            if not release_verify.wait(5):
+                raise TimeoutError("test did not release verification")
+            return older
+
+        with patch.object(self.backends["first"], "listdir_attrs", side_effect=list_member), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                refresh = self.start()
+                self.assertTrue(scan_entered.wait(5))
+                verify = pool.submit(namespace.verify_listing, "/here")
+                self.assertTrue(verify_read.wait(5))
+                warm.write_bytes(b"new and longer")
+                (first / "new.txt").touch()
+                if verify_first:
+                    release_verify.set()
+                    verify.result(timeout=5)
+                    self.assertIs(namespace.readdir_snapshot["/here"], previous)
+                release_scan.set()
+                self.assertEqual("ok", self.finish(refresh))
+                release_verify.set()
+                verify.result(timeout=5)
+            finally:
+                release_scan.set()
+                release_verify.set()
+        self.assertIn("new.txt", self.fs.readdir("/here", 0))
+        self.assertEqual(b"new and longer", self.read("/here/warm.txt"))
 
 
 class TestFSNamespaceIntegration(unittest.TestCase):
