@@ -478,6 +478,8 @@ class StorageFS(Operations):
             stream_state_xattr=self._STREAM_STATE_XATTR,
             poll_desktop_additions=(self.namespace.poll_desktop_additions
                                     if desktop_mountpoint is not None else None),
+            refresh_desktop_directory=(self.namespace.refresh_desktop_directory
+                                       if desktop_mountpoint is not None else None),
         )
         self._streaming_reads = self._streaming_manager.streaming_reads
         self._streaming_chunk_size = self._streaming_manager.chunk_size
@@ -1820,7 +1822,9 @@ class StorageFS(Operations):
         cache_path = resolved.cache_path
         with self._member_checks_lock:
             check = self._member_checks.get(canonical_path)
-        if check is not None and time.monotonic() - check.verified_at < self._revalidate_after:
+        refreshed_at = self.namespace.explicit_refresh_at(resolved.parent_dir)
+        if (check is not None and check.verified_at >= refreshed_at
+                and time.monotonic() - check.verified_at < self._revalidate_after):
             return
         if self._holders_still_unreachable(canonical_path):
             return
@@ -1852,6 +1856,8 @@ class StorageFS(Operations):
             return
 
         listed_at = self._listing_confirms_baseline(resolved, backend, members)
+        if listed_at is not None and listed_at < refreshed_at:
+            listed_at = None
         if listed_at is not None:
             # Dated from the member read behind the listing, not from now:
             # a stat at that moment would have expired at listed_at + age,
@@ -1864,6 +1870,7 @@ class StorageFS(Operations):
                                      verified_at=listed_at)
             return
 
+        checked_at = time.monotonic()
         try:
             member_stat = backend.stat(canonical_path)
         except FileNotFoundError:
@@ -1871,13 +1878,13 @@ class StorageFS(Operations):
             # may be the only one left, so it stays.
             self.logger.info("revalidate: %s no longer has %s; keeping the cached copy",
                              backend.label, canonical_path)
-            self._store_member_check(canonical_path, cache_path, identity, {})
+            self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
             return
         except Exception as exc:
             # Counts as a check, so a member that fails without being marked
             # unavailable is not stat'd at every open.
             self._note_revalidation_outage(backend.name, f"stat failed: {exc!r}")
-            self._store_member_check(canonical_path, cache_path, identity, {})
+            self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
             return
         if backend.name in self._revalidate_outages:
             self._revalidate_outages.discard(backend.name)
@@ -1897,7 +1904,7 @@ class StorageFS(Operations):
                        or member_stat.st_mtime > cache_stat.st_mtime)
         if not changed:
             self._store_member_check(canonical_path, cache_path, identity,
-                                     {backend.name: observed})
+                                     {backend.name: observed}, verified_at=checked_at)
             return
 
         self.logger.info("revalidate: %s changed on %s; refetching", canonical_path, backend.label)

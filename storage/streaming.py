@@ -339,6 +339,7 @@ class StreamingReadManager:
         max_download_workers: Optional[int] = None,
         read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
         poll_desktop_additions: Optional[Callable[[dict], dict]] = None,
+        refresh_desktop_directory: Optional[Callable[[dict], dict]] = None,
     ):
         self.cache_manager = cache_manager
         # Called once the complete file is in the cache (StorageFS records
@@ -386,6 +387,7 @@ class StreamingReadManager:
             "background_fetches": 0,
         }
         self._poll_desktop_additions = poll_desktop_additions
+        self._refresh_desktop_directory = refresh_desktop_directory
         self._control_server = ControlServer(
             self.cache_manager.cache_root, self._handle_control_request, self.logger,
         )
@@ -798,6 +800,10 @@ class StreamingReadManager:
             if self._poll_desktop_additions is None:
                 raise ControlError("Desktop listing delivery is disabled on this mount")
             return self._poll_desktop_additions(arguments)
+        if command == "desktop.refresh.v1":
+            if self._refresh_desktop_directory is None:
+                raise ControlError("Desktop refresh is disabled on this mount")
+            return self._refresh_desktop_directory(arguments)
         if command == "status":
             return {
                 "stats": self._streaming_stats_snapshot(),
