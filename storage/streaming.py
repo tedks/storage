@@ -164,6 +164,7 @@ class PrefetchSession:
     # The member's stat at session start (None when the member has no
     # stat); handed to on_finalized as the revalidation baseline.
     member_stat: Optional[object] = None
+    member_observed_at: float = field(default_factory=time.monotonic)
     # Demand access can arrive before the index row exists. Carry the last
     # timestamp into the new row even if the pending index batch has flushed.
     last_access: float = 0.0
@@ -1673,6 +1674,10 @@ class StreamingReadManager:
             if existing:
                 return self._attach_for_open(existing)
 
+        # The source stat below is the evidence for the completed cache
+        # file. Its freshness starts before that probe, even if a refresh
+        # publishes during the transfer.
+        member_observed_at = time.monotonic()
         try:
             source = self.select_backend_for_read(canonical_path)
         except Exception as exc:
@@ -1732,6 +1737,7 @@ class StreamingReadManager:
                 io_fd=io_fd,
                 refcount=1,
                 member_stat=member_stat,
+                member_observed_at=member_observed_at,
             )
         except BaseException as exc:
             self._discard_staging_file(io_fd, staging_path)

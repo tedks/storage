@@ -191,6 +191,70 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
         self.assertIn("cold.txt", self.fs.readdir("/here", 0))
         self.assertNotIn("/elsewhere", self.fs.namespace.readdir_snapshot)
 
+    def test_whole_file_fill_across_refresh_revalidates_the_next_open(self):
+        backend = self.backends["first"]
+        copy = backend.copy_to_local
+
+        def pause_copy(entered, release, path, target):
+            copy(path, target)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the whole-file copy")
+
+        self.check_fill_across_refresh(backend, "copy_to_local", pause_copy)
+
+    def test_stream_finalizing_across_refresh_revalidates_the_next_open(self):
+        backend = self.backends["first"]
+        read_range = backend.read_file
+
+        def pause_read(entered, release, path, offset, size):
+            data = read_range(path, offset, size)
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the streaming read")
+            return data
+
+        with patch.object(self.fs, "_streaming_reads", True):
+            self.check_fill_across_refresh(backend, "read_file", pause_read, streaming=True)
+
+    def check_fill_across_refresh(self, backend, operation, hold, *, streaming=False):
+        path = "/here/in-flight.txt"
+        remote = self.members[0] / "here/in-flight.txt"
+        old, new = b"original", b"replacement with a different size"
+        remote.write_bytes(old)
+        replacement = remote.with_name("replacement.txt")
+        replacement.write_bytes(new)
+        entered, release = threading.Event(), threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, \
+             patch.object(backend, operation, side_effect=lambda *args: hold(entered, release, *args)):
+            if streaming:
+                old_reader = self.fs.open(path, os.O_RDONLY)
+                stream = self.fs._prefetch_sessions[path]
+                read = pool.submit(self.fs.read, path, len(old), 0, old_reader)
+            else:
+                old_reader = None
+                opening = pool.submit(self.fs.open, path, os.O_RDONLY)
+            try:
+                try:
+                    self.assertTrue(entered.wait(5), "the member did not read the old bytes")
+                    replacement.replace(remote)
+                    self.assertEqual("ok", self.finish(self.start()))
+                finally:
+                    release.set()
+                    if not streaming:
+                        old_reader = opening.result(timeout=5)
+                if streaming:
+                    self.assertEqual(old, read.result(timeout=5))
+                    self.assertTrue(stream.background_finished.wait(5))
+                    self.assertTrue(stream.finalized)
+                self.assertEqual(old, (self.cache / "here/in-flight.txt").read_bytes())
+                self.assertEqual(old, self.fs.read(path, 4096, 0, old_reader))
+                self.assertEqual(new, self.read(path))
+                self.assertEqual(old, self.fs.read(path, 4096, 0, old_reader))
+            finally:
+                if old_reader is not None:
+                    self.fs.release(path, old_reader)
+
     def test_member_confirmed_missing_directory_contributes_no_names(self):
         first, second = self.members
         (first / "here/gone.txt").touch()

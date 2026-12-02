@@ -352,10 +352,10 @@ class StorageFS(Operations):
         # queries until one of those holders answers again or the age
         # passes. Under _member_checks_lock.
         self._revalidate_unreachable: Dict[str, Tuple[float, Tuple[str, ...]]] = {}
-        # The stat that found the change, kept with the pin so the refetch
-        # takes its baseline from it instead of stat-ing the member again.
+        # The stat and observation time that found the change. Keep them
+        # with the pin so the refetch needn't stat the member again.
         # Same lifetime as the pin (dropped when open() ends).
-        self._pinned_stats: Dict[str, Tuple[Backend, os.stat_result]] = {}
+        self._pinned_stats: Dict[str, Tuple[Backend, os.stat_result, float]] = {}
 
         # Background sync manager
         self.sync_manager = SyncManager(
@@ -475,7 +475,7 @@ class StorageFS(Operations):
             read_ahead_window=streaming_read_ahead_window,
             on_finalized=lambda session: self._record_fetched(
                 session.canonical_path, session.final_cache_path,
-                session.backend, session.member_stat,
+                session.backend, session.member_stat, session.member_observed_at,
             ),
             partial_suffix=self._PARTIAL_SUFFIX,
             stream_state_xattr=self._STREAM_STATE_XATTR,
@@ -1400,12 +1400,12 @@ class StorageFS(Operations):
             raise OSError(errno.EHOSTUNREACH, "streaming source may be unavailable")
         return None
 
-    def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[os.stat_result]:
-        """The stat revalidation just took of backend, when this open is refetching from it."""
+    def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[Tuple[os.stat_result, float]]:
+        """The member stat and its observation time, for a pinned refetch."""
         with self._member_checks_lock:
             held = self._pinned_stats.get(canonical_path)
         if held is not None and held[0] is backend:
-            return held[1]
+            return held[1], held[2]
         return None
 
     def _clear_recheck(self, canonical_path: str, backend_name: str):
@@ -1589,13 +1589,17 @@ class StorageFS(Operations):
                     self.logger.debug("could not persist member baseline: %r", exc)
 
     def _record_fetched(self, canonical_path: str, cache_path: Path, backend: Backend,
-                        member_stat: Optional[os.stat_result]):
+                        member_stat: Optional[os.stat_result], observed_at: float):
         """A full fetch from backend just finished; member_stat was taken before it.
 
         Stat before copy: a change landing in between leaves a baseline older
         than the copy, which costs one needless refetch at the next check;
         the other order could pair a new baseline with old bytes and never
         see the change.
+
+        Date the evidence from before the member probe. A refresh can publish
+        while this copy is in progress, and completion says nothing about
+        whether the bytes reflect the newer listing.
 
         Also called off the FUSE thread, from a stream's on_finalized. It can
         then land after the FUSE thread's own refetch of the same path and
@@ -1611,7 +1615,8 @@ class StorageFS(Operations):
         size, mtime = getattr(member_stat, "st_size", None), getattr(member_stat, "st_mtime", None)
         if size is not None and mtime is not None:
             members[backend.name] = (size, mtime)
-        self._store_member_check(canonical_path, cache_path, identity, members, replace=True)
+        self._store_member_check(canonical_path, cache_path, identity, members,
+                                 replace=True, verified_at=observed_at)
         self._clear_recheck(canonical_path, backend.name)
         with self._member_checks_lock:
             self._revalidate_unreachable.pop(canonical_path, None)
@@ -1920,7 +1925,7 @@ class StorageFS(Operations):
             # A recheck mark stays until this member supplies the bytes
             # (_clear_recheck): the invalidation below may be refused.
             self._refetch_pins[canonical_path] = backend
-            self._pinned_stats[canonical_path] = (backend, member_stat)
+            self._pinned_stats[canonical_path] = (backend, member_stat, checked_at)
         self._invalidate_file_cache(resolved.requested_path)
         if self.cache_manager.is_cached(resolved.requested_path):
             # Kept (a writer is open, or it turned out to be a lost write):
@@ -2099,12 +2104,15 @@ class StorageFS(Operations):
             # revalidation (see _record_fetched); without it the fetch
             # still works, and the first check falls back to comparing the
             # member against the cache file.
-            member_stat = self._pinned_stat(canonical_path, backend)
-            if member_stat is None:
+            pinned = self._pinned_stat(canonical_path, backend)
+            if pinned is None:
+                observed_at = time.monotonic()
                 try:
                     member_stat = backend.stat(canonical_path)
                 except Exception:
                     member_stat = None
+            else:
+                member_stat, observed_at = pinned
             # Download to cache
             outcome = self.cache_manager.cache_file_result(
                 resolved.requested_path, backend, canonical_path, member_stat=member_stat,
@@ -2120,8 +2128,7 @@ class StorageFS(Operations):
                 # and state rows belong to them, even for an unindexed prefix.
                 return True
             if outcome == CacheFetch.INSTALLED:
-                # Fresh from the member: no check needed until revalidate_after.
-                self._record_fetched(canonical_path, cache_path, backend, member_stat)
+                self._record_fetched(canonical_path, cache_path, backend, member_stat, observed_at)
                 # Populate state metadata and locations if missing
                 try:
                     st = os.lstat(str(cache_path))
