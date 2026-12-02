@@ -1691,22 +1691,19 @@ class NamespaceService:
         for names in member_entries.values():
             entries.update(names)
 
-        # A member whose listing failed keeps its previous names (above) and,
-        # for the size test only, the attributes of the published listing,
-        # so one failed refresh does not merge a split name; it is not hashed
-        # this round. A second failure in a row, a failure after a change to
-        # the name dropped the listing, or one after a local write forgot
-        # the name's attributes has none for it and shows the plain name:
-        # its sizes are not known.
+        # Failed members keep their last names. Use the prior listing and
+        # any attributes it retained for the size test, without putting
+        # stale attributes among the current observations or hashing them.
         split_attrs = backend_attrs
         if failed:
-            split_attrs = dict(backend_attrs)
             with self.listing_lock:
-                # Copied under the lock: forget_listed_attrs edits them in place.
                 published = self.entry_attrs.get(path)
-                for backend_name in failed:
-                    if published is not None and backend_name in published[1]:
-                        split_attrs[backend_name] = dict(published[1][backend_name])
+                if published is not None:
+                    retained = self._explicit_retained.get(path)
+                    split_attrs = {
+                        **backend_attrs,
+                        **self._retained_member_attrs(failed, published, retained, set()),
+                    }
         size_splits = self._size_splits(member_entries, split_attrs)
         if complete and explicit_result is None:
             queued = self._schedule_directory_checksums(
@@ -1773,7 +1770,7 @@ class NamespaceService:
                     previous_retained = self._explicit_retained.pop(path, None)
                     self.entry_attrs[path] = (started_at, backend_attrs, raced)
                     if previous_attrs is not None and (explicit_result is not None or previous_retained):
-                        retained = self._retain_explicit_attrs(
+                        retained = self._retained_member_attrs(
                             failed | (self.backends.keys() - outcomes.keys()),
                             previous_attrs, previous_retained, raced,
                         )
@@ -1852,8 +1849,8 @@ class NamespaceService:
         return ordered_entries
 
     @staticmethod
-    def _retain_explicit_attrs(unobserved, previous, retained, raced):
-        """Carry failed-member display attributes through partial retries."""
+    def _retained_member_attrs(unobserved, previous, retained, raced):
+        """Return earlier attributes still usable for unobserved members."""
         fallback = {}
         retired = raced | previous[2]
         for member in unobserved:

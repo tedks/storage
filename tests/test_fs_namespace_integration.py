@@ -255,6 +255,51 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
                 if old_reader is not None:
                     self.fs.release(path, old_reader)
 
+    def test_second_explicit_partial_refresh_keeps_size_conflict(self):
+        self.check_partial_size_conflict(retry_explicitly=True)
+
+    def test_ordinary_partial_retry_after_refresh_keeps_size_conflict(self):
+        self.check_partial_size_conflict(retry_explicitly=False)
+
+    def check_partial_size_conflict(self, *, retry_explicitly):
+        first, second = self.members
+        (first / "here/x").write_bytes(b"one")
+        lost = second / "here/x"
+        lost.write_bytes(b"four")
+        namespace = self.fs.namespace
+
+        def assert_split(second_size):
+            entries = set(self.fs.readdir("/here", 0))
+            self.assertEqual({"x.first", "x.second"}, entries & {"x", "x.first", "x.second"})
+            self.assertEqual({"first": 3, "second": second_size}, namespace.size_split_markers("/here/x")[0])
+
+        with patch.object(namespace, "schedule_checksum_task") as checksum:
+            assert_split(4)
+            self.backends["second"].set_available(False)
+            try:
+                with patch.object(self.backends["second"], "listdir_attrs", side_effect=TimeoutError):
+                    self.assertEqual("partial", self.finish(self.start()))
+                    assert_split(4)
+                    if retry_explicitly:
+                        self.assertEqual("partial", self.finish(self.start()))
+                    else:
+                        previous = namespace.readdir_snapshot["/here"]
+                        namespace._schedule_refresh("/here")
+                        deadline = time.monotonic() + 5
+                        while namespace.readdir_snapshot["/here"] is previous and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertIsNot(previous, namespace.readdir_snapshot["/here"])
+                    assert_split(4)
+            finally:
+                self.backends["second"].set_available(True)
+            lost.write_bytes(b"new length")
+            self.assertEqual("ok", self.finish(self.start()))
+            assert_split(10)
+            lost.unlink()
+            self.assertEqual("ok", self.finish(self.start()))
+            self.assertEqual({"x"}, set(self.fs.readdir("/here", 0)) & {"x", "x.first", "x.second"})
+            checksum.assert_not_called()
+
     def test_member_confirmed_missing_directory_contributes_no_names(self):
         first, second = self.members
         (first / "here/gone.txt").touch()
