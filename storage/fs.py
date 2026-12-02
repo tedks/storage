@@ -92,6 +92,9 @@ class MemberCheck:
     cache_identity: Tuple[int, int, int]
     verified_at: float
     members: Dict[str, Tuple[int, float]] = field(default_factory=dict)
+    # A listing verifies from its observation time, which predates commit.
+    # Record that publication separately so it satisfies the explicit refresh.
+    verified_refresh_at: Optional[float] = None
 
 
 class StorageFS(Operations):
@@ -1518,7 +1521,8 @@ class StorageFS(Operations):
                             updates: Dict[str, Tuple[int, float]], *, replace: bool = False,
                             drop: Tuple[str, ...] = (),
                             drop_unless_checked_since: Optional[MemberCheck] = None,
-                            verified_at: Optional[float] = None):
+                            verified_at: Optional[float] = None,
+                            verified_refresh_at: Optional[float] = None):
         """Record a check, merging member baselines, in memory and on the cache file.
 
         The check is dated now, or verified_at (a time.monotonic() value).
@@ -1570,7 +1574,8 @@ class StorageFS(Operations):
             check = MemberCheck(
                 cache_identity=identity,
                 verified_at=time.monotonic() if verified_at is None else verified_at,
-                members=members)
+                members=members,
+                verified_refresh_at=verified_refresh_at)
             self._member_checks[canonical_path] = check
             if (members or dropped) and (previous is None or previous.cache_identity != identity
                                          or previous.members != members):
@@ -1822,9 +1827,10 @@ class StorageFS(Operations):
         cache_path = resolved.cache_path
         with self._member_checks_lock:
             check = self._member_checks.get(canonical_path)
-        refreshed_at = self.namespace.explicit_refresh_at(resolved.parent_dir)
-        if (check is not None and check.verified_at >= refreshed_at
-                and time.monotonic() - check.verified_at < self._revalidate_after):
+        refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+        if (check is not None and time.monotonic() - check.verified_at < self._revalidate_after
+                and (refresh is None or check.verified_at >= refresh.published_at
+                     or check.verified_refresh_at == refresh.published_at)):
             return
         if self._holders_still_unreachable(canonical_path):
             return
@@ -1856,7 +1862,7 @@ class StorageFS(Operations):
             return
 
         listed_at = self._listing_confirms_baseline(resolved, backend, members)
-        if listed_at is not None and listed_at < refreshed_at:
+        if listed_at is not None and refresh is not None and listed_at < refresh.listed_at:
             listed_at = None
         if listed_at is not None:
             # Dated from the member read behind the listing, not from now:
@@ -1867,7 +1873,8 @@ class StorageFS(Operations):
             # worst costs one refetch.
             self._store_member_check(canonical_path, cache_path, identity,
                                      {backend.name: members[backend.name]},
-                                     verified_at=listed_at)
+                                     verified_at=listed_at,
+                                     verified_refresh_at=refresh.published_at if refresh is not None else None)
             return
 
         checked_at = time.monotonic()

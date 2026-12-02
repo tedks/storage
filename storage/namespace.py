@@ -89,6 +89,11 @@ class _ExplicitRefresh(NamedTuple):
     done: concurrent.futures.Future
 
 
+class _ExplicitPublication(NamedTuple):
+    listed_at: float
+    published_at: float
+
+
 def _member_mutation(path_args: int):
     """Register the method's call as a member mutation at its first
     path_args paths (MemberRepairs.start_mutation), so a queued rename's
@@ -234,7 +239,7 @@ class NamespaceService:
         # Publication times age only the direct children's open checks.
         self._explicit_pending: Dict[str, _ExplicitRefresh] = {}
         self._explicit_receipts: Dict[str, _ExplicitRefresh] = {}
-        self._explicit_at: Dict[str, float] = {}
+        self._explicit_at: Dict[str, _ExplicitPublication] = {}
         # Failed members can still contribute previously visible attributes
         # to a partial explicit repaint, but those attrs are not read hints.
         self._explicit_retained: Dict[str, Tuple[float, Dict[str, Dict[str, dict]]]] = {}
@@ -442,10 +447,13 @@ class NamespaceService:
     def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int, at: float,
                        answered_by: str):
         with self.listing_lock:
+            parent, _, name = path.rpartition("/")
+            refresh = self._explicit_at.get(parent or "/") if name else None
             if (
                 self.readdir_snapshot_ttl <= 0
                 or self._stat_floor > epoch
                 or self._stat_dropped.get(path, 0) > epoch
+                or (refresh is not None and at < refresh.published_at)
             ):
                 return
             by_hint = self._stat_memo.get(path, {})
@@ -1115,6 +1123,7 @@ class NamespaceService:
             snapshot = self.readdir_snapshot.get(path)
             listing = self.entry_attrs.get(path)
             explicit = self._explicit_pending.get(path)
+            published = self._explicit_at.get(path)
             self._touch_listing_locked(path)
         # The snapshot and the attributes are published, dropped and pruned
         # together; a snapshot is served only with its attributes, so the
@@ -1122,7 +1131,13 @@ class NamespaceService:
         if snapshot and listing:
             state = self.listing_state(snapshot[0], time.monotonic())
             incomplete = self.progressive_listings and len(listing[1]) < len(self.backends)
-            retry_due = incomplete and time.monotonic() - snapshot[0] >= self.refresh_member_timeout
+            # A timed-out explicit scan can take the entire retry interval.
+            # Its desktop replay should serve the partial result, not start
+            # another round of member listings immediately.
+            retry_from = (published.published_at
+                          if published is not None and published.listed_at == snapshot[0]
+                          else snapshot[0])
+            retry_due = incomplete and time.monotonic() - retry_from >= self.refresh_member_timeout
             if state == "stale" or (retry_due and state == "fresh"):
                 self._schedule_refresh(path)
             if state != "expired" or explicit is not None:
@@ -1282,17 +1297,29 @@ class NamespaceService:
             del self._explicit_pending[job.path]
 
     def _await_explicit_listing(self, job):
-        job.done.result()
+        try:
+            job.done.result(timeout=self.refresh_member_timeout)
+        except concurrent.futures.TimeoutError:
+            # A cold readdir waits at most one member deadline even if
+            # this job is still queued behind other background work.
+            pass
         with self.listing_lock:
             snapshot = self.readdir_snapshot.get(job.path)
-        return self._served_snapshot(job.path, snapshot) if snapshot else sorted(self._local_listing(job.path))
+        if snapshot is not None:
+            return self._served_snapshot(job.path, snapshot)
+        # A failed scan does not publish, but readdir can still use its
+        # usual cache and last-known member-name fallback.
+        with self.dir_cache_lock:
+            previous = dict(self.dir_cache.get(job.path, {}))
+        entries = self._local_listing(job.path).union(*previous.values())
+        return sorted(self._apply_conflict_view(job.path, entries, previous))
 
-    def explicit_refresh_at(self, path):
-        """Time of the latest accepted explicit member scan of this directory."""
+    def last_explicit_refresh(self, path):
+        """Observation and publication times of this directory's last explicit scan."""
         if self.desktop_additions is None:
-            return float("-inf")
+            return None
         with self.listing_lock:
-            return self._explicit_at.get(path, float("-inf"))
+            return self._explicit_at.get(path)
 
     def _current_desktop_addition(self, path, revision, name):
         snapshot = self.readdir_snapshot.get(path)
@@ -1571,13 +1598,15 @@ class NamespaceService:
         futures = self._submit_member_listings(path, background)
         deadline = started_at + self.refresh_member_timeout if background else None
 
-        try:
-            cache_names = self._local_listing(path)
-        except BaseException:
-            # No member listing outlives the readdir that started it, so
-            # nothing is in flight once FUSE moves on (shutdown() relies on it).
-            concurrent.futures.wait([f for f in futures.values() if f is not None])
-            raise
+        cache_names = set()
+        if explicit_result is None:
+            try:
+                cache_names = self._local_listing(path)
+            except BaseException:
+                # No member listing outlives the readdir that started it, so
+                # nothing is in flight once FUSE moves on (shutdown() relies on it).
+                concurrent.futures.wait([f for f in futures.values() if f is not None])
+                raise
 
         outcomes = {}
         for backend_name, future in futures.items():
@@ -1609,9 +1638,9 @@ class NamespaceService:
 
         if explicit_result is not None:
             if self._listing_shut_down or all(isinstance(outcome, Exception) for outcome in outcomes.values()):
-                return sorted(cache_names)
-            # The scan can wait on members. Sample the local overlay again
-            # before publishing, and let listing generations fence mutations.
+                return []
+            # Read the local overlay just before publication. Listing
+            # generations fence concurrent namespace mutations.
             cache_names = self._local_listing(path)
             explicit_result["status"] = "superseded"
         return self._publish_listing(
@@ -1740,29 +1769,21 @@ class NamespaceService:
                     previous_attrs = self.entry_attrs.pop(path, None)
                     previous_retained = self._explicit_retained.pop(path, None)
                     self.entry_attrs[path] = (started_at, backend_attrs, raced)
+                    if previous_attrs is not None and (explicit_result is not None or previous_retained):
+                        retained = self._retain_explicit_attrs(
+                            failed | (self.backends.keys() - outcomes.keys()),
+                            previous_attrs, previous_retained, raced,
+                        )
+                        if retained:
+                            self._explicit_retained[path] = (started_at, retained)
                     if explicit_result is not None:
-                        if failed and previous_attrs is not None:
-                            fallback = {}
-                            for member in failed:
-                                attrs = previous_attrs[1].get(member)
-                                if (attrs is None and previous_retained is not None
-                                        and previous_retained[0] == previous_attrs[0]):
-                                    attrs = previous_retained[1].get(member)
-                                if attrs is not None:
-                                    # The previous listing may have retired
-                                    # an entry after the retained observation.
-                                    retired = raced | previous_attrs[2]
-                                    fallback[member] = {
-                                        name: attr for name, attr in attrs.items() if name not in retired
-                                    }
-                            if fallback:
-                                self._explicit_retained[path] = (started_at, fallback)
-                        self._drop_stat_memo_locked({
-                            key for key in self._stat_memo
-                            if (key.rpartition("/")[0] or "/") == path and key != "/"
-                        })
+                        # Discard only this directory's child stats. The
+                        # publication time also fences stats still in flight.
+                        for key in list(self._stat_memo):
+                            if key != "/" and (key.rpartition("/")[0] or "/") == path:
+                                del self._stat_memo[key]
                         self._explicit_at.pop(path, None)
-                        self._explicit_at[path] = started_at
+                        self._explicit_at[path] = _ExplicitPublication(started_at, time.monotonic())
                         if len(self._explicit_at) > self.listing_limit:
                             del self._explicit_at[next(iter(self._explicit_at))]
                         explicit_result["status"] = "partial" if failed else "ok"
@@ -1823,6 +1844,19 @@ class NamespaceService:
         if newer_snapshot is not None:
             return self._served_snapshot(path, newer_snapshot)
         return ordered_entries
+
+    @staticmethod
+    def _retain_explicit_attrs(unobserved, previous, retained, raced):
+        """Carry failed-member display attributes through partial retries."""
+        fallback = {}
+        retired = raced | previous[2]
+        for member in unobserved:
+            attrs = previous[1].get(member)
+            if attrs is None and retained is not None and retained[0] == previous[0]:
+                attrs = retained[1].get(member)
+            if attrs:
+                fallback[member] = {name: attr for name, attr in attrs.items() if name not in retired}
+        return fallback
 
     @_member_mutation(1)
     def mkdir(self, path: str, mode: int):
