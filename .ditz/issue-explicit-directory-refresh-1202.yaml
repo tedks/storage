@@ -1,0 +1,17 @@
+id: explicit-directory-refresh-1202
+title: Refresh the current Storage directory from Nautilus
+desc: Implement and qualify deliberate server directory refresh for the staged desktop
+  branch. Source and proof are tracked in https://github.com/tedks/storage/pull/210.
+type: feature
+component: desktop
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-02T18:11:56-00:00
+references: []
+log_events:
+- time: 2026-12-02T18:11:56-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
