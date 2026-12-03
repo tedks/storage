@@ -1620,6 +1620,7 @@ class StorageFS(Operations):
 
         candidates.sort(key=lambda b: b.speed_priority)
         error = None
+        denial = None
         for candidate in candidates:
             try:
                 if candidate.exists_or_raise(canonical_path):
@@ -1628,14 +1629,19 @@ class StorageFS(Operations):
                 continue
             except (BulkCapacityCancelled, BulkCapacityTimeout):
                 raise
-            except OSError as exc:
-                self._report_member_read_denial(candidate, exc)
+            except Exception as exc:
+                if isinstance(exc, OSError):
+                    self._report_member_read_denial(candidate, exc)
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        if denial is None:
+                            denial = exc
+                        continue
                 if error is None:
                     error = exc
+        if denial is not None:
+            raise _MemberProbeDenied(denial.errno, denial.strerror, denial.filename) from denial
         if error is not None:
-            if isinstance(error, PermissionError) and error.errno in (errno.EACCES, errno.EPERM):
-                raise _MemberProbeDenied(error.errno, error.strerror, error.filename) from error
-            if error.errno:
+            if isinstance(error, OSError) and error.errno:
                 raise error
             raise FuseOSError(_full_fill_errno(error)) from error
         return None
@@ -2934,10 +2940,19 @@ class StorageFS(Operations):
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
         saved_path = prefix_refill.saved_path if prefix_refill is not None else None
         denial_path = saved_path or cache_path
-        with self._observe_member_read_denials(
-            lambda source: self._note_prefix_read_denial(denial_path, prefix_refill, source),
-        ):
-            backend = self._select_backend_for_read(canonical_path)
+        probe_error = None
+        try:
+            with self._observe_member_read_denials(
+                lambda source: self._note_prefix_read_denial(denial_path, prefix_refill, source),
+            ):
+                backend = self._select_backend_for_read(canonical_path)
+        except (_MemberProbeDenied, BulkCapacityCancelled, BulkCapacityTimeout):
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise
+            probe_error = exc
+            backend = None
 
         if backend:
             # The member's stat before the copy is the baseline for
@@ -3095,8 +3110,10 @@ class StorageFS(Operations):
                 return False
 
         self._finish_saved_prefix(resolved, prefix_refill, restore=True)
-        if self._try_recompute(resolved):
+        if (prefix_refill is None or not prefix_refill.read_denied) and self._try_recompute(resolved):
             return True
+        if probe_error is not None:
+            raise probe_error
 
         available_backends, _ = self._backend_availability()
         if not available_backends and self.backends:
