@@ -25,9 +25,9 @@ from storage.backends.base import (
     interactive_request,
     is_interactive_request,
 )
-from storage.backends.ssh import SSHBackend
+from storage.backends.ssh import SSHBackend, SSHTransportRegistry
 from storage.backends.ssh_pool import (
-    BulkCapacityCancelled, BulkCapacityTimeout, CommandTimeout,
+    BulkCapacityCancelled, BulkCapacityTimeout, CommandChannelClosed, CommandTimeout,
     MemberConnection, MemberUnavailable,
     is_connection_error,
 )
@@ -693,7 +693,7 @@ class TestMemberConnectionPool(unittest.TestCase):
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 with pool._cond:
-                    if pool._bulk_sftp_waiters == 1 and pool._interactive_sftp_waiters == burst + 1:
+                    if len(pool._bulk_sftp_waiters) == 1 and pool._interactive_sftp_waiters == burst + 1:
                         break
                 time.sleep(0.01)
             else:
@@ -1445,11 +1445,55 @@ class TestMemberConnectionPool(unittest.TestCase):
         server = _FakeServer(max_sessions=1)
         pool = _pool(server)
         with pool.sftp(1.0):
-            with self.assertRaises(ConnectionError):
+            active_sftp, = server.transport.open_channels
+            with self.assertRaisesRegex(MemberUnavailable, "server refused an exec channel"):
                 pool.run_command("true", 1.0)
+            self.assertFalse(active_sftp.closed)
+            self.assertEqual(server.transport.refusals, 1)
         self.assertTrue(pool.available())
         self.assertEqual(pool.snapshot()["exec_open"], 0)
         pool.close()
+
+    def test_exec_channel_retry_preserves_a_second_refusal(self):
+        server = _FakeServer(max_sessions=1)
+        pool = _pool(server)
+        self.addCleanup(pool.close)
+        with pool.sftp(1.0):
+            pass
+        transport = server.transport
+        transport.max_sessions = 0
+
+        with self.assertRaisesRegex(MemberUnavailable, "server refused an exec channel"):
+            pool.run_command("true", 1.0)
+
+        self.assertEqual(transport.refusals, 2)
+        self.assertTrue(pool.available())
+        self.assertEqual(server.connect_calls, 1)
+        self.assertEqual(pool.snapshot()["sftp_open"], 0)
+        self.assertEqual(pool.snapshot()["exec_open"], 0)
+
+    def test_exec_channel_does_not_retry_after_the_deadline_during_idle_close(self):
+        server = _FakeServer(max_sessions=1)
+        pool = _pool(server)
+        self.addCleanup(pool.close)
+        with pool.sftp(1.0) as idle:
+            pass
+        clock = [10.0]
+        close = idle.close
+
+        def close_at_deadline():
+            close()
+            clock[0] += 1
+
+        with patch.object(idle, "close", side_effect=close_at_deadline), \
+                patch.object(ssh_pool.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(MemberUnavailable, "server refused an exec channel"):
+                pool.run_command("true", 1.0)
+
+        self.assertEqual(server.transport.refusals, 1)
+        self.assertEqual(server.transport.sessions_opened, 1)
+        self.assertEqual(server.transport.open_channels, [])
+        self.assertEqual(pool.snapshot()["exec_open"], 0)
 
     def test_stalled_subsystem_start_probes_and_keeps_the_transport(self):
         server = _FakeServer()
@@ -1710,6 +1754,142 @@ class _BackendTestCase(unittest.TestCase):
         )
         self.addCleanup(backend.close)
         return backend
+
+
+class TestSharedSSHTransport(_BackendTestCase):
+    def test_checksum_reclaims_idle_sftp_from_a_sibling_root(self):
+        self.server.max_sessions = 1
+        digest = "0" * 32
+        self.server.exec_handler = lambda _command: (0, digest.encode())
+        registry = SSHTransportRegistry()
+        warmer = self._new_backend(transport_registry=registry)
+        hasher = SSHBackend("sibling", warmer.host, "/sibling", warmer.username,
+                            key_filename=warmer.key_filename,
+                            connect_timeout=warmer.connect_timeout,
+                            transport_registry=registry)
+        self.addCleanup(hasher.close)
+        pool = warmer._pool
+        self.assertIs(hasher._pool, pool)
+
+        warmer.stat("/movie.bin")
+        transport = self.server.transport
+        idle_sftp, = transport.open_channels
+        before = pool.snapshot()
+        self.assertEqual(before["idle"], 1)
+
+        self.assertEqual(hasher.get_fast_checksum("/movie.bin", allow_download=False), digest)
+
+        self.assertTrue(idle_sftp.closed)
+        self.assertEqual(transport.refusals, 1)
+        self.assertEqual(transport.max_open_seen, 1)
+        self.assertEqual(transport.commands, ["xxh128sum /sibling/movie.bin 2>/dev/null"])
+        self.assertEqual(transport.open_channels, [])
+        after = pool.snapshot()
+        self.assertEqual(after["generation"], before["generation"])
+        self.assertEqual(after["connects"], 1)
+        for key in ("sftp_open", "idle", "bulk_leased", "exec_open"):
+            self.assertEqual(after[key], 0, key)
+        warmer.stat("/movie.bin")
+        self.assertIs(self.server.transport, transport)
+        self.assertEqual(pool.snapshot()["idle"], 1)
+
+    def test_waiting_root_keeps_its_bulk_turn_ahead_of_a_new_arrival(self):
+        registry = SSHTransportRegistry()
+        newcomer = self._new_backend(transport_registry=registry)
+        older = SSHBackend("sibling", newcomer.host, "/sibling", newcomer.username,
+                           key_filename=newcomer.key_filename,
+                           connect_timeout=newcomer.connect_timeout,
+                           transport_registry=registry)
+        self.addCleanup(older.close)
+        pool = newcomer._pool
+        holders = [_Holder(pool) for _ in range(3)]
+        older_waiting = threading.Event()
+        allow_older = threading.Event()
+        newcomer_attempted = threading.Event()
+        order = []
+        real_wait = pool._cond.wait
+
+        def wait(timeout=None):
+            if getattr(thread_state, "root", None) is older:
+                older_waiting.set()
+                result = real_wait(timeout)
+                # The holder just freed capacity. Force a fresh request to
+                # attempt acquisition before this older waiter resumes.
+                pool._cond.release()
+                try:
+                    if not allow_older.wait(5):
+                        raise AssertionError("older waiter was never released")
+                finally:
+                    pool._cond.acquire()
+                return result
+            if getattr(thread_state, "root", None) is newcomer:
+                newcomer_attempted.set()
+            return real_wait(timeout)
+
+        thread_state = threading.local()
+
+        def request(backend):
+            thread_state.root = backend
+
+            def use_channel(_sftp):
+                order.append(backend)
+                if backend is newcomer:
+                    newcomer_attempted.set()
+
+            backend._with_sftp("fifo", "/item", use_channel)
+
+        with patch.object(pool._cond, "wait", side_effect=wait):
+            first = _InThread(lambda: request(older))
+            second = None
+            try:
+                self.assertTrue(older_waiting.wait(5))
+                holders.pop().release()
+                second = _InThread(lambda: request(newcomer))
+                self.assertTrue(newcomer_attempted.wait(5))
+                self.assertEqual(order, [])
+            finally:
+                allow_older.set()
+                try:
+                    self.assertTrue(first.join())
+                    if second is not None:
+                        self.assertTrue(second.join())
+                finally:
+                    for holder in holders:
+                        holder.release()
+        self.assertIsNone(first.error)
+        self.assertIsNone(second.error)
+        self.assertEqual(order, [older, newcomer])
+
+    def test_root_stalls_back_off_only_that_root(self):
+        registry = SSHTransportRegistry()
+        slow = self._new_backend(transport_registry=registry)
+        fast = SSHBackend("sibling", slow.host, "/fast", slow.username,
+                          key_filename=slow.key_filename,
+                          connect_timeout=slow.connect_timeout,
+                          transport_registry=registry)
+        self.addCleanup(fast.close)
+
+        def stat(_sftp, path):
+            if path == "/data/item":
+                raise socket.timeout("synthetic root stalled")
+
+        self.server.hooks["stat"] = stat
+        for _ in range(2):
+            with self.assertRaises(socket.timeout):
+                slow.stat("/item")
+            # Success on another root does not erase the slow root's stalls.
+            fast.stat("/item")
+        self.assertFalse(slow.is_available())
+        self.assertTrue(fast.is_available())
+        self.assertEqual(self.server.connect_calls, 1)
+        with self.assertRaises(MemberUnavailable):
+            slow.stat("/item")
+        slow.set_available(True)
+        self.assertTrue(slow.is_available())
+        slow.set_available(False)
+        self.assertFalse(slow.is_available())
+        fast.stat("/item")
+        self.assertEqual(self.server.connect_calls, 1)
 
 
 class TestSSHBackendLinks(_BackendTestCase):
@@ -2516,6 +2696,21 @@ class TestSSHBackendOnThePool(_BackendTestCase):
             with self.assertRaises(ChecksumUnavailable):
                 backend.get_fast_checksum("/movie.bin", allow_download=False)
 
+    def test_checksum_without_download_keeps_connect_failures_retryable(self):
+        refused = ConnectionRefusedError(errno.ECONNREFUSED, "member refused connection")
+        combined = ssh_module.paramiko.ssh_exception.NoValidConnectionsError(
+            {("127.0.0.1", 22): refused},
+        )
+        unresolved = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        for error in (refused, combined, unresolved):
+            with self.subTest(error=type(error).__name__):
+                backend = self._new_backend()
+                with patch.object(backend._pool, "_connect", side_effect=error), \
+                        patch.object(backend, "copy_to_local", side_effect=AssertionError("downloaded")):
+                    with self.assertRaises(MemberUnavailable) as unavailable:
+                        backend.get_fast_checksum("/movie.bin", allow_download=False)
+                self.assertIs(unavailable.exception.__cause__, error)
+
     def test_run_command_timeout_after_start_is_a_command_timeout(self):
         backend = self._new_backend()
 
@@ -2552,6 +2747,63 @@ class TestSSHBackendOnThePool(_BackendTestCase):
                 backend._pool.run_command("xxh128sum /data/movie.bin", 5.0)
         self.assertNotIsInstance(raised.exception, CommandTimeout)
 
+    def test_checksum_stays_retryable_when_joined_probe_is_inconclusive(self):
+        backend = self._new_backend()
+        pool = backend._pool
+        pool.run_command("true", 5.0)  # connected
+        sessions_opened = self.server.transport.sessions_opened
+
+        def stalled(chan, size):
+            raise socket.timeout("timed out")
+
+        started = threading.Event()
+        release = threading.Event()
+        caller = threading.current_thread()
+
+        def hold_sibling_probe(_timeout):
+            if threading.current_thread() is not caller:
+                started.set()
+                if not release.wait(5):
+                    raise AssertionError("test did not release sibling probe")
+
+        self.server.transport.open_hook = hold_sibling_probe
+        sibling = _InThread(lambda: pool.check(socket.timeout("sibling timed out")))
+        try:
+            self.assertTrue(started.wait(5))
+            with patch.object(pool._cond, "wait_for", return_value=False) as wait, \
+                    patch.object(_FakeChannel, "recv", stalled):
+                with self.assertRaises(socket.timeout) as raised:
+                    backend.get_fast_checksum("/movie.bin", allow_download=False)
+            self.assertNotIsInstance(raised.exception, CommandTimeout)
+            wait.assert_called_once()
+            self.assertEqual(self.server.transport.sessions_opened, sessions_opened + 1)
+        finally:
+            release.set()
+            self.assertTrue(sibling.join(5))
+        self.assertIsNone(sibling.error)
+        self.assertEqual(self.server.transport.sessions_opened, sessions_opened + 2)
+        self.assertEqual(pool.snapshot()["connects"], 1)
+
+    def test_checksum_probes_transport_when_exit_status_deadline_expires(self):
+        backend = self._new_backend()
+        backend._pool.run_command("true", 5.0)  # connected
+
+        def eof_before_link_stalls(chan, size):
+            # EOF arrived but the status deadline did not yield an answer.
+            chan.eof_received = True
+            chan.status_event = SimpleNamespace(wait=lambda _timeout: False)
+
+            def half_open(_timeout):
+                raise socket.timeout("probe")
+
+            chan.transport.open_hook = half_open
+            return b""
+
+        with patch.object(_FakeChannel, "recv", eof_before_link_stalls):
+            with self.assertRaises(socket.timeout) as raised:
+                backend.get_fast_checksum("/movie.bin", allow_download=False)
+        self.assertNotIsInstance(raised.exception, CommandTimeout)
+
     def test_run_command_on_a_transport_that_died_is_not_an_answer(self):
         backend = self._new_backend()
 
@@ -2565,19 +2817,45 @@ class TestSSHBackendOnThePool(_BackendTestCase):
             with self.assertRaises(EOFError):
                 backend.get_fast_checksum("/movie.bin", allow_download=False)
 
-    def test_run_command_woken_before_the_transport_is_marked_dead(self):
-        # paramiko closes the channel before it clears active: no exit
-        # status, no EOF from the server, transport still "active".
+    def test_checksum_probes_after_command_channel_closes_without_status(self):
         self.server.exec_handler = lambda _cmd: (-1, b"")
-        backend = self._new_backend()
 
-        def closed_without_eof(chan, size):
-            chan.eof_received = False
-            return b""
+        for answers in (True, False):
+            with self.subTest(transport_answers=answers):
+                backend = self._new_backend()
+                pool = backend._pool
+                holder = _Holder(pool)
+                try:
+                    transport = self.server.transport
+                    generation = pool.snapshot()["generation"]
+                    sibling = holder.lease.client.get_channel()
+                    probes = []
 
-        with patch.object(_FakeChannel, "recv", closed_without_eof):
-            with self.assertRaises(EOFError):
-                backend._pool.run_command("xxh128sum /data/movie.bin", 5.0)
+                    def probe(timeout):
+                        probes.append(timeout)
+                        if not answers:
+                            raise socket.timeout("probe received no reply")
+
+                    def closed_without_eof(chan, size):
+                        chan.eof_received = False
+                        chan.close()
+                        # Paramiko still reports active for both a channel
+                        # close and the early phase of transport teardown.
+                        transport.open_hook = probe
+                        return b""
+
+                    with patch.object(_FakeChannel, "recv", closed_without_eof):
+                        with self.assertRaises(CommandChannelClosed):
+                            backend.get_fast_checksum("/movie.bin", allow_download=False)
+                    self.assertEqual(probes, [pool.connect_timeout])
+                    self.assertEqual(transport.is_active(), answers)
+                    self.assertEqual(sibling.closed, not answers)
+                    if answers:
+                        self.assertEqual(pool.snapshot()["generation"], generation)
+                        self.assertEqual(transport.open_channels, [sibling])
+                        sibling._check()
+                finally:
+                    holder.release()
 
     def test_remote_checksum_and_xattrs_close_their_exec_channels(self):
         digest = "0123456789abcdef0123456789abcdef"

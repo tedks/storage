@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fuse import FuseOSError
 
@@ -29,7 +29,8 @@ from storage.fs import StorageFS
 from storage.models import SyncStatus
 from storage.mount_profiles import parse_keep_after_close
 from storage.streaming import (
-    ACTIVE_DOWNLOAD_BURST, PrefetchSession, StreamingOpen, StreamSource, _DownloadPool, _PublicationYielded,
+    ACTIVE_DOWNLOAD_BURST, LOCAL_PUBLICATION, PrefetchSession, StreamingOpen, StreamSource, _DownloadPool,
+    _PublicationYielded,
     validate_download_limits,
 )
 
@@ -67,6 +68,47 @@ class SlowRangeLocalBackend(LocalBackend):
         if self.copy_delay:
             time.sleep(self.copy_delay)
         return super().copy_to_local(virtual_path, local_path)
+
+
+class TestDownloadPoolCapacity(unittest.TestCase):
+    def test_members_sharing_transport_do_not_amplify_worker_demand(self):
+        def session(name, scope):
+            backend = Mock(name=name)
+            backend.name = name
+            backend.background_range_capacity.return_value = 1
+            backend.io_capacity_scope.return_value = scope
+            return PrefetchSession(
+                canonical_path=f"/{name}", virtual_path=f"/{name}", backend=backend,
+                file_size=1, final_cache_path=Path(name),
+                partial_cache_path=Path(f"{name}.partial"), chunk_size=1, io_fd=-1,
+            )
+
+        shared = object()
+        first = session("root1", shared)
+        sibling = session("root2", shared)
+        publication = session("publication", shared)
+        other_publication = session("other-publication", shared)
+        separate = session("other", object())
+
+        pool = _DownloadPool(None, None, None)
+        pool.running[first] = False
+        pool.ready = {
+            sibling: (True, False), separate: (True, False),
+            publication: (False, True), other_publication: (False, True),
+        }
+        # Queued publications share the extra worker allowance even when
+        # their root names differ. An independent scope can still take a turn.
+        self.assertEqual(list(pool._eligible(reserve=True)), [separate, publication])
+        self.assertIs(pool._take(), publication)
+        self.assertIs(pool._take(), separate)
+        self.assertIsNone(pool._take())
+
+        del pool.running[first]
+        self.assertEqual(list(pool._eligible(reserve=True)), [sibling])
+        self.assertIs(pool._take(), other_publication)
+        self.assertIsNone(pool._take())
+        del pool.running[publication]
+        self.assertIs(pool._take(), sibling)
 
 
 class TestFSStreamingIntegration(unittest.TestCase):
@@ -1844,7 +1886,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
             def __init__(self, name):
                 self.canonical_path = name
                 self.refcount = 0
-                self.backend = SimpleNamespace(name="member", background_range_capacity=lambda: None)
+                self.backend = SimpleNamespace(
+                    name="member", io_capacity_scope=lambda: "member",
+                    background_range_capacity=lambda: None,
+                )
 
         pool = _DownloadPool(1, lambda session: None, self.fs.logger)
         ranged = Fake("/retained")
@@ -1955,7 +2000,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 self.canonical_path = name
                 self.refcount = 0
                 self.backend = SimpleNamespace(
-                    name="member", background_range_capacity=lambda: checks.append(name))
+                    name="member", io_capacity_scope=lambda: "member",
+                    background_range_capacity=lambda: checks.append(name),
+                )
 
         pool = _DownloadPool(1, lambda session: None, self.fs.logger)
         with pool.condition:
@@ -2672,7 +2719,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
     @staticmethod
     def _probe_session(budget):
-        backend = SimpleNamespace(name="backend", interactive_wait_budget=lambda: budget)
+        backend = SimpleNamespace(name="backend", io_capacity_scope=lambda: "backend",
+                                  interactive_wait_budget=lambda: budget)
         return SimpleNamespace(stop_requested=False, backend=backend,
                                confirmation_waited=0.0, confirmation_timed_out=False)
 
@@ -2687,6 +2735,27 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         self.addCleanup(restore)
         return pool
+
+    def test_waiters_ignore_shared_capacity_and_yield_to_other_transports(self):
+        manager = self.fs._streaming_manager
+        session = self._probe_session(5.0)
+        session.prefetch_complete = False
+        session.error = None
+        shared_scope = object()
+        session.backend.io_capacity_scope = lambda: shared_scope
+        pool = self._with_contention({shared_scope, (LOCAL_PUBLICATION, shared_scope)})
+        confirmation = manager._publication_wait_probe(session)
+        token = object()
+        self.assertIsNone(confirmation(token, 1.0))
+
+        pool.contended = frozenset({shared_scope})
+        bulk, _restart = manager._bulk_wait_probe(session)
+        with patch("storage.streaming.time.monotonic", side_effect=(0.0, 1.0, 2.0)):
+            self.assertIsNone(bulk())
+            self.assertIsNone(bulk())
+            pool.contended = frozenset({object()})
+            self.assertEqual(bulk(), "streaming turn yielded to other work")
+        self.assertEqual(confirmation(token, 1.0), "streaming publication yielded to other work")
 
     def test_confirmation_wait_budget_is_not_reset_by_a_yield(self):
         manager = self.fs._streaming_manager
@@ -2822,7 +2891,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
     def test_bulk_wait_yield_interval_restarts_for_each_acquisition(self):
         manager = self.fs._streaming_manager
         session = SimpleNamespace(stop_requested=False, prefetch_complete=False, error=None,
-                                  backend=SimpleNamespace(name="backend"))
+                                  backend=self.backend)
         pool = manager._download_pool
         with pool.condition:
             saved, pool.contended = pool.contended, frozenset({"other"})
