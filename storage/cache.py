@@ -234,6 +234,7 @@ class CacheManager:
         # partial until its last session descriptor closes.
         self._whole_file_temps: dict[Path, int] = {}
         self._streaming_fds: dict[int, _PartialCharge] = {}
+        self._cached_streaming_descriptors: dict[int, _PartialCharge] = {}
         # Direct changes between their measurements: token -> _InFlight.
         # Their allowances hold back admits until they settle
         # (_admit_pending). Before the first scan, which reads it.
@@ -334,13 +335,15 @@ class CacheManager:
             return min(rounded, st.st_blocks * 512), False
 
     def _held_identities(self):
-        """Inodes a streaming descriptor still holds; caller holds the lock.
+        """Inodes held by a streaming session or an ordinary successor.
 
         Such an inode is charged through its descriptor until
         close_streaming_fd, even once it has a name in the tree (an
         installed fill, a promoted prefix): unlinking that name frees no
         blocks while the descriptor is open, so eviction skips it, and a
-        direct change to it is charged to the descriptor (cache_size_change)."""
+        direct change to it is charged to the descriptor (cache_size_change).
+        Caller holds the lock.
+        """
         return {charge.identity for charge in self._streaming_fds.values()}
 
     def _recharge_held(self, identity):
@@ -1253,16 +1256,36 @@ class CacheManager:
                     self._current_size_bytes += charge.add(start, self._round_up(cursor))
         return True
 
+    def track_cached_descriptor(self, fd: int):
+        """Remember an ordinary open of an inode still charged to streaming."""
+        if not self._streaming_fds:
+            return
+        with self._lock:
+            st = os.fstat(fd)
+            identity = st.st_dev, st.st_ino
+            for charge in self._streaming_fds.values():
+                if charge.identity == identity:
+                    self._cached_streaming_descriptors[fd] = charge
+                    break
+
+    def close_cached_descriptor(self, fd: int):
+        # Registration is complete before this descriptor is returned to a
+        # caller. The close itself is the only removal from this table.
+        if fd in self._cached_streaming_descriptors:
+            self.close_streaming_fd(fd)
+        else:
+            os.close(fd)
+
     def close_streaming_fd(self, fd: int):
-        """Close a session descriptor and settle its inode's charge.
+        """Close a charged descriptor, transferring or settling its inode's charge.
 
         The charge stays with the descriptor until it closes, which is after
         every reader's: a FUSE reader of the partial holds a session
         reference, StorageFS._release closes the reader's descriptor before
         it drops that reference, and the session closes this descriptor only
-        once no references remain (or at unmount). It stays there even once
-        the inode is named in the tree (an installed fill, a promoted
-        prefix), so eviction leaves it alone until now (_held_identities).
+        once no references remain (or at unmount). Ordinary opens of the
+        same published inode can outlive the session. Transfer its one charge
+        to a remaining ordinary descriptor until the last one closes.
 
         An unlinked inode's charge is released. A named one moves into tree
         accounting: with one name, the charge becomes what the scan counts
@@ -1271,18 +1294,25 @@ class CacheManager:
         be evictable now, so a remembered shortfall is forgotten.
         """
         with self._lock:
+            self._cached_streaming_descriptors.pop(fd, None)
             charge = self._streaming_fds.pop(fd, None)
             try:
-                if charge is not None:
-                    st = os.fstat(fd)
-                    if st.st_nlink == 0:
-                        self._current_size_bytes = max(0, self._current_size_bytes - charge.bytes)
-                    elif (st.st_nlink == 1 and not self._size_dirty
-                          and not self._inode_busy((st.st_dev, st.st_ino))):
-                        self._current_size_bytes = max(
-                            0, self._current_size_bytes + self._fd_data_bytes(fd, st) - charge.bytes)
-                    else:
-                        self._size_dirty = True
+                if charge is None:
+                    return
+                successor = next((other for other, held in self._cached_streaming_descriptors.items()
+                                  if held is charge), None)
+                if successor is not None:
+                    self._streaming_fds[successor] = charge
+                    return
+                st = os.fstat(fd)
+                if st.st_nlink == 0:
+                    self._current_size_bytes = max(0, self._current_size_bytes - charge.bytes)
+                elif (st.st_nlink == 1 and not self._size_dirty
+                      and not self._inode_busy((st.st_dev, st.st_ino))):
+                    self._current_size_bytes = max(
+                        0, self._current_size_bytes + self._fd_data_bytes(fd, st) - charge.bytes)
+                else:
+                    self._size_dirty = True
             except OSError:
                 self._size_dirty = True
             finally:

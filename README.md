@@ -291,7 +291,9 @@ streaming instead:
 
 - Cache space. A cold streaming open creates a sparse partial. Data
   blocks count as they are written; cache pressure can pause read-ahead
-  and cause foreground reads to return transient member bytes.
+  and cause foreground reads to return transient member bytes. Retained
+  fills can occupy the budget until they finish or stop. A whole-file open
+  can return `ENOSPC` during that interval.
 - Descriptors. Each streaming file holds one descriptor on its partial
   while it fills, with or without readers, and each open handle holds
   another. At mount the soft `RLIMIT_NOFILE` is raised to the hard limit

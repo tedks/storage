@@ -2873,6 +2873,7 @@ class StorageFS(Operations):
                 self._require_imported_write_permission(cache_path)
 
         real_fd = -1
+        vfd = None
         try:
             if prefetch_session is not None:
                 # The session's own inode, whatever its path names now. Not
@@ -2912,12 +2913,20 @@ class StorageFS(Operations):
                     view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
                 )
                 self._fd_map[vfd] = entry
+            # A normal open of a published inode owns its own descriptor.
+            # Keep the streaming charge alive across either close order.
+            # Cache accounting takes its lock outside index and fd locks.
+            if prefetch_session is None:
+                self.cache_manager.track_cached_descriptor(real_fd)
         except BaseException as e:
             # Until the descriptor table holds them, the descriptor and the
             # session ref are this open's to give back, whatever was raised.
+            if vfd is not None:
+                with self._fd_lock:
+                    self._fd_map.pop(vfd, None)
             if real_fd >= 0:
                 try:
-                    os.close(real_fd)
+                    self.cache_manager.close_cached_descriptor(real_fd)
                 except OSError:
                     pass
             if prefetch_session is not None:
@@ -2969,6 +2978,7 @@ class StorageFS(Operations):
                     prefetch_session=None,
                     view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
                 )
+            self.cache_manager.track_cached_descriptor(real_fd)
             if resolved.backend_name:
                 # A create truncates or makes the view's copy: content to send.
                 self._mark_view_changed(cache_path, self._fd_map[vfd].view_ino)
@@ -3199,7 +3209,7 @@ class StorageFS(Operations):
                     pending = None
         view_write = pending is not None
         try:
-            os.close(entry.real_fd)
+            self.cache_manager.close_cached_descriptor(entry.real_fd)
         except OSError as exc:
             close_error = exc
         # The copy may be an eviction victim now that this descriptor is gone.

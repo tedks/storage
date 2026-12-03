@@ -825,6 +825,61 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(final.read_bytes(), b"t" * block)
         assert_total(block)
 
+    def test_unlinked_published_stream_is_charged_through_either_last_close(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+
+        for stream_closes_first in (True, False):
+            with self.subTest(stream_closes_first=stream_closes_first):
+                name = f"published-{stream_closes_first}.bin"
+                path = "/" + name
+                contender_name = f"contender-{stream_closes_first}.bin"
+                contender_path = "/" + contender_name
+                original, replacement, contender = (os.urandom(block) for _ in range(3))
+                (self.backend_dir / name).write_bytes(original)
+                (self.backend_dir / contender_name).write_bytes(contender)
+                stream, session = self._stream_whole_file(name, original)
+                self.assertTrue(session.background_finished.wait(timeout=5))
+                self.assertTrue((self.cache_dir / name).exists())
+                ordinary = self.fs.open(path, os.O_RDONLY)
+                entry = self.fs._fd_map[ordinary]
+                self.assertIsNone(entry.prefetch_session)
+                old = os.fstat(entry.real_fd)
+                self.fs.unlink(path)
+                self.assertEqual(os.fstat(entry.real_fd).st_nlink, 0)
+                first, last = (stream, ordinary) if stream_closes_first else (ordinary, stream)
+                self.fs.release(path, first)
+                self.assertEqual(self.fs.read(path, block, 0, last), original)
+                cache.mark_cache_size_dirty()
+                self.assertEqual(cache.get_total_cache_size(), block)
+
+                (self.backend_dir / name).write_bytes(replacement)
+                competing = self.fs.open(contender_path, os.O_RDONLY)
+                competing_session = self._session_for(competing)
+                new = self.fs.open(path, os.O_RDONLY)
+                new_session = self._session_for(new)
+                new_stat = os.fstat(new_session.io_fd)
+                self.assertNotEqual((new_stat.st_dev, new_stat.st_ino), (old.st_dev, old.st_ino))
+                self.assertEqual(self.fs.read(contender_path, block, 0, competing), contender)
+                self.assertEqual(self.fs.read(path, block, 0, new), replacement)
+                self.assertEqual(competing_session.available_ranges, [])
+                self.assertEqual(new_session.available_ranges, [])
+
+                self.fs.release(path, last)
+                self.assertEqual(cache.get_total_cache_size(), 0)
+                self.assertEqual(self.fs.read(contender_path, block, 0, competing), contender)
+                self.assertEqual(competing_session.available_ranges, [(0, block)])
+                self.assertEqual(cache.get_total_cache_size(), block)
+                self.assertEqual(self.fs.read(path, block, 0, new), replacement)
+                self.assertEqual(new_session.available_ranges, [])
+                self.fs.release(path, new)
+                self.fs.release(contender_path, competing)
+                self.assertTrue(competing_session.background_finished.wait(timeout=5))
+                if (self.cache_dir / contender_name).exists():
+                    self.fs.unlink(contender_path)
+                self.assertEqual(cache.get_total_cache_size(), 0)
+
     def test_a_reader_gets_its_bytes_while_a_held_charge_is_unmeasurable(self):
         """R6: an installed download's session descriptor (its reader still
         attached) cannot be stat'd after a direct write changed the inode,
@@ -5761,6 +5816,16 @@ class TestFSStreamingIntegration(unittest.TestCase):
             releasing.join(timeout=5.0)
         self.assertEqual(truncated, [inode])
         self.assertEqual(session.io_fd, -1)
+        prefix_charge = cache._round_up(4096)
+        self.assertEqual(cache.get_total_cache_size(), prefix_charge)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), prefix_charge)
+        with patch.object(self.fs, "_streaming_reads", False):
+            self.assertEqual(self._read_whole('/promoted.bin', len(payload)), payload)
+        whole_charge = cache._round_up(len(payload))
+        self.assertEqual(cache.get_total_cache_size(), whole_charge)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), whole_charge)
 
     def test_streaming_open_replaces_a_failed_session_a_reader_still_holds(self):
         # The session failed (a transient member error) while a reader keeps
