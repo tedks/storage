@@ -3639,6 +3639,71 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(retry_head, payload[:4096])
         self.assertEqual(retry_tail, payload[max(0, cached_size - 4096):cached_size])
 
+    def test_member_range_denial_discards_prefix_for_new_readers(self):
+        payload = b"data" * (32 * 1024)
+        read_file = self.backend.read_file
+        for background, code in ((False, errno.EACCES), (True, errno.EPERM)):
+            with self.subTest(background=background, code=code):
+                name = f"range-denial-{background}.bin"
+                path = "/" + name
+                (self.backend_dir / name).write_bytes(payload)
+                head_size = self.fs._streaming_chunk_size if background else 4096
+
+                def deny_tail(member_path, offset, size):
+                    if offset >= head_size:
+                        raise OSError(code, "member denied the range read")
+                    return read_file(member_path, offset, size)
+
+                with patch.object(self.backend, "read_file", side_effect=deny_tail):
+                    vfd = self.fs.open(path, os.O_RDONLY)
+                    session = self._session_for(vfd)
+                    try:
+                        self.assertEqual(self.fs.read(path, head_size, 0, vfd), payload[:head_size])
+                        if background:
+                            self.assertTrue(session.background_finished.wait(timeout=5))
+                        with self.assertRaises(FuseOSError) as denied:
+                            self.fs.read(path, 4096, head_size, vfd)
+                        self.assertEqual(denied.exception.errno, code)
+                        # The denial affects publication; the admitted reader
+                        # can still finish reading bytes it already fetched.
+                        self.assertEqual(self.fs.read(path, head_size, 0, vfd), payload[:head_size])
+                    finally:
+                        self.fs.release(path, vfd)
+
+                partial = self.cache_dir / (name + self.fs._PARTIAL_SUFFIX)
+                self.assertTrue(self._wait_for(lambda: not partial.exists()))
+                self.assertFalse((self.cache_dir / name).exists())
+                self.backend.set_available(False)
+                try:
+                    with self.assertRaises(FuseOSError) as offline:
+                        self._read_whole(path, head_size)
+                    self.assertEqual(offline.exception.errno, errno.EHOSTUNREACH)
+                finally:
+                    self.backend.set_available(True)
+
+    def test_local_range_write_permission_error_keeps_offline_prefix(self):
+        name = "range-staging-permission.bin"
+        path = "/" + name
+        payload = b"data" * (32 * 1024)
+        (self.backend_dir / name).write_bytes(payload)
+        vfd = self.fs.open(path, os.O_RDONLY)
+        try:
+            self.assertEqual(self.fs.read(path, 4096, 0, vfd), payload[:4096])
+            with patch.object(self.fs.cache_manager, "write_streaming_chunk",
+                              side_effect=OSError(errno.EPERM, "local staging error")):
+                with self.assertRaises(FuseOSError) as denied:
+                    self.fs.read(path, 4096, 96 * 1024, vfd)
+                self.assertEqual(denied.exception.errno, errno.EPERM)
+        finally:
+            self.fs.release(path, vfd)
+
+        self.assertTrue(self._wait_for((self.cache_dir / name).exists))
+        self.backend.set_available(False)
+        try:
+            self.assertEqual(self._read_whole(path, 4096), payload[:4096])
+        finally:
+            self.backend.set_available(True)
+
     def _sync_now(self, path):
         from storage.sync_executor import SyncExecutor
         from storage.sync_tasks import SyncTask
