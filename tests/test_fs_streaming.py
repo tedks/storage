@@ -1246,6 +1246,93 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertTrue(all(session is not ranged for session in taken[:-1]))
         self.assertIs(taken[-1], ranged)
 
+    def test_automatic_workers_bound_blocked_confirmations_without_limiting_readers(self):
+        manager = self.fs._streaming_manager
+        pool = manager._download_pool
+        paths = [f"/confirm-{index}.bin" for index in range(12)]
+        healthy_path = "/healthy.bin"
+        payload = os.urandom(64 * 1024)
+        for path in [*paths, healthy_path]:
+            (self.backend_dir / path[1:]).write_bytes(payload)
+
+        other = SlowRangeLocalBackend("healthy", str(self.backend_dir))
+        gate = threading.Event()
+        first_confirming = threading.Event()
+        real_stat = self.backend.stat
+        real_start = threading.Thread.start
+        workers_started = []
+        sessions = []
+
+        def confirm(path):
+            if threading.current_thread().name == "storage-prefetch-worker":
+                first_confirming.set()
+                gate.wait(timeout=15)
+            return real_stat(path)
+
+        def select(path):
+            backend = other if path == healthy_path else self.backend
+            st = backend.stat(path)
+            return StreamSource(backend, st, st.st_size)
+
+        def start(thread):
+            if thread.name == "storage-prefetch-worker":
+                workers_started.append(thread)
+            return real_start(thread)
+
+        with patch.object(manager, "select_stream_source", side_effect=select), \
+                patch.object(self.backend, "background_range_capacity", return_value=1), \
+                patch.object(self.backend, "stat", side_effect=confirm), \
+                patch.object(self.backend, "copy_to_local", wraps=self.backend.copy_to_local) as copy, \
+                patch.object(threading.Thread, "start", start):
+            try:
+                for index, path in enumerate(paths):
+                    fd = self.fs.open(path, os.O_RDONLY)
+                    session = self._session_for(fd)
+                    sessions.append((path, fd, session))
+                    # The first file completes on a ranged turn. The rest
+                    # complete in their readers and queue for publication.
+                    size = len(payload) // 2 if index == 0 else len(payload)
+                    self.assertEqual(self.fs.read(path, size, 0, fd), payload[:size])
+                    if index == 0:
+                        self.assertTrue(first_confirming.wait(timeout=3))
+
+                self.assertEqual(len(workers_started), 2)
+                self.assertGreater(pool.snapshot()[2], 0)
+                self.assertFalse(any(session.finalized for _, _, session in sessions))
+                copy.assert_not_called()
+
+                fd = self.fs.open(healthy_path, os.O_RDONLY)
+                healthy = self._session_for(fd)
+                size = len(payload) // 2
+                self.assertEqual(self.fs.read(healthy_path, size, 0, fd), payload[:size])
+                self.assertTrue(healthy.background_finished.wait(timeout=3))
+                self.assertTrue(healthy.finalized)
+                self.fs.release(healthy_path, fd)
+                self.assertEqual(len(workers_started), 3)
+            finally:
+                gate.set()
+            for path, fd, session in sessions:
+                self.assertTrue(session.background_finished.wait(timeout=3), path)
+                self.assertTrue(session.finalized, path)
+                self.fs.release(path, fd)
+                self.assertEqual((self.cache_dir / path[1:]).read_bytes(), payload)
+        self.fs.destroy("/")
+        self.assertEqual(pool.snapshot(), (0, 0, 0))
+
+    def test_automatic_worker_can_publish_with_no_bulk_capacity(self):
+        manager = self.fs._streaming_manager
+        payload = os.urandom(64 * 1024)
+        path = "/publish-without-bulk.bin"
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        with patch.object(self.backend, "background_range_capacity", return_value=0):
+            fd = self.fs.open(path, os.O_RDONLY)
+            session = self._session_for(fd)
+            self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+            self.assertTrue(session.background_finished.wait(timeout=3))
+            self.assertTrue(session.finalized)
+            self.assertEqual(manager._download_pool.snapshot(), (1, 0, 0))
+            self.fs.release(path, fd)
+
     def test_take_checks_capacity_only_until_each_priority_has_a_choice(self):
         checks = []
 

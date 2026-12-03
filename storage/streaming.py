@@ -69,7 +69,7 @@ DOWNLOAD_TURN_YIELD_SECONDS = 0.5
 # confirmation yields only to one on another member (it needs the same
 # interactive channel; see _publication_wait_probe).
 LOCAL_PUBLICATION = object()
-# Automatic worker mode: turns at once on a member that reports no
+# Automatic worker mode: ranged turns at once on a member that reports no
 # background_range_capacity of its own (local directories). SSH and rsync
 # members are bounded by their bulk SFTP capacity instead.
 AUTOMATIC_UNLIMITED_MEMBER_WORKERS = 4
@@ -293,6 +293,10 @@ class _DownloadPool:
     bounded by its connect deadline), never on a bulk channel. Local turns are taken first
     (at most ACTIVE_DOWNLOAD_BURST in a row while a range read is runnable)
     and neither count against nor wait for the member's bulk ceiling.
+    In automatic mode the member's range ceiling plus one bounds the
+    combined worker demand. Even a member with no bulk capacity can
+    publish, and releasing a range slot for publication cannot grow the
+    pool once per completed file.
     """
 
     def __init__(self, limit, run_turn, logger, on_turn_failure=None):
@@ -316,9 +320,16 @@ class _DownloadPool:
         # _refresh_contention.
         self.contended: frozenset = frozenset()
 
-    def _member_load(self):
-        """Turns per member that may hold a member channel (not local ones)."""
-        return Counter(session.backend.name for session, local in self.running.items() if not local)
+    def _member_loads(self):
+        """Count all turns and ranged turns separately by member."""
+        turns = Counter()
+        ranged = Counter()
+        for session, local in self.running.items():
+            member = session.backend.name
+            turns[member] += 1
+            if not local:
+                ranged[member] += 1
+        return turns, ranged
 
     def _member_capacity(self, session):
         """Concurrent turns allowed on the session's member; None for no member bound.
@@ -334,20 +345,35 @@ class _DownloadPool:
             return AUTOMATIC_UNLIMITED_MEMBER_WORKERS
         return capacity
 
-    def _eligible(self):
-        running_by_member = self._member_load()
+    def _turn_fits(self, session, local, turns, ranged):
+        if local and self.limit is not None:
+            return True
+        member = session.backend.name
+        capacity = self._member_capacity(session)
+        if self.limit is None:
+            # A drop in bulk capacity can leave old range turns running.
+            # Keep a publication slot available even during that drain.
+            worker_capacity = max(capacity, ranged[member]) + 1
+            if turns[member] >= worker_capacity:
+                return False
+        return local or capacity is None or ranged[member] < capacity
+
+    def _eligible(self, *, reserve=False):
+        # Growth reserves a slot for each counted session. Contention
+        # reports every kind of turn that could take the next slot.
+        turns, ranged = self._member_loads()
         for session, (_, local) in self.ready.items():
-            if local:
-                yield session
+            if not self._turn_fits(session, local, turns, ranged):
                 continue
-            member = session.backend.name
-            capacity = self._member_capacity(session)
-            if capacity is None or running_by_member[member] < capacity:
-                yield session
-                running_by_member[member] += 1
+            yield session
+            if reserve:
+                member = session.backend.name
+                turns[member] += 1
+                if not local:
+                    ranged[member] += 1
 
     def _grow(self):
-        demand = len(self.running) + sum(1 for _ in self._eligible())
+        demand = len(self.running) + sum(1 for _ in self._eligible(reserve=True))
         retried = False
         target = demand if self.limit is None else min(self.limit, demand)
         while len(self.threads) < target:
@@ -505,20 +531,19 @@ class _DownloadPool:
         local = active = closed = None
         # Member headroom is based on in-flight work. Each priority gets
         # its first choice of that headroom before either is selected.
-        running_by_member = self._member_load()
+        turns, ranged = self._member_loads()
         for session, (has_reader, is_local) in self.ready.items():
             if local is not None and active is not None and closed is not None:
                 break
             if is_local:
-                if local is None:
+                if local is None and self._turn_fits(session, True, turns, ranged):
                     local = session
                 continue
             chosen = active if has_reader else closed
             if chosen is not None:
                 # Its priority's choice is made; no capacity check for it.
                 continue
-            capacity = self._member_capacity(session)
-            if capacity is not None and running_by_member[session.backend.name] >= capacity:
+            if not self._turn_fits(session, False, turns, ranged):
                 continue
             if has_reader and active is None:
                 active = session
