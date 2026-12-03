@@ -31,3 +31,10 @@ log_events:
   what: 'closed: fixed'
   comment: 'Draft #186 at d99c704 implements the live control socket and CLI. Mounted
     controls exercised through the built CLI in both loop modes. Staged via #203.'
+- time: 2026-12-03T01:03:38-00:00
+  who: Ted Smith
+  what: commented
+  comment: 'Mainline PR #186 merged at bcf1876272028a461f6e1b2d2f837082978bdd1f. The
+    accepted head cf43785 passed 49/49 gates and the CLI build. Opus, native Sol and
+    independent lead clearance are recorded on the PR. Stale partial cleanup scope
+    and the plan reference have separate follow-ups.'
