@@ -213,6 +213,82 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.assertIn("healthy", self.fs.readdir("/", 0))
             self.assertTrue(self._wait_for(lambda: not self.fs.namespace._listings_in_flight))
 
+    def test_progressive_preserves_size_split_while_holder_is_pending_or_failed(self):
+        namespace = self.fs.namespace
+        (self.backend1_dir / "split").write_bytes(b"first")
+        (self.backend2_dir / "split").write_bytes(b"second copy")
+        expected = {".", "..", "split.backend1", "split.backend2"}
+        self.assertEqual(set(self.fs.readdir("/", 0)), expected)
+        namespace.progressive_listings = True
+        with namespace.listing_lock:
+            namespace.readdir_snapshot.pop("/")
+
+        entered, release = threading.Event(), threading.Event()
+
+        def fail_after_first_publication(path):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("the first publication waited for the peer")
+            raise OSError(errno.EIO, "fixture failure")
+
+        with patch.object(self.backends["backend2"], "listdir_attrs",
+                          side_effect=fail_after_first_publication):
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), expected)
+                self.assertTrue(entered.wait(2))
+                self.assertIsNone(namespace.listed_member_attrs(
+                    namespace.resolve_path("/split.backend2"), "backend2", 0))
+                present, missing = namespace.read_source_hints(namespace.resolve_path("/absent"))
+                self.assertEqual(present, {})
+                self.assertEqual(missing, {"backend1"})
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(set(self.fs.readdir("/", 0)), expected)
+
+    def test_progressive_expired_first_publication_is_replaced(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.backend1_dir / "old").touch()
+        (self.backend2_dir / "obsolete").touch()
+        entered, release = threading.Event(), threading.Event()
+        original = self.backends["backend2"].listdir_attrs
+
+        def hold_peer(path):
+            observed = original(path)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("the replacement waited for the peer")
+            return observed
+
+        with patch.object(self.backends["backend2"], "listdir_attrs", side_effect=hold_peer) as peer:
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "old"})
+                self.assertTrue(entered.wait(2))
+                (self.backend1_dir / "old").unlink()
+                (self.backend2_dir / "obsolete").unlink()
+                (self.backend2_dir / "recovered").touch()
+                for name in ("new", "newer"):
+                    (self.backend1_dir / name).touch()
+                    with namespace.listing_lock:
+                        _, entries = namespace.readdir_snapshot["/"]
+                        namespace.readdir_snapshot["/"] = (
+                            time.monotonic() - namespace.listing_stale_limit - 1, entries)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", name})
+                    (self.backend1_dir / name).unlink()
+                self.assertEqual(peer.call_count, 1)
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(peer.call_count, 1)
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "newer"})
+            with namespace.listing_lock:
+                namespace.readdir_snapshot.pop("/")
+            self.fs.readdir("/", 0)
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "recovered"})
+            self.assertEqual(peer.call_count, 2)
+
     def test_progressive_total_outage_serves_local_and_last_known_names(self):
         namespace = self.fs.namespace
         namespace.progressive_listings = True

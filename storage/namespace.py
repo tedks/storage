@@ -238,6 +238,9 @@ class NamespaceService:
         self._refresh_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._listing_executors_lock = Lock()
         self._listing_shut_down = False
+        # A replacement scan can skip a member still doing superseded work
+        # for this directory. Guarded by _listing_executors_lock.
+        self._progressive_member_listings: Set[Tuple[str, str]] = set()
         # Members whose listing a background refresh gave up waiting for and
         # that is still running: {member: its future}. Refreshes skip such a
         # member (counting it failed) until the listing ends, so one hung
@@ -1108,10 +1111,14 @@ class NamespaceService:
                 # cannot publish and disappear between the miss and this claim.
                 current = self._first_publications.get(path)
                 generation = self._listing_generation.get(path, 0)
-                if current is not None and current[0] == generation:
+                if current is not None and current[0] == generation and not current[1].done():
                     first = current[1]
                     ticket = None
                 else:
+                    if current is not None and current[0] == generation:
+                        # An expired first publication cannot be served again.
+                        # Fence any late result from its superseded scan.
+                        self._listing_generation[path] += 1
                     ticket = self._begin_listing_locked(path)
                     first = concurrent.futures.Future()
                     self._first_publications[path] = (ticket.generation, first)
@@ -1143,7 +1150,7 @@ class NamespaceService:
         listed_wall = time.time()
         try:
             cache_names = self._local_listing(path)
-            pending = self._submit_member_listings(path)
+            pending = self._submit_member_listings(path, progressive=True)
         except BaseException as exc:
             self._finish_progressive(path, first)
             first.set_exception(exc)
@@ -1354,7 +1361,7 @@ class NamespaceService:
             return exc
 
     def _submit_member_listings(
-        self, path: str, background: bool = False,
+        self, path: str, background: bool = False, *, progressive: bool = False,
     ) -> Dict[str, Optional[concurrent.futures.Future]]:
         """Start listing every member; None means list it inline.
 
@@ -1366,27 +1373,45 @@ class NamespaceService:
         if len(self.backends) <= 1 and not background:
             return {name: None for name in self.backends}
         for backend_name, backend in self.backends.items():
-            if background:
-                with self._listing_executors_lock:
-                    hung = backend_name in self._hung_listings
-                if hung:
-                    skipped: concurrent.futures.Future = concurrent.futures.Future()
-                    skipped.set_exception(RuntimeError("member listing still hung"))
-                    futures[backend_name] = skipped
-                    continue
-            executor = self._listing_executor(backend_name, foreground=not background)
+            key = (path, backend_name)
+            with self._listing_executors_lock:
+                busy = (background and backend_name in self._hung_listings) or (
+                    (progressive or background) and key in self._progressive_member_listings
+                )
+                if progressive and not busy:
+                    self._progressive_member_listings.add(key)
+            if busy:
+                skipped: concurrent.futures.Future = concurrent.futures.Future()
+                skipped.set_exception(RuntimeError("member listing still in flight"))
+                futures[backend_name] = skipped
+                continue
+
             future = None
-            if executor is not None:
-                try:
+            try:
+                executor = self._listing_executor(backend_name, foreground=not background)
+                if executor is not None:
                     # In the caller's context, so a listing for a FUSE
                     # request stays interactive on the member's pool.
                     future = executor.submit(
                         contextvars.copy_context().run, self._list_member, backend, path)
-                except RuntimeError:
-                    # shutdown() raced the submit.
-                    future = None
+            except RuntimeError:
+                # shutdown() raced the submit.
+                future = None
+            finally:
+                if progressive:
+                    if future is None:
+                        self._release_progressive_member(key)
+                    else:
+                        # Registered before the publication callback. Once
+                        # released, the old future never touches this claim.
+                        future.add_done_callback(
+                            lambda _, key=key: self._release_progressive_member(key))
             futures[backend_name] = future
         return futures
+
+    def _release_progressive_member(self, key: Tuple[str, str]):
+        with self._listing_executors_lock:
+            self._progressive_member_listings.remove(key)
 
     def _abandon_listing(self, backend_name: str, future: concurrent.futures.Future):
         """A background refresh stops waiting for a member's listing.
@@ -1537,22 +1562,27 @@ class NamespaceService:
         for names in member_entries.values():
             entries.update(names)
 
-        # A member whose listing failed keeps its previous names (above) and,
-        # for the size test only, the attributes of the published listing,
-        # so one failed refresh does not merge a split name; it is not hashed
-        # this round. A second failure in a row, a failure after a change to
-        # the name dropped the listing, or one after a local write forgot
-        # the name's attributes has none for it and shows the plain name:
-        # its sizes are not known.
+        # Last-known conflict sizes only inform the conflict view. Pending
+        # and failed members contribute no fresh attributes or misses.
+        unobserved = failed | (member_entries.keys() - outcomes.keys())
         split_attrs = backend_attrs
-        if failed:
+        if unobserved:
             split_attrs = dict(backend_attrs)
             with self.listing_lock:
-                # Copied under the lock: forget_listed_attrs edits them in place.
                 published = self.entry_attrs.get(path)
-                for backend_name in failed:
+                for backend_name in unobserved:
                     if published is not None and backend_name in published[1]:
                         split_attrs[backend_name] = dict(published[1][backend_name])
+                previous_view = self._view_inputs.get(path)
+                if self.progressive_listings and previous_view is not None:
+                    # A prior partial publication already removed the
+                    # unobserved members from entry_attrs. Its conflict
+                    # sizes remain usable until a member is observed again
+                    # or invalidation drops the conflict view.
+                    for name, sizes in previous_view[2].items():
+                        for backend_name in unobserved.intersection(sizes):
+                            split_attrs.setdefault(backend_name, {}).setdefault(
+                                name, {"st_mode": stat.S_IFREG, "st_size": sizes[backend_name]})
         size_splits = self._size_splits(member_entries, split_attrs)
         if complete:
             queued = self._schedule_directory_checksums(
