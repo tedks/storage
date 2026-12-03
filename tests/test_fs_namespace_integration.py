@@ -2038,7 +2038,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         epoch = namespace._stat_epoch
         namespace._stat_memo_put('/p', None, {"st_size": 2}, epoch, _Observation(now, now), "backend1")
         namespace._stat_memo_put('/p', None, {"st_size": 1}, epoch, _Observation(now - 1.0, now - 1.0), "backend1")
-        self.assertEqual(namespace._stat_memo_get('/p', None)[0]['st_size'], 2)
+        lookup = namespace._read_lookup_evidence(namespace.resolve_path("/p"), kernel_lookup=False)
+        self.assertEqual(lookup.memo.attrs["st_size"], 2)
 
     def test_trimmed_drop_records_refuse_older_stats(self):
         namespace = self.fs.namespace
@@ -2050,7 +2051,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 namespace._drop_stat_memo_locked({name})
         now = time.monotonic()
         namespace._stat_memo_put('/a', None, {"st_size": 1}, epoch, _Observation(now, now), "backend1")
-        self.assertIsNone(namespace._stat_memo_get('/a', None)[0])
+        lookup = namespace._read_lookup_evidence(namespace.resolve_path("/a"), kernel_lookup=False)
+        self.assertIsNone(lookup.memo)
 
     def test_remembered_stat_is_not_served_when_every_member_is_down(self):
         (self.backend1_dir / "deep").mkdir()

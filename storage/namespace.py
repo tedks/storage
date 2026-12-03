@@ -90,6 +90,13 @@ class _StatMemo(NamedTuple):
     member: str
 
 
+class _ReadEvidence(NamedTuple):
+    present: Dict[str, Optional[int]]
+    missing: Set[str]
+    memo: Optional[_StatMemo]
+    epoch: int
+
+
 class _EntryAttrs(NamedTuple):
     """Directory snapshot age and each annotated member read interval."""
 
@@ -443,20 +450,6 @@ class NamespaceService:
         while len(self._stat_dropped) > self._MAX_STAT_DROPS:
             oldest = next(iter(self._stat_dropped))
             self._stat_floor = max(self._stat_floor, self._stat_dropped.pop(oldest))
-
-    def _stat_memo_get(self, path: str, hint: Optional[str]) -> Tuple[Optional[dict], int]:
-        """(a remembered stat answer, or None) and the epoch to store a new one under."""
-        with self.listing_lock:
-            epoch = self._stat_epoch
-            if self.readdir_snapshot_ttl <= 0:
-                return None, epoch
-            entry = self._stat_memo.get(path, {}).get(hint)
-            if entry is None:
-                return None, epoch
-            if not self._answers_missing(entry.observation.started_at, time.monotonic()):
-                self._drop_stat_memo_entry_locked(path, hint)
-                return None, epoch
-            return {**entry.attrs, "_answered_by": entry.member}, epoch
 
     def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int,
                        observation: _Observation, answered_by: str):
@@ -889,15 +882,9 @@ class NamespaceService:
                 backend_iter = list(self.backends.items())
 
             listed = self._listed_attrs(resolved, backend_iter, kernel_lookup=kernel_lookup)
-            read_hints = None
-            if listed is LISTED_MISSING:
-                if not kernel_lookup:
-                    raise FuseOSError(errno.ENOENT)
-                read_hints = self.read_source_hints(resolved)
-                if len(read_hints[1]) == len(backend_iter):
-                    raise FuseOSError(errno.ENOENT)
-                listed = None  # stat evidence can supersede or overlap a listed miss
-            if listed is not None:
+            if listed is LISTED_MISSING and not kernel_lookup:
+                raise FuseOSError(errno.ENOENT)
+            if listed is not None and listed is not LISTED_MISSING:
                 def field(key, default):
                     value = listed.get(key)
                     return default if value is None else value
@@ -916,18 +903,15 @@ class NamespaceService:
             # A member's answer is remembered for the fresh window (see
             # _stat_memo): a directory reached by path, whose parent was never
             # listed, would otherwise cost a member stat at every getattr.
-            remembered, epoch = self._stat_memo_get(resolved.canonical_path, resolved.backend_name)
-            present, missing = (read_hints or self.read_source_hints(resolved)) if kernel_lookup else ({}, set())
-            if remembered is not None:
-                # A newer successful listing can displace this member's
-                # memo while another member's result is still unknown.
-                member = remembered.pop("_answered_by")
-                answered_by = self.backends.get(member)
-                if (
-                    (not kernel_lookup or present.get(member) is not None)
-                    and answered_by is not None and answered_by.is_available()
-                ):
-                    return remembered
+            present, missing, memo, epoch = self._read_lookup_evidence(
+                resolved, kernel_lookup=kernel_lookup,
+            )
+            if listed is LISTED_MISSING and len(missing) == len(backend_iter):
+                raise FuseOSError(errno.ENOENT)
+            if memo is not None:
+                answered_by = self.backends.get(memo.member)
+                if answered_by is not None and answered_by.is_available():
+                    return dict(memo.attrs)
 
             if len(present) == 1:
                 (known, mode), = present.items()
@@ -1086,11 +1070,24 @@ class NamespaceService:
         memo can supplement a listing if it is at least as recent. A hint
         can order member probes but does not supply a stream's fresh stat.
         """
-        now = time.monotonic()
+        evidence = self._read_lookup_evidence(resolved, kernel_lookup=True)
+        return evidence.present, evidence.missing
+
+    def _read_lookup_evidence(self, resolved: ResolvedPath, *, kernel_lookup: bool) -> _ReadEvidence:
+        """Read the stat payload and the listing that validates it together."""
         name = Path(resolved.canonical_path).name
         present = {}
         missing = set()
+        accepted_memo = None
         with self.listing_lock:
+            now = time.monotonic()
+            epoch = self._stat_epoch
+            memo = self._stat_memo.get(resolved.canonical_path, {}).get(resolved.backend_name)
+            if memo is not None and not self._answers_missing(memo.observation.started_at, now):
+                self._drop_stat_memo_entry_locked(resolved.canonical_path, resolved.backend_name)
+                memo = None
+            if not kernel_lookup:
+                return _ReadEvidence(present, missing, memo, epoch)
             listing = self.entry_attrs.get(resolved.parent_dir)
             if (
                 listing and self._answers_missing(listing.started_at, now)
@@ -1111,8 +1108,7 @@ class NamespaceService:
                     for member, names in inputs[1].items():
                         if member not in missing and name in names:
                             present.setdefault(member, None)
-            memo = self._stat_memo.get(resolved.canonical_path, {}).get(resolved.backend_name)
-            if memo and self._answers_missing(memo.observation.started_at, now):
+            if memo is not None:
                 member = memo.member
                 observation = listing.member_observations.get(member) if listing else None
                 if member in missing:
@@ -1121,6 +1117,7 @@ class NamespaceService:
                     if memo.observation.started_at > observation.finished_at:
                         missing.remove(member)
                         present[member] = memo.attrs.get("st_mode")
+                        accepted_memo = memo
                     elif memo.observation.finished_at >= observation.started_at:
                         missing.remove(member)
                         present[member] = None
@@ -1128,11 +1125,12 @@ class NamespaceService:
                     observation.started_at if observation else listing.started_at
                 ):
                     present[member] = memo.attrs.get("st_mode")
+                    accepted_memo = memo
         if resolved.backend_name is not None:
             target = resolved.backend_name
             present = {target: present[target]} if target in present else {}
             missing.intersection_update({target})
-        return present, missing
+        return _ReadEvidence(present, missing, accepted_memo, epoch)
 
     def listed_member_attrs(self, resolved: ResolvedPath, backend_name: str,
                             newer_than: float) -> Optional[Tuple[float, dict]]:
