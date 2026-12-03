@@ -5287,97 +5287,133 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(manager.session_descriptor_count(), before)
         self.assertEqual(manager.list_download_sessions(), [])
 
-    def test_attach_in_the_finalize_window_opens_the_installed_file(self):
-        # R3-I5: finalize decided to close the descriptor (no readers) and
-        # is recording the file when an open attaches; the descriptor is
-        # then closed under the attached reader. Its open takes the cache
-        # file finalize installed instead of failing with ENOENT.
-        self.backend.copy_delay = 0
+    def test_last_finalized_reader_unregisters_before_closing(self):
         manager = self.fs._streaming_manager
         payload = os.urandom(64 * 1024)
         (self.backend_dir / "window.bin").write_bytes(payload)
         in_record = threading.Event()
         go = threading.Event()
-        self.addCleanup(go.set)
         real_on_finalized = manager.on_finalized
+        real_close = manager._close_streaming_session_resources
+        registered_at_close = []
 
         def held_record(session):
             in_record.set()
             go.wait(timeout=10.0)
             return real_on_finalized(session)
 
-        hold, at_finalize, go_tail = self._hold_finalize()
-        with hold, patch.object(manager, "on_finalized", side_effect=held_record):
-            vfd = self.fs.open('/window.bin', os.O_RDONLY)
-            session = self._session_for(vfd)
-            self.assertEqual(self.fs.read('/window.bin', len(payload), 0, vfd), payload)
-            self.assertTrue(at_finalize.wait(timeout=3.0))
-            self.fs.release('/window.bin', vfd)
-            go_tail.set()
-            self.assertTrue(in_record.wait(timeout=3.0))
-            attached = manager._create_or_attach_prefetch_session('/window.bin', '/window.bin')
-            self.assertIs(attached, session)
-            go.set()
-            self.assertTrue(session.background_finished.wait(timeout=5.0))
-        self.assertEqual(session.io_fd, -1)
-        # The caller opens the installed file by name (under _fd_lock).
-        self.assertEqual(manager.open_session_inode(session, os.O_RDONLY), -1)
-        manager._release_prefetch_session(session)
+        def observe_close(session):
+            with manager.prefetch_sessions_lock:
+                registered_at_close.append(manager.prefetch_sessions.get(session.canonical_path))
+            return real_close(session)
 
-    def test_fs_open_in_the_finalize_window_reads_the_installed_file(self):
-        # R4-N2: the same window through fs.open: the entry records the
-        # final path, the by-name open happens under _fd_lock (R4-I2), and
-        # a read through the handle returns the whole file.
-        self.backend.copy_delay = 0
+        hold, at_finalize, go_tail = self._hold_finalize()
+        with hold, patch.object(manager, "on_finalized", side_effect=held_record), \
+                patch.object(manager, "_close_streaming_session_resources", side_effect=observe_close):
+            try:
+                vfd, session = self._stream_whole_file("window.bin", payload)
+                self.assertTrue(at_finalize.wait(timeout=3.0))
+                self.fs.release('/window.bin', vfd)
+                go_tail.set()
+                self.assertTrue(in_record.wait(timeout=3.0))
+                attached = manager._create_or_attach_prefetch_session('/window.bin', '/window.bin')
+                self.assertIs(attached, session)
+                manager._release_prefetch_session(attached)
+                self.assertEqual(registered_at_close, [None])
+                self.assertEqual(session.io_fd, -1)
+            finally:
+                go_tail.set()
+                go.set()
+            self.assertTrue(session.background_finished.wait(timeout=5.0))
+
+    def test_cold_open_racing_publication_keeps_its_inode_charged(self):
+        for order in ("attach", "handoff", "settled"):
+            with self.subTest(order=order):
+                self._check_cold_open_during_publication(order)
+
+    def _check_cold_open_during_publication(self, order):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
         manager = self.fs._streaming_manager
-        payload = os.urandom(64 * 1024)
-        (self.backend_dir / "fswindow.bin").write_bytes(payload)
-        in_record = threading.Event()
-        go = threading.Event()
-        self.addCleanup(go.set)
+        name = f"fswindow-{order}.bin"
+        path = "/" + name
+        final = self.cache_dir / name
+        payload = os.urandom(block)
+        (self.backend_dir / name).write_bytes(payload)
+        before_attach, attach = threading.Event(), threading.Event()
+        in_record, finish_record = threading.Event(), threading.Event()
+        settling, finish_close = threading.Event(), threading.Event()
         real_on_finalized = manager.on_finalized
         real_create = manager._create_or_attach_prefetch_session
-        real_os_open = os.open
-        by_name_under_fd_lock = []
+        real_close = manager._close_streaming_session_resources
 
         def held_record(session):
             in_record.set()
-            go.wait(timeout=10.0)
+            self.assertTrue(finish_record.wait(timeout=10.0))
             return real_on_finalized(session)
 
-        def attach_then_finish(virtual_path, canonical_path):
-            attached = real_create(virtual_path, canonical_path)
-            go.set()
-            self.assertTrue(attached.background_finished.wait(timeout=5.0))
-            return attached
+        def held_attach(virtual_path, canonical_path):
+            before_attach.set()
+            self.assertTrue(attach.wait(timeout=10.0))
+            return real_create(virtual_path, canonical_path)
 
-        def watched_open(path, *args, **kwargs):
-            if str(path) == str(self.cache_dir / "fswindow.bin"):
-                by_name_under_fd_lock.append(self.fs._fd_lock.locked())
-            return real_os_open(path, *args, **kwargs)
+        def held_close(session):
+            settling.set()
+            self.assertTrue(finish_close.wait(timeout=10.0))
+            return real_close(session)
 
         hold, at_finalize, go_tail = self._hold_finalize()
-        with hold, patch.object(manager, "on_finalized", side_effect=held_record):
-            vfd = self.fs.open('/fswindow.bin', os.O_RDONLY)
-            session = self._session_for(vfd)
-            self.assertEqual(self.fs.read('/fswindow.bin', len(payload), 0, vfd), payload)
-            self.assertTrue(at_finalize.wait(timeout=3.0))
-            self.fs.release('/fswindow.bin', vfd)
-            go_tail.set()
-            self.assertTrue(in_record.wait(timeout=3.0))
-            # The open's cache check ran before the install.
-            with patch.object(self.fs.cache_manager, "is_cached", return_value=False), \
-                    patch.object(manager, "_create_or_attach_prefetch_session", side_effect=attach_then_finish), \
-                    patch("storage.fs.os.open", side_effect=watched_open):
-                vfd_b = self.fs.open('/fswindow.bin', os.O_RDONLY)
-        self.assertEqual(session.io_fd, -1)
-        self.assertEqual(by_name_under_fd_lock, [True])
-        with self.fs._fd_lock:
-            entry = self.fs._fd_map[vfd_b]
-        self.assertIs(entry.prefetch_session, session)
-        self.assertEqual(entry.cache_path, session.final_cache_path)
-        self.assertEqual(self.fs.read('/fswindow.bin', len(payload), 0, vfd_b), payload)
-        self.fs.release('/fswindow.bin', vfd_b)
+        with ExitStack() as releases, ThreadPoolExecutor(max_workers=1) as calls, hold, \
+                patch.object(manager, "on_finalized", side_effect=held_record), \
+                patch.object(manager, "_close_streaming_session_resources", side_effect=held_close):
+            vfd, session = self._stream_whole_file(name, payload)
+            try:
+                self.assertTrue(at_finalize.wait(timeout=3.0))
+                self.fs.release(path, vfd)
+                with patch.object(manager, "_create_or_attach_prefetch_session", side_effect=held_attach), \
+                        patch.object(manager, "select_stream_source",
+                                     wraps=manager.select_stream_source) as source:
+                    opening = calls.submit(self.fs.open, path, os.O_RDONLY)
+                    self.assertTrue(before_attach.wait(timeout=3.0))
+                    self.assertFalse(final.exists())
+                    go_tail.set()
+                    self.assertTrue(in_record.wait(timeout=3.0))
+                    published = final.stat()
+                    if order != "attach":
+                        finish_record.set()
+                        self.assertTrue(settling.wait(timeout=3.0))
+                    if order == "settled":
+                        finish_close.set()
+                        self.assertTrue(session.background_finished.wait(timeout=5.0))
+                    attach.set()
+                    reader = opening.result(timeout=5.0)
+                    releases.callback(self.fs.release, path, reader)
+                    source.assert_not_called()
+            finally:
+                go_tail.set()
+                attach.set()
+                finish_record.set()
+                finish_close.set()
+            self.assertTrue(session.background_finished.wait(timeout=5.0))
+
+            with self.fs._fd_lock:
+                entry = self.fs._fd_map[reader]
+            self.assertIs(entry.prefetch_session, session if order == "attach" else None)
+            self.assertEqual(entry.cache_path, final)
+            opened = os.fstat(entry.real_fd)
+            self.assertEqual((opened.st_dev, opened.st_ino), (published.st_dev, published.st_ino))
+            if order != "settled":
+                self.fs.unlink(path)
+                self.assertEqual(os.fstat(entry.real_fd).st_nlink, 0)
+            cache.mark_cache_size_dirty()
+            self.assertEqual(cache.get_total_cache_size(), block)
+            self.assertFalse(cache.ensure_space(block))
+            self.assertEqual(self.fs.read(path, block + 1, 0, reader), payload)
+            self.assertEqual(self.fs.read(path, 1, block, reader), b"")
+
+        self.assertTrue(cache.ensure_space(block))
+        self.assertEqual(cache.get_total_cache_size(), 0)
 
     def test_session_reopen_waits_for_its_io_lock_outside_the_descriptor_table_lock(self):
         # R3-N2: a reopen blocked on a busy session must not hold _fd_lock.

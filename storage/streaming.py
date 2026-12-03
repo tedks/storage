@@ -1530,18 +1530,14 @@ class StreamingReadManager:
             with session.lock:
                 finalized = session.finalized
         if finalized:
-            # Finalize closes the descriptor when it saw no readers, which a
-            # reader attaching after that decision does not change; the
-            # session's inode is then the cache file it installed, which the
-            # caller opens by name under its descriptor-table lock (-1).
+            # The caller can use the published name under its descriptor-table lock.
             return -1
         raise FileNotFoundError(errno.ENOENT, "streaming session closed")
 
-    def _remove_prefetch_session(self, session: PrefetchSession):
-        with self.prefetch_sessions_lock:
-            current = self.prefetch_sessions.get(session.canonical_path)
-            if current is session:
-                self.prefetch_sessions.pop(session.canonical_path, None)
+    def _remove_prefetch_session_locked(self, session: PrefetchSession):
+        """Forget this session if registered. Caller holds prefetch_sessions_lock."""
+        if self.prefetch_sessions.get(session.canonical_path) is session:
+            self.prefetch_sessions.pop(session.canonical_path, None)
 
     def _discard_staging_file(self, io_fd: int, path: Path):
         # Best effort cleanup must preserve the failure which brought us here.
@@ -1599,8 +1595,7 @@ class StreamingReadManager:
         Mark the scan stale for a removed name. A held inode remains
         charged through its descriptor, including after replacement.
         """
-        if self.prefetch_sessions.get(session.canonical_path) is session:
-            self.prefetch_sessions.pop(session.canonical_path, None)
+        self._remove_prefetch_session_locked(session)
         cleanup_error = None
         try:
             session.partial_cache_path.unlink(missing_ok=True)
@@ -1935,7 +1930,6 @@ class StreamingReadManager:
         with session.lock:
             session.prefetch_complete = True
             session.finalized = True
-            should_close = session.refcount == 0
             session.condition.notify_all()
 
         if self.on_finalized is not None:
@@ -1945,7 +1939,11 @@ class StreamingReadManager:
                 self.logger.exception("on_finalized failed for %s", session.canonical_path)
 
         self._update_streaming_state_xattr(session, "complete")
-        self._remove_prefetch_session(session)
+        # A cold open can attach during the callback. End attachment before
+        # checking readers, so a live reader keeps the session's inode charge.
+        with self.prefetch_sessions_lock, session.lock:
+            self._remove_prefetch_session_locked(session)
+            should_close = session.refcount == 0
 
         if should_close:
             self._close_streaming_session_resources(session)
@@ -2542,6 +2540,11 @@ class StreamingReadManager:
                 if attached is not None:
                     return attached
 
+        # A cold open can reach the registry after the publisher retired.
+        # Use the installed whole file without another member probe.
+        if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
+            return StreamingOpen.CACHED
+
         try:
             source = self.select_stream_source(canonical_path)
         except Exception as exc:
@@ -2766,6 +2769,9 @@ class StreamingReadManager:
                 if session.refcount > 0:
                     return ""
                 if session.finalized:
+                    # A new open must use ordinary cache registration once
+                    # the last session reader has committed to closing.
+                    self._remove_prefetch_session_locked(session)
                     return "close"
                 # Decided with the decrement, not after it: see worker_done.
                 # Before the detached check: a failed session that a new
