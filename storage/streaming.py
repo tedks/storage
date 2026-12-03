@@ -494,17 +494,21 @@ class _DownloadPool:
     def take_unstaffed(self, session=None):
         """Let a caller run a local-only publication when no thread starts.
 
-        Takes session's turn, or with None the first queued local one, and
-        returns the session taken, or None. The caller has checked that
+        Takes session's turn, or with None the first eligible queued local
+        turn, and returns the session taken, or None. The caller has checked that
         session needs only local work; queued local ones do by definition
         (being terminal is permanent).
         """
         with self.condition:
             if self.threads or (self.limit is not None and len(self.running) >= self.limit):
                 return None
+            turns, ranged = self._member_loads()
             if session is None:
-                session = next((queued for queued, (_, local) in self.ready.items() if local), None)
-            if session is None or session not in self.ready:
+                session = next((queued for queued, (_, local) in self.ready.items()
+                                if local and self._turn_fits(queued, True, turns, ranged)), None)
+                if session is None:
+                    return None
+            elif session not in self.ready or not self._turn_fits(session, True, turns, ranged):
                 return None
             del self.ready[session]
             self.running[session] = True
@@ -2399,11 +2403,9 @@ class StreamingReadManager:
         Inline, a complete file is discarded, not published: no member stat
         confirms it (see _finalize_streaming_session).
 
-        While this caller holds the pool's turn (with one worker allowed,
-        its only one), another caller's take_unstaffed is refused and
-        returns, leaving its complete file queued. So after each turn this
-        one takes the next queued publication, until none is left or a
-        worker has started (the end of the turn retries one).
+        A caller denied a turn leaves its complete file queued. After each
+        turn this caller takes the next eligible queued publication, until
+        none can run or a worker has started (the end of the turn retries one).
         """
         with session.lock:
             claimed = self._download_pool.take_unstaffed(session) if self._download_terminal(session) else None

@@ -970,58 +970,72 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual((self.cache_dir / "free.bin").read_bytes(), payload)
         self.assertEqual((self.cache_dir / "blocked.bin").read_bytes(), payload)
 
-    def test_concurrent_last_closes_without_workers_finish_both_files(self):
+    def test_concurrent_last_closes_without_workers_respect_explicit_limit(self):
+        self._check_concurrent_last_closes_without_workers(limit=1, slots=1)
+
+    def test_concurrent_last_closes_without_workers_respect_automatic_limit(self):
+        self._check_concurrent_last_closes_without_workers(limit=None, slots=2)
+
+    def _check_concurrent_last_closes_without_workers(self, limit, slots):
         manager = self.fs._streaming_manager
-        manager.update_download_limits(max_download_workers=1)
-        start, _ = self._fail_worker_starts(after=0)
+        pool = manager._download_pool
+        manager.update_download_limits(max_download_workers=limit)
+        start, attempted_workers = self._fail_worker_starts(after=0)
         real_finalize = manager._finalize_streaming_session
-        paused = threading.Event()
+        paused = {f"/{index}.bin": threading.Event() for index in range(slots)}
         resume = threading.Event()
-        self.addCleanup(resume.set)
 
         def finalize(session):
-            if session.canonical_path == "/first.bin":
-                paused.set()
+            if session.canonical_path in paused:
+                paused[session.canonical_path].set()
                 resume.wait(timeout=10)
             return real_finalize(session)
 
-        files = {}
+        files = []
         with patch.object(threading.Thread, "start", start), \
+                patch.object(self.backend, "background_range_capacity", return_value=1), \
                 patch.object(manager, "_finalize_streaming_session", side_effect=finalize):
-            for name in ("first.bin", "second.bin"):
+            for index in range(slots + 1):
                 payload = os.urandom(8192)
-                (self.backend_dir / name).write_bytes(payload)
-                path = "/" + name
+                path = f"/{index}.bin"
+                (self.backend_dir / path[1:]).write_bytes(payload)
                 fd = self.fs.open(path, os.O_RDONLY)
                 session = self._session_for(fd)
                 self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
                 self.assertTrue(session.prefetch_complete)
-                files[name] = (path, fd, session, payload)
-            self.assertEqual(manager._download_pool.snapshot(), (0, 0, 2))
+                files.append((path, fd, session))
+            self.assertEqual(pool.snapshot(), (0, 0, slots + 1))
 
-            path, fd, first, _ = files["first.bin"]
-            closer = threading.Thread(target=self.fs.release, args=(path, fd), daemon=True)
-            closer.start()
-            try:
-                self.assertTrue(paused.wait(timeout=3))
-                path, fd, second, _ = files["second.bin"]
-                # The inline publication of first.bin holds the only turn.
-                self.fs.release(path, fd)
-                self.assertFalse(second.finalized)
-            finally:
-                resume.set()
-                closer.join(timeout=5)
-            self.assertFalse(closer.is_alive())
-        for name, (_, _, session, payload) in files.items():
-            # Both finished (inline, so discarded, not published).
-            self.assertTrue(session.finalized, name)
-            self.assertTrue(session.background_finished.is_set(), name)
-            self.assertEqual(session.io_fd, -1, name)
-            self.assertFalse((self.cache_dir / name).exists(), name)
+            closers = []
+            with patch.object(self.backend, "stat", wraps=self.backend.stat) as stat:
+                try:
+                    for path, fd, _ in files[:-1]:
+                        closer = threading.Thread(target=self.fs.release, args=(path, fd), daemon=True)
+                        closer.start()
+                        closers.append(closer)
+                        self.assertTrue(paused[path].wait(timeout=3), path)
+                    path, fd, pending = files[-1]
+                    self.fs.release(path, fd)
+                    self.assertFalse(pending.finalized)
+                    self.assertEqual(pool.snapshot(), (0, slots, 1))
+                    self.assertIsNone(pool.take_unstaffed())
+                finally:
+                    resume.set()
+                    for closer in closers:
+                        closer.join(timeout=5)
+                stat.assert_not_called()
+            self.assertTrue(all(not closer.is_alive() for closer in closers))
+        self.assertTrue(attempted_workers)
+        self.assertTrue(all(worker.ident is None for worker in attempted_workers))
+        for path, _, session in files:
+            self.assertTrue(session.finalized, path)
+            self.assertTrue(session.background_finished.is_set(), path)
+            self.assertEqual(session.io_fd, -1, path)
+            self.assertFalse((self.cache_dir / path[1:]).exists(), path)
         self.assertEqual(list(self.cache_dir.rglob("*.storage.partial")), [])
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_unconfirmed_discards"], 2)
+        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_unconfirmed_discards"], slots + 1)
         self.assertEqual(manager.list_download_sessions(), [])
-        self.assertEqual(manager._download_pool.snapshot(), (0, 0, 0))
+        self.assertEqual(pool.snapshot(), (0, 0, 0))
 
     def test_whole_file_fill_uses_space_a_cancellation_frees_during_reclaim(self):
         manager = self.fs._streaming_manager
