@@ -36,6 +36,15 @@ from storage.sync_executor import SyncExecutor
 from storage.sync_tasks import SyncConfig, SyncTask
 
 
+def xattr_targets(target, path: Path) -> bool:
+    if not isinstance(target, int):
+        return Path(target) == path
+    try:
+        return os.path.samestat(os.fstat(target), path.stat())
+    except FileNotFoundError:
+        return False
+
+
 class NoMtimeBackend(LocalBackend):
     """A local member whose transfers stamp the current time, as SFTP get/put do."""
 
@@ -3140,7 +3149,7 @@ class TestRefreshRound5(RevalidateTestBase):
         setxattr = os.setxattr
 
         def refuse_attributes(target, name, *args, **kwargs):
-            if Path(target) == cached and name == MEMBER_ATTRS_XATTR:
+            if name == MEMBER_ATTRS_XATTR and xattr_targets(target, cached):
                 raise OSError(errno.EIO, "cannot persist narrowed source mode")
             return setxattr(target, name, *args, **kwargs)
 
@@ -3382,7 +3391,7 @@ class TestRefreshRound5(RevalidateTestBase):
         getxattr = os.getxattr
 
         def unreadable(target, name, *args, **kwargs):
-            if Path(target) == cached and name == STALE_LAST_GOOD_XATTR:
+            if name == STALE_LAST_GOOD_XATTR and xattr_targets(target, cached):
                 raise OSError(errno.EIO, "cannot examine access marker")
             return getxattr(target, name, *args, **kwargs)
 
@@ -3643,7 +3652,7 @@ class TestRefreshRound5(RevalidateTestBase):
         setxattr = os.setxattr
 
         def fail_stale_mark(target, name, *args, **kwargs):
-            if name == STALE_LAST_GOOD_XATTR and Path(target) == cached:
+            if name == STALE_LAST_GOOD_XATTR and xattr_targets(target, cached):
                 raise OSError(errno.ENOSPC, "cannot persist stale mark")
             return setxattr(target, name, *args, **kwargs)
 

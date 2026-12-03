@@ -419,14 +419,14 @@ def _cached_member_attributes(record: Optional[dict], local: os.stat_result) -> 
     return attrs
 
 
-def restrict_cached_member_write(path: Path, local: os.stat_result) -> None:
+def restrict_cached_member_write(fd: int, local: os.stat_result) -> None:
     """Apply an aged member's owner-write denial to this imported inode.
 
     An explicit chmod retires the imported mode; leave that override on
     the inode in force. The physical mode remains usable by the daemon.
     An unreadable record may already hold restrictions, so leave it intact.
     """
-    record = _record_for_inode(_read_record(path, strict=True), local)
+    record = _record_for_inode(_read_record(fd, strict=True), local)
     if record is None:
         record = {"inode": _inode(local), "basis": _source_attrs_basis(local),
                   "attrs": {"st_mode": reported_mode(local.st_mode)}}
@@ -434,8 +434,7 @@ def restrict_cached_member_write(path: Path, local: os.stat_result) -> None:
     if (type(mode) is int and mode & stat.S_IWUSR
             and record["basis"].get("st_mode") == local.st_mode):
         record["attrs"]["st_mode"] = mode & ~stat.S_IWUSR
-        os.setxattr(path, MEMBER_ATTRS_XATTR, json.dumps(record).encode(),
-                    follow_symlinks=False)
+        os.setxattr(fd, MEMBER_ATTRS_XATTR, json.dumps(record).encode())
 
 
 def forget_cached_member_fields(path: Path, local: os.stat_result, *fields: str) -> None:
