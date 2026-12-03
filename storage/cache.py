@@ -6,11 +6,13 @@ Files are cached on first access and evicted using LRU when space is needed.
 """
 
 import bisect
+import dataclasses
 import errno
 import logging
 import os
 import stat as stat_module
 import secrets
+import sqlite3
 import time
 import threading
 from pathlib import Path
@@ -18,11 +20,12 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
 from typing import Callable, ContextManager, NamedTuple, Optional, List, Set, Tuple
 
-from .backends.base import Backend, bulk_request
+from .backends.base import Backend, bounded_copy, bulk_request
 from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
 from .cache_metadata import (
-    PARTIAL_SUFFIX, PREFIX_XATTR, confirm_member_stat, copy_member_attributes, read_cache_metadata, regular_file_stat,
-    write_cache_metadata,
+    PARTIAL_SUFFIX, PREFIX_XATTR, StatBudget, _member_mtime_ns, FillAction, MemberVersion, confirm_member_stat,
+    cache_identity, copy_member_attributes, fill_action, has_version_token, regular_file_stat,
+    read_cache_metadata, write_cache_metadata,
 )
 from .member_repairs import VIEW_WRITE, MemberRepairs, is_at_or_under
 from .pathing import resolve_path
@@ -31,6 +34,8 @@ from .models import FileMetadata, SyncStatus
 from .state import StateManager
 
 logger = logging.getLogger(__name__)
+
+RETIRED_REFRESH_PREFIX = ".storage-retired-"
 
 
 def _remove_prefix_marker(path: Path):
@@ -173,6 +178,46 @@ class _EvictionVictim(NamedTuple):
     allocated_bytes: int
 
 
+def _denies_read(st) -> bool:
+    """Whether a stat reports a mode without owner read (a root daemon aside)."""
+    mode = getattr(st, "st_mode", None)
+    return os.geteuid() != 0 and type(mode) is int and not mode & stat_module.S_IRUSR
+
+
+def _token_contradicts(fd_st, path_st) -> bool:
+    """Whether two versioned stats disagree on size, time or known identity."""
+    if not (has_version_token(fd_st) and has_version_token(path_st)):
+        return False
+    for field in ("st_dev", "st_ino"):
+        fd_value, path_value = getattr(fd_st, field, None), getattr(path_st, field, None)
+        if fd_value is not None and path_value is not None and fd_value != path_value:
+            return True
+    fd_ctime_ns = getattr(fd_st, "st_ctime_ns", None)
+    path_ctime_ns = getattr(path_st, "st_ctime_ns", None)
+    return (fd_st.st_size != path_st.st_size
+            or _member_mtime_ns(fd_st) != _member_mtime_ns(path_st)
+            or (type(fd_ctime_ns) is int and type(path_ctime_ns) is int
+                and fd_ctime_ns != path_ctime_ns))
+
+
+def _without_owner_read(st):
+    """A copy of the verified member stat (or None) whose mode lacks owner
+    read: only the denial is applied, the stat's own grants otherwise, and
+    mode_unconfirmed is kept. Without a verified mode it is a mode that
+    grants nothing (unconfirmed, so no write either): an earlier stat's
+    grants are never imported."""
+    from types import SimpleNamespace
+    fields = {key: getattr(st, key, None) for key in (
+        "st_uid", "st_gid", "st_nlink", "st_ctime", "st_size", "st_mtime", "st_mtime_ns",
+        "st_atime", "st_atime_ns")}
+    mode = getattr(st, "st_mode", None)
+    fields["mode_unconfirmed"] = bool(getattr(st, "mode_unconfirmed", False))
+    if type(mode) is not int:
+        mode, fields["mode_unconfirmed"] = stat_module.S_IFREG, True
+    fields["st_mode"] = mode & ~stat_module.S_IRUSR
+    return SimpleNamespace(**fields)
+
+
 class CacheFetch(Enum):
     FAILED = 0
     INSTALLED = 1
@@ -222,6 +267,12 @@ class CacheManager:
         # predate its last write. It takes only a leaf lock and is safe
         # under every lock here. None (no StorageFS) means no listings.
         self.forget_listed_attrs: Optional[Callable[..., None]] = None
+        # After eviction or replacement unlinks a name, release any access witness
+        # whose inode no longer has a name. Standalone caches hold none.
+        self.unlinked_inode: Optional[Callable[[os.stat_result], None]] = None
+        # Keeps old checksum tasks and records from crossing an in-place
+        # replacement or its recovery. The standalone cache has no such tasks.
+        self.replace_checksum_guard: Optional[Callable[[str], ContextManager]] = None
         # Set by StorageFS: a context manager that try-acquires the outer
         # locks of a canonical path (storage/locks.py) and yields whether it
         # got them. Eviction runs under self._lock, inside those locks'
@@ -234,6 +285,9 @@ class CacheManager:
         self.bulk_cold_copies = bulk_cold_copies
         self.max_size_bytes = max_size_bytes
         self._lock = threading.RLock()
+        # Per thread: why the last fill this thread ran was not installed,
+        # when it was not a plain failure (take_fill_errno).
+        self._fill_errno = threading.local()
         self.cache_root.mkdir(parents=True, exist_ok=True)
         filesystem = os.statvfs(self.cache_root)
         self.block_size = filesystem.f_frsize or filesystem.f_bsize
@@ -248,6 +302,10 @@ class CacheManager:
         # Serialize opening an ordinary handle with settling its session's
         # charge. Allocation itself does not wait for this lock.
         self.descriptor_accounting_lock = threading.Lock()
+        # Retired copies with FUSE readers stay named for the normal tree
+        # scan. Standalone caches have no such readers.
+        self._retired_refresh_links: dict[tuple, Path] = {}
+        self.refresh_descriptor_guard: Optional[Callable[[tuple], ContextManager[bool]]] = None
         # Direct changes between their measurements: token -> _InFlight.
         # Their allowances hold back admits until they settle
         # (_admit_pending). Before the first scan, which reads it.
@@ -1177,7 +1235,7 @@ class CacheManager:
 
     _WINNER = "winner"
 
-    def _admit_whole_copy(self, admit, cache_path: Path):
+    def _admit_whole_copy(self, admit, cache_path: Path, *, winner=None):
         """Run a whole copy's admit: True (admitted), False (refused), or
         _WINNER. If it is refused only for pending allowances, wait for
         direct changes to settle, at most ALLOWANCE_WAIT_SECONDS in all,
@@ -1196,7 +1254,7 @@ class CacheManager:
             if not self._refused_for_allowance or remaining <= 0:
                 return False
             self._settled.wait(remaining)
-            if os.path.lexists(cache_path):
+            if (winner() if winner is not None else os.path.lexists(cache_path)):
                 return self._WINNER
 
     def _free_space(self, needed: int) -> bool:
@@ -1505,6 +1563,7 @@ class CacheManager:
     def cache_file_result(
         self, virtual_path: str, backend: Backend, source_virtual_path: str = None,
         *, member_stat=_STAT_NOT_PROBED, confirmed: Optional[list] = None,
+        replace_identity: Optional[tuple] = None, reads_bytes: bool = True,
     ) -> CacheFetch:
         """
         Download a file from backend into cache
@@ -1522,6 +1581,9 @@ class CacheManager:
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
             confirmed: A list that gets the member stat an installed copy was
                 confirmed against (see fetch_into_cache), for the caller's baseline.
+            reads_bytes: Enforce a known read denial for an open that would
+                expose bytes. A refresh also enforces read denials because a
+                failed replacement can leave the older inode available.
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
@@ -1532,22 +1594,35 @@ class CacheManager:
             raise.
         """
         source_virtual_path = source_virtual_path or virtual_path
+        enforce_read_denial = reads_bytes or replace_identity is not None
         # Member probes: no lock, and their errors propagate as before.
-        if not backend.exists(source_virtual_path):
-            return CacheFetch.FAILED
-        if member_stat is _STAT_NOT_PROBED:
-            try:
-                member_stat = backend.stat(source_virtual_path)
-            except (OSError, NotImplementedError):
-                member_stat = None
-        file_size = getattr(member_stat, "st_size", None)
-        if file_size is None:
-            file_size = backend.get_size(source_virtual_path)
+        with self.fill_member_probe():
+            if not backend.exists_or_raise(source_virtual_path):
+                self.note_fill_errno(errno.ENOENT)
+                self.note_fill_absent()
+                return CacheFetch.FAILED
+            if member_stat is _STAT_NOT_PROBED:
+                try:
+                    member_stat = backend.stat(source_virtual_path)
+                except OSError as exc:
+                    if exc.errno not in (errno.EIO, errno.ENOSYS, errno.ENOTSUP):
+                        raise
+                    member_stat = None
+                except NotImplementedError:
+                    member_stat = None
+            self._note_fill_write_denial(replace_identity, member_stat)
+            if enforce_read_denial and _denies_read(member_stat):
+                self.note_fill_read_denial(errno.EACCES)
+                return CacheFetch.FAILED
+            file_size = getattr(member_stat, "st_size", None)
+            if file_size is None:
+                file_size = backend.get_size(source_virtual_path)
 
         try:
             installed = self.fetch_into_cache(
                 backend, source_virtual_path, self.get_cache_path(virtual_path), member_stat,
-                expected_size=file_size, confirmed=confirmed,
+                expected_size=file_size, confirmed=confirmed, bound_size=file_size,
+                replace_identity=replace_identity, reads_bytes=enforce_read_denial,
             )
             return CacheFetch.INSTALLED if installed else CacheFetch.ALREADY_CACHED
         except (BulkCapacityCancelled, BulkCapacityTimeout):
@@ -1564,9 +1639,75 @@ class CacheManager:
             print(f"Error caching {virtual_path} from {backend.name}: {e}")
             return CacheFetch.FAILED
 
+    def fill_errno_noted(self) -> bool:
+        return getattr(self._fill_errno, "code", None) is not None
+
+    def note_fill_errno(self, code: int) -> None:
+        """Record why this thread's fill failed, unless the fill already did."""
+        if getattr(self._fill_errno, "code", None) is None:
+            self._fill_errno.code = code
+
+    @contextmanager
+    def fill_member_probe(self):
+        """Preserve permission provenance for a member-only lookup."""
+        try:
+            yield
+        except PermissionError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                self.note_fill_read_denial(exc.errno)
+            raise
+
+    def note_fill_read_denial(self, code: int) -> None:
+        self._fill_errno.read_denied = True
+        self._fill_errno.code = code
+
+    def fill_read_denied(self) -> bool:
+        return bool(getattr(self._fill_errno, "read_denied", False))
+
+    def _note_fill_write_denial(self, replace_identity, *stats) -> None:
+        """A failed refresh can revoke writes on the inode it leaves named."""
+        if replace_identity is None or os.geteuid() == 0:
+            return
+        for st in stats:
+            mode = getattr(st, "st_mode", None)
+            if type(mode) is int and not mode & stat_module.S_IWUSR:
+                self._fill_errno.write_denied_identity = replace_identity
+                return
+
+    def fill_write_denied(self, replace_identity: tuple) -> bool:
+        return getattr(self._fill_errno, "write_denied_identity", None) == replace_identity
+
+    def take_fill_errno(self) -> Optional[int]:
+        """The errno this thread's last failed fill reported, once (cleared,
+        with the associated provenance and installation notes)."""
+        code = getattr(self._fill_errno, "code", None)
+        self._fill_errno.code = None
+        self._fill_errno.absent = False
+        self._fill_errno.read_denied = False
+        self._fill_errno.write_denied_identity = None
+        self._fill_errno.installed = None
+        return code
+
+    def note_fill_absent(self) -> None:
+        """Record that the member the fill was pinned to confirmed absence."""
+        self._fill_errno.absent = True
+
+    def clear_fill_absence(self) -> None:
+        """A different member's answer cannot confirm the pinned holder's absence."""
+        self._fill_errno.absent = False
+
+    def fill_absent(self) -> bool:
+        return bool(getattr(self._fill_errno, "absent", False))
+
+    def fill_installed_identity(self) -> Optional[tuple]:
+        """The cache identity of the inode this thread's fill last named, if any."""
+        return getattr(self._fill_errno, "installed", None)
+
     def fetch_into_cache(self, backend: Backend, source_virtual_path: str, cache_path: Path,
                          member_stat=None, *, expected_size: int = 0,
-                         confirmed: Optional[list] = None) -> bool:
+                         confirmed: Optional[list] = None,
+                         replace_identity: Optional[tuple] = None,
+                         bound_size: Optional[int] = None, reads_bytes: bool = True) -> bool:
         """Copy a member file to cache_path through a temp file beside it.
 
         The copy runs without the cache lock into a fresh name that ends in
@@ -1582,6 +1723,7 @@ class CacheManager:
         member file that grew during the copy): an unbudgeted local write
         that took the cache over its limit meanwhile does not undo a copy
         whose space was already promised to it.
+        A member fill caps the transfer at its unrounded logical size.
 
         Returns True when this copy was installed, False when a file was
         already there and this copy was discarded. When installed, a given
@@ -1590,11 +1732,20 @@ class CacheManager:
         the link raised (FileExistsError when something other than a
         regular file is there), with the temp file removed.
         """
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = cache_path.parent / f".{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
+
+        def other_winner():
+            if not os.path.lexists(cache_path):
+                return False
+            if replace_identity is None:
+                return True
+            current = regular_file_stat(cache_path)
+            return current is None or cache_identity(current) != replace_identity
+
+        self._note_fill_write_denial(replace_identity, member_stat)
         with self._lock:
             reserved = self._round_up(expected_size)
-            admitted = self._admit_whole_copy(lambda: self.ensure_space(reserved), cache_path)
+            admitted = self._admit_whole_copy(lambda: self.ensure_space(reserved), cache_path, winner=other_winner)
             if admitted == self._WINNER:
                 # Installed while this copy waited: nothing to download. A
                 # file there is the cached copy; anything else fails as the
@@ -1606,14 +1757,33 @@ class CacheManager:
             if not admitted:
                 raise OSError(errno.ENOSPC, "insufficient cache space")
             self._whole_file_temps[temp_path] = reserved
+        bound = None
+        read_denied = _denies_read(member_stat)
         try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cap = bound_size
+            token_seen = has_version_token(member_stat)
             for attempt in range(2):
+                # Any stat of this attempt (the one whose bytes may be
+                # installed) that withheld owner read: the denial stands,
+                # whatever a later stat of the attempt (or none) reports.
+                bound = None
+                read_denied = _denies_read(member_stat)
                 if attempt:
                     # Clearing apparent growth changes another admission's
                     # underlying shortfall. Order it with eviction apply.
                     with self._lock:
                         temp_path.unlink(missing_ok=True)
-                with bulk_request() if self.bulk_cold_copies else nullcontext():
+                # The reservation is the copy's bound (CTO-208-BOUNDED): one
+                # open of the source, at most that many bytes, one probe read
+                # for growth. A member that cannot bound its copy gives no
+                # capped fill at all.
+                if cap is not None and not getattr(backend, "supports_bounded_copy", False):
+                    self._fill_errno.code = errno.EAGAIN
+                    raise OSError(errno.EAGAIN, f"{backend.name} cannot bound a copy of "
+                                  f"{source_virtual_path}", source_virtual_path)
+                with bulk_request() if self.bulk_cold_copies else nullcontext(), \
+                        (bounded_copy(cap) if cap is not None else nullcontext()) as bound:
                     backend.copy_to_local(source_virtual_path, temp_path)
                 st = os.lstat(temp_path)
                 if not stat_module.S_ISREG(st.st_mode):
@@ -1624,52 +1794,274 @@ class CacheManager:
                 if not st.st_mode & stat_module.S_IRUSR:
                     os.chmod(temp_path, stat_module.S_IMODE(st.st_mode) | stat_module.S_IRUSR,
                              follow_symlinks=False)
-                # The member's stat after the transfer: the newest genuine
-                # attributes. If it disagrees with the version probed before,
-                # fetch once more against it; a second disagreement keeps the
-                # newest attributes, and the caller's baseline (the first
-                # probe) makes the next revalidation refetch.
-                newest, agreed = confirm_member_stat(
-                    backend, source_virtual_path, member_stat, st.st_size)
-                if agreed or member_stat is None:
-                    break  # (no probe: a second transfer confirms nothing more)
+                # The member's stat after the transfer (MemberVersion): an
+                # unconfirmed version gets one more confirmation. Only AGREED
+                # and NEVER_VERSIONED are installed (sticky versioning: once
+                # any stat of this fill carried a token, never NEVER_VERSIONED).
+                # At most two confirming stats per transfer, across the
+                # retry inside confirm_member_stat and the second call.
+                budget = StatBudget(2)
+                fd_stats = bound.source_stats if bound is not None else ()
+                self._note_fill_write_denial(replace_identity, *fd_stats)
+                read_denied = read_denied or any(_denies_read(fd_st) for fd_st in fd_stats)
+                try:
+                    newest, version = confirm_member_stat(
+                        backend, source_virtual_path, member_stat, st.st_size, budget,
+                        full_fill=True)
+                    token_seen = token_seen or has_version_token(newest)
+                    self._note_fill_write_denial(replace_identity, newest)
+                    read_denied = read_denied or _denies_read(newest)
+                    if version == MemberVersion.UNCONFIRMED and budget.remaining:
+                        newest, version = confirm_member_stat(
+                            backend, source_virtual_path, member_stat, st.st_size, budget,
+                            full_fill=True)
+                        token_seen = token_seen or has_version_token(newest)
+                        self._note_fill_write_denial(replace_identity, newest)
+                        read_denied = read_denied or _denies_read(newest)
+                except OSError as exc:
+                    if reads_bytes and read_denied:
+                        self.note_fill_read_denial(errno.EACCES)
+                    elif isinstance(exc, PermissionError) and exc.errno in (errno.EACCES, errno.EPERM):
+                        self.note_fill_read_denial(exc.errno)
+                    # A stat of the member's name confirmed absence. An
+                    # ENOENT from the transfer or staging file is still EIO.
+                    elif isinstance(exc, FileNotFoundError):
+                        self.note_fill_errno(errno.ENOENT)
+                        self.note_fill_absent()
+                    raise
+                # Descriptor tokens are evidence about the bytes, but even
+                # two stable fstats cannot confirm the pathname's version.
+                token_seen = token_seen or any(has_version_token(fd_st) for fd_st in fd_stats)
+                fd_changed = any(_token_contradicts(a, b)
+                                 for a, b in zip(fd_stats, fd_stats[1:]))
+                # A stat that showed another version with a token: the only
+                # one a retry may be confirmed against.
+                newer = newest if version == MemberVersion.CHANGED else None
+                if version == MemberVersion.NEVER_VERSIONED and token_seen:
+                    version = MemberVersion.UNCONFIRMED
+                if bound is not None and bound.grew:
+                    # The source outran the bounded copy: another version.
+                    version = MemberVersion.CHANGED
+                if fd_changed or any(
+                        getattr(fd_st, "st_size", None) not in (None, st.st_size)
+                        for fd_st in fd_stats) or any(
+                        _token_contradicts(fd_st, other)
+                        for fd_st in fd_stats for other in (member_stat, newest)):
+                    # The descriptor actually copied was at another version
+                    # than the pathname stats (renamed away and back, or
+                    # written during the copy): whatever they agree on, these
+                    # bytes are not theirs.
+                    version = MemberVersion.CHANGED
+                if fill_action(version) == FillAction.INSTALL:
+                    break
+                # A CHANGED version is fetched once more, only against a
+                # probe and a newer stat that carries a token (it becomes the
+                # retry's probe and its bound). A denied attempt fails below
+                # before retry admission can mask the denial with ENOSPC.
+                if (read_denied or attempt or version != MemberVersion.CHANGED or member_stat is None
+                        or not has_version_token(newer)):
+                    break
                 member_stat = newest
+                target = max(expected_size if cap is None else cap, newest.st_size)
+                if cap is not None:
+                    cap = target
+                enlarged = self._round_up(target)
+                if enlarged > reserved:
+                    with self._lock:
+                        temp_path.unlink(missing_ok=True)
+                        admitted = (self._WINNER if other_winner() else self._admit_whole_copy(
+                            lambda: self.ensure_space(enlarged - reserved), cache_path,
+                            winner=other_winner))
+                        if admitted == self._WINNER:
+                            if regular_file_stat(cache_path) is not None:
+                                return False
+                            raise FileExistsError(errno.EEXIST, "cache path is not a regular file",
+                                                  str(cache_path))
+                        if not admitted:
+                            raise OSError(errno.ENOSPC, "insufficient cache space for the "
+                                          "member's larger version", source_virtual_path)
+                        self._whole_file_temps[temp_path] = reserved = enlarged
+            if fill_action(version) != FillAction.INSTALL:
+                # Not a verified generation: nothing is installed or served,
+                # and a copy already cached (the last good one) stays as it
+                # is. The open reports EAGAIN, retryable, for read-only and
+                # writable opens alike (CTO-208-MMAP-FALLBACK).
+                if reads_bytes and read_denied:
+                    # A read denial seen in this attempt wins over any copy,
+                    # the last good one included (the open reports EACCES).
+                    self.note_fill_read_denial(errno.EACCES)
+                    raise OSError(errno.EACCES, f"the member withheld read of {source_virtual_path}",
+                                  source_virtual_path)
+                self._fill_errno.code = errno.EAGAIN
+                raise OSError(errno.EAGAIN, f"the member's version of {source_virtual_path} "
+                              f"could not be confirmed ({version})", source_virtual_path)
+            if read_denied:
+                # Installed although a stat of this attempt withheld owner
+                # read (say, a confirmation without a mode after one with
+                # 0o200): the recorded mode keeps that denial, and only it.
+                newest = _without_owner_read(newest)
             fd = os.open(temp_path, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 copy_member_attributes(fd, newest)
+                staged = os.fstat(fd)
             finally:
                 os.close(fd)
             with self._lock:
+                size = self._temp_data_bytes(temp_path)
+                if (size > reserved and not other_winner()
+                        and self._admit_whole_copy(
+                            lambda: self._fits_beyond_reservation(temp_path, size - reserved, size),
+                            cache_path, winner=other_winner) is False):
+                    raise OSError(errno.ENOSPC, "insufficient cache space")
                 try:
-                    size = self._temp_data_bytes(temp_path)
-                    # A copy that grew spends space only if it can still be
-                    # installed: something already at the path (another
-                    # fill, a writer) wins at the link below, and this copy
-                    # is discarded without evicting anything for it.
-                    # A winner found while waiting (_WINNER) also goes on to
-                    # the link, which keeps it and its semantics.
-                    if (size > reserved and not os.path.lexists(cache_path)
-                            and self._admit_whole_copy(lambda: self._fits_beyond_reservation(
-                                temp_path, size - reserved, size), cache_path) is False):
-                        raise OSError(errno.ENOSPC, "insufficient cache space")
-                    try:
-                        os.link(temp_path, cache_path)
-                    except FileExistsError:
-                        if regular_file_stat(cache_path) is None:
-                            raise
-                        return False
-                    self._current_size_bytes += size
-                    if agreed and newest is not None and confirmed is not None:
-                        confirmed.append(newest)
-                    self.note_evictable_change()
-                    return True
+                    return self._publish_whole_copy(
+                        cache_path, temp_path, source_virtual_path, replace_identity,
+                        size, staged, newest, version, confirmed,
+                    )
                 finally:
                     self._drop_whole_temp(temp_path)
-        except BaseException:
+        except BaseException as exc:
+            # Whatever the copy wrote may have been counted by a rescan,
+            # and a failure after the link leaves the sum unknown.
+            with self._lock:
+                self._size_dirty = True
+            if bound is not None:
+                # A transfer can fail before returning its descriptor evidence.
+                self._note_fill_write_denial(replace_identity, *bound.source_stats)
+            # A byte-reading open must retain a read denial observed in
+            # source attributes even if a later step failed locally.
+            if reads_bytes and (read_denied or (bound is not None and any(
+                    _denies_read(fd_st) for fd_st in bound.source_stats))):
+                self.note_fill_read_denial(errno.EACCES)
+            elif bound is not None and bound.source_read_denial is not None:
+                self.note_fill_read_denial(bound.source_read_denial)
+            elif isinstance(exc, BulkCapacityTimeout):
+                self.note_fill_errno(errno.EAGAIN)
+            else:
+                # The transfer's own errno, with ENOENT from a transfer
+                # or a staging failure treated as I/O, never absence.
+                self.note_fill_errno(
+                    errno.EIO if isinstance(exc, FileNotFoundError)
+                    else exc.errno if isinstance(exc, OSError) and exc.errno
+                    else errno.EHOSTUNREACH if isinstance(exc, ConnectionError)
+                    else errno.EIO)
+            raise
+        finally:
             with self._lock:
                 if temp_path in self._whole_file_temps:
                     self._drop_whole_temp(temp_path)
-            raise
+
+    def _publish_whole_copy(self, cache_path, temp_path, source_virtual_path, replace_identity,
+                            size, staged, newest, version, confirmed):
+        """Install a measured, verified copy under the allocator lock."""
+        current = regular_file_stat(cache_path) if replace_identity is not None else None
+        if current is not None and cache_identity(current) == replace_identity:
+            # A refresh in place: the last good copy stayed named
+            # until now and is replaced atomically by this verified
+            # one (open descriptors keep the old inode). The new inode
+            # carries its own CLEAN record (its size and mtime, no
+            # checksum: the old version's never describes it) before
+            # it is named, so a crash before the index row follows is
+            # healed from it as CLEAN (heal_stale_clean), never read
+            # as a lost local write.
+            row = self.state_manager.get_file_metadata(source_virtual_path)
+            if row is not None:
+                # The record takes the staged file's own size and mtime.
+                write_cache_metadata(temp_path, dataclasses.replace(
+                    row, checksum=None, sync_status=SyncStatus.CLEAN,
+                ), virtual_path=source_virtual_path)
+            # Clear location evidence before naming the replacement.
+            # An interruption can require rechecking the old copy,
+            # but cannot pair its checksums with a same-stat new one.
+            self.state_manager.clear_location_checksums(source_virtual_path)
+            identity = (current.st_dev, current.st_ino)
+            if self._inode_busy(identity):
+                raise OSError(errno.EAGAIN, "cache inode is changing during refresh", cache_path)
+            holders = self.refresh_descriptor_guard
+            guard = self.replace_checksum_guard
+            with guard(source_virtual_path) if guard else nullcontext():
+                if guard is None:
+                    self.state_manager.delete_member_checksums([source_virtual_path])
+                with holders(identity) if holders else nullcontext(False) as held:
+                    actual = regular_file_stat(cache_path)
+                    if (actual is None or actual.st_dev != current.st_dev
+                            or cache_identity(actual) != cache_identity(current)):
+                        raise OSError(errno.EAGAIN, "cache file changed during refresh", cache_path)
+                    pin = None
+                    if held and identity not in self._retired_refresh_links:
+                        # The cache root keeps the link outside movable virtual
+                        # directories. Startup removes it with the other partials.
+                        pin = self.cache_root / (
+                            f"{RETIRED_REFRESH_PREFIX}{secrets.token_hex(8)}{PARTIAL_SUFFIX}")
+                        os.link(cache_path, pin, follow_symlinks=False)
+                    try:
+                        os.replace(temp_path, cache_path)
+                    except BaseException:
+                        if pin is not None:
+                            self._unlink_retired_refresh(pin, current)
+                        raise
+                    if pin is not None:
+                        self._retired_refresh_links[identity] = pin
+            self._fill_errno.installed = cache_identity(staged)
+            if self.unlinked_inode:
+                self.unlinked_inode(current)
+            # The replaced inode might still be named, held by a stream,
+            # or gone. Reconcile with the existing inode-deduplicating scan.
+            self._size_dirty = True
+            self.note_evictable_change()
+            if version == MemberVersion.AGREED and newest is not None and confirmed is not None:
+                confirmed.append(newest)
+            return True
+        if replace_identity is not None:
+            if current is not None:
+                return False  # changed since the check: that copy stays
+            raise OSError(errno.EAGAIN, "cache file no longer matches refresh", cache_path)
+        try:
+            os.link(temp_path, cache_path)
+        except FileExistsError:
+            if not (cache_path.is_file() and not cache_path.is_symlink()):
+                raise
+            return False
+        self._fill_errno.installed = cache_identity(staged)
+        self._current_size_bytes += size
+        self.note_evictable_change()
+        if version == MemberVersion.AGREED and newest is not None and confirmed is not None:
+            confirmed.append(newest)
+        return True
+
+    def _unlink_retired_refresh(self, pin: Path, st: os.stat_result) -> None:
+        """Unlink under the allocator lock and retire any now-nameless witness."""
+        try:
+            pin.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("could not remove retired cache link %s", pin)
+            return  # The tree still charges the link; startup can retry.
+        if self.unlinked_inode:
+            self.unlinked_inode(st)
+        self._size_dirty = True
+
+    def release_replaced_inode(self, st: os.stat_result) -> None:
+        """Settle the retired name after the closing reader releases its fd."""
+        identity = (st.st_dev, st.st_ino)
+        if identity not in self._retired_refresh_links:
+            return
+        guard = self.refresh_descriptor_guard
+        assert guard is not None
+        with self._lock, guard(identity) as held:
+            if not held:
+                pin = self._retired_refresh_links.pop(identity, None)
+                if pin is not None:
+                    self._unlink_retired_refresh(pin, st)
+                    self.note_evictable_change()
+
+    def clear_retired_refreshes(self) -> None:
+        """Drop retired names after the FUSE handlers and readers are gone."""
+        with self._lock:
+            for pin in self._retired_refresh_links.values():
+                st = regular_file_stat(pin)
+                if st is not None:
+                    self._unlink_retired_refresh(pin, st)
+            self._retired_refresh_links.clear()
 
     def _fits_beyond_reservation(self, temp_path: Path, excess: int, size: int) -> bool:
         """Make room for a finished copy's `excess` bytes past its reservation.
@@ -1795,13 +2187,14 @@ class CacheManager:
                     # direct change is in flight: it measured the inode
                     # before and charges its delta after.
                     return 0
-                stale = st.st_size != row.size or st.st_mtime != row.last_modified
-                if not stale:
-                    try:
-                        record = read_cache_metadata(cache_path)
-                    except (OSError, ValueError, TypeError, KeyError):
-                        return 0
-                    stale = record is not None and record.is_stale_for(st.st_size, st.st_mtime)
+                try:
+                    stale = self.clean_row_has_local_change(
+                        row, cache_path, st.st_size, st.st_mtime, repair=not descriptors_guarded,
+                    )
+                    record = read_cache_metadata(cache_path)
+                    stale = stale or (record is not None and record.is_stale_for(st.st_size, st.st_mtime))
+                except (OSError, ValueError, TypeError, KeyError):
+                    return 0
                 if not stale:
                     if st.st_size == 0:
                         return 0
@@ -1825,7 +2218,7 @@ class CacheManager:
                         if truncated is None:
                             return 0
                     else:
-                        self._unlink_eviction_victim(virtual_path, cache_path)
+                        self._unlink_eviction_victim(virtual_path, cache_path, st=st)
             if stale:
                 # Batch revalidation only rejects the plan. A normal scan
                 # publishes the verified dirty transition, even in a dry run.
@@ -1842,10 +2235,16 @@ class CacheManager:
                 self._record_eviction(virtual_path, cache_path, freed)
             return freed
 
-    def _unlink_eviction_victim(self, virtual_path: str, cache_path: Path):
+    def _unlink_eviction_victim(
+        self, virtual_path: str, cache_path: Path, *, st: Optional[os.stat_result] = None,
+    ):
+        if self.unlinked_inode is not None and st is None:
+            st = os.lstat(cache_path)
         if self.forget_listed_attrs:
             self.forget_listed_attrs(virtual_path)
         cache_path.unlink()
+        if self.unlinked_inode is not None:
+            self.unlinked_inode(st)
 
     def _record_eviction(self, virtual_path: str, cache_path: Path, freed: int):
         self._current_size_bytes = max(0, self._current_size_bytes - freed)
@@ -1884,6 +2283,62 @@ class CacheManager:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def clean_record_for(cache_path: Path, stat_size: int, stat_mtime: float):
+        """The file's own metadata record, if it says CLEAN for exactly this stat.
+
+        A refresh in place names a verified copy carrying such a record
+        (fetch_into_cache); a write records DIRTY, and a change behind the
+        mount leaves a record for another stat.
+        """
+        try:
+            record = read_cache_metadata(cache_path)
+        except ValueError as exc:
+            raise OSError(errno.EIO, "could not read cache recovery evidence", cache_path) from exc
+        if (record is None or record.sync_status != SyncStatus.CLEAN
+                or record.is_stale_for(stat_size, stat_mtime)):
+            return None
+        return record
+
+    def clean_row_has_local_change(self, row: FileMetadata, cache_path: Path,
+                                   size: int, mtime: float, *, repair: bool = True) -> bool:
+        """Check a CLEAN row against the inode, repairing a verified replacement.
+
+        The caller holds the row lock from reading the row through repair,
+        and protects the stat and pathname through unlink if discarding it.
+        A repair error leaves the inode available as recovery evidence.
+        Return conservatively true if a guarded eviction check cannot repair.
+        """
+        stale = size != row.size or mtime != row.last_modified
+        if not stale and not row.checksum:
+            return False
+        record = self.clean_record_for(cache_path, size, mtime)
+        # An equal-stat replacement has its own CLEAN record without the
+        # old row's checksum.
+        if record is None or (not stale and record.checksum is not None):
+            return stale
+
+        if not repair:
+            return True
+
+        virtual_path = row.virtual_path
+        try:
+            # The publication already fenced in-process checksum writers
+            # before it named this inode. Recovery may run under the DB and
+            # access locks, so it clears persisted evidence without taking
+            # the checksum lock (whose writers acquire the DB lock).
+            self.state_manager.delete_member_checksums([virtual_path])
+            self.state_manager.clear_location_checksums(virtual_path)
+            # The old row checksum is what makes equal-stat repair detectable.
+            repaired = self.state_manager.record_cached_stat(
+                virtual_path, row.dirty_generation, size=size, last_modified=mtime,
+                clear_checksum=True)
+        except sqlite3.Error as exc:
+            raise OSError(errno.EIO, "could not repair refreshed cache row", cache_path) from exc
+        if not repaired:
+            raise OSError(errno.EIO, "refreshed cache row changed before repair", cache_path)
+        return False
+
     def heal_stale_clean(
         self,
         virtual_path: str,
@@ -1892,7 +2347,7 @@ class CacheManager:
         stat_size: Optional[int] = None,
         stat_mtime: Optional[float] = None,
     ) -> bool:
-        """Mark a CLEAN row DIRTY when the cache file was written after it.
+        """Repair a CLEAN row that may describe a previous cache version.
 
         The row's size and mtime are the stat recorded by the last
         mark_file_dirty (or the last fetch). A CLEAN row whose stat differs
@@ -1913,28 +2368,18 @@ class CacheManager:
         so the recheck sees both or neither. Returns True when the file was
         marked.
         """
-        row = self.state_manager.get_file_metadata(virtual_path)
-        if row is None or row.sync_status != SyncStatus.CLEAN:
-            return False
-        if stat_size is None or stat_mtime is None:
-            try:
-                st = os.lstat(str(cache_path))
-            except OSError:
-                return False
-            stat_size, stat_mtime = st.st_size, st.st_mtime
-        if stat_size == row.size and stat_mtime == row.last_modified:
-            return False
         with self.state_manager.metadata_lock:
             row = self.state_manager.get_file_metadata(virtual_path)
             if row is None or row.sync_status != SyncStatus.CLEAN:
                 return False
-            try:
-                st = os.lstat(str(cache_path))
-            except OSError:
-                return False
-            if st.st_size == row.size and st.st_mtime == row.last_modified:
-                return False
-            return self.mark_file_dirty(virtual_path, cache_path) is not None
+            if stat_size != row.size or stat_mtime != row.last_modified or row.checksum:
+                st = regular_file_stat(cache_path)
+                if st is None:
+                    return False
+                stat_size, stat_mtime = st.st_size, st.st_mtime
+            if self.clean_row_has_local_change(row, cache_path, stat_size, stat_mtime):
+                return self.mark_file_dirty(virtual_path, cache_path) is not None
+            return False
 
     def store_file_metadata(
         self,
@@ -2002,7 +2447,8 @@ class CacheManager:
             try:
                 cache_path.touch(exist_ok=False)
             except FileExistsError:
-                # Promotion may have installed a prefix. Keep its provenance stat.
+                # A stream may have promoted a prefix just now. Leave its
+                # stat intact until the caller can check under the index lock.
                 pass
 
             # Mark as accessed

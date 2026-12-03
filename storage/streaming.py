@@ -24,7 +24,8 @@ from .backends.ssh_pool import (
     BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error, member_failure_errno,
 )
 from .cache_metadata import (
-    PREFIX_XATTR, confirm_member_stat, copy_member_attributes, streaming_prefix_marker,
+    PREFIX_XATTR, FillAction, MemberVersion, confirm_member_stat, copy_member_attributes,
+    fill_action, streaming_prefix_marker,
 )
 from .control import STAGE_PREFIX, STOPPING_MESSAGE, ControlError, ControlServer, canonical_mountpoint
 from .models import FileLocation, FileMetadata, StreamingKeepAfterClose, SyncStatus
@@ -826,35 +827,28 @@ class StreamingReadManager:
     def destroy(self):
         """Stop every session and reject subsequent streaming opens.
 
-        The refusal is set in the same prefetch_sessions_lock section that
-        takes the sessions, so an open racing destroy either registered
-        before it (and is stopped here) or registers nothing. Each session
-        is detached by claim, as on any other way out of the registry, so
-        its partial is unlinked once and a cleanup still running elsewhere
-        skips the path. A session whose bytes have all arrived is left to
-        finish its finalize while destroy drains the worker pool (see
-        _claim_detach for why a complete session is never stopped). One
-        whose worker outlives the wait is claimed anyway, against that
-        rule, and that is safe only because no successor can register now:
-        an unlink before finalize's link makes the link fail (the session
-        errors), one after it removes the partial's second name only.
+        Mark the publication cutoff under the index lock, then take the
+        registry lock to collect sessions. A racing registration either
+        joins that snapshot or sees the cutoff and registers nothing.
+        Each session is detached by claim. Complete candidates can finish
+        cleanup while the pool drains, without installing a new copy.
 
         An open that registered before destroy but has not yet opened the
         partial finds it unlinked and fails with ENOENT, a clean error.
         libfuse runs destroy after its loop has stopped serving requests,
         so the multithreaded loop does not reach this either.
         """
-        self._control_server.stop()
-
-        with self.prefetch_sessions_lock:
+        with self.state_manager.metadata_lock:
             self._destroying = True
+        self._control_server.stop()
+        with self.prefetch_sessions_lock:
             sessions = list(self.prefetch_sessions.values())
             for session in sessions:
                 self._detach_for_destroy(session)
 
         self._download_pool.shutdown(timeout=2.0)
-        # If thread creation failed, provide the same local publication for
-        # fully fetched files. In-flight turns still own their descriptors.
+        # If thread creation failed, finish local cleanup for fully fetched
+        # files. In-flight turns still own their descriptors.
         for session in sessions:
             self._finish_unstaffed_download(session)
         with self.prefetch_sessions_lock:
@@ -1664,17 +1658,63 @@ class StreamingReadManager:
         """The log reason for an _install_partial outcome other than "installed"."""
         return "cache-path-filled" if outcome == "taken" else outcome
 
+    def _confirm_publication(self, session: PrefetchSession, io_fd: int):
+        """A worker's confirmation of a stream: (stat, verdict), or (None, None)
+        when the session was stopped meanwhile (nothing to publish).
+
+        A worker's stat is an interactive request: the member's
+        interactive reserve and its connect deadline, never a bulk
+        lease. It can still wait behind a bulk lease when SSH
+        negotiated a single shared channel, or behind other
+        confirmations on the reserve; that wait yields under
+        contention and is bounded across yields
+        (_publication_wait_probe).
+        A deadline failure is retried once; a stat that still fails is
+        UNCONFIRMED when the probe carried a version token, never the
+        probe standing in (CTO-VERSION-EVIDENCE: MemberVersion).
+        """
+        try:
+            with interactive_request():
+                return confirm_member_stat(
+                    session.backend, session.canonical_path, session.member_stat,
+                    os.fstat(io_fd).st_size)
+        except BulkCapacityCancelled as exc:
+            if session.stop_requested:
+                # Stopped (destroy) during the channel wait, not
+                # contention: nothing is published, and the finish
+                # takes the cancelled-session cleanup.
+                return None, None
+            if session.confirmation_timed_out:
+                return None, MemberVersion.UNCONFIRMED
+            if current_interactive_cancel_probe() is not None:
+                # The turn's channel-wait probe gave up under contention.
+                raise _PublicationYielded() from exc
+            # Otherwise (and a BulkCapacityTimeout, never raised for an
+            # interactive request today) nothing was confirmed or
+            # disagreed, so it is not member-changed: the session fails
+            # and its readers are woken, as for any failed finalize.
+            raise OSError(errno.EINTR, str(exc)) from exc
+        except BulkCapacityTimeout as exc:
+            raise OSError(errno.EAGAIN, str(exc)) from exc
+
+    def _discard_unverified(self, session: PrefetchSession, version: str):
+        """Discard a finished stream that fill_action does not install:
+        CHANGED as member-changed, UNCONFIRMED (no stat could confirm the
+        probe's token, an inline or destroy publication that makes no stat,
+        or a confirmation whose wait budget ran out) as member-unconfirmed.
+        Counted once, after the partial is gone and the session finished."""
+        changed = version == MemberVersion.CHANGED
+        self._discard_superseded_session(session, "member-changed" if changed else "member-unconfirmed")
+        self._record_streaming_stat(
+            "streaming_member_changed_discards" if changed else "streaming_unconfirmed_discards", 1)
+
     def _discard_superseded_session(self, session: PrefetchSession, outcome: str):
-        """Finish a complete session whose partial was not installed (outcome, see _install_partial).
+        """Discard a completed stream and let attached readers finish.
 
-        Mostly "taken": the final path was filled by something else.
-
-        The partial is dropped (see _install_partial) and the session leaves
-        the registry, so later opens use the cached file. Readers still
-        attached keep reading their descriptors on the partial's inode, which
-        holds every byte. finalized is set so their last release closes the
-        session's descriptor; no metadata is recorded and on_finalized does
-        not run, since the cache holds the other file.
+        The partial is unlinked and the session leaves the registry. Later
+        opens use an existing cached copy or fetch again. Attached readers
+        keep their descriptors on the complete partial inode. Their last
+        release closes the session's descriptor because finalized is set.
         """
         self.logger.info(
             "streaming not installed path=%s backend=%s reason=%s; partial discarded",
@@ -1832,63 +1872,40 @@ class StreamingReadManager:
             # again, so no stat pairs the newer version's attributes with
             # these bytes.
             #
-            # Only a worker's publication confirms. An inline one (a release
-            # with no worker, or destroy) makes no member stat: its result
-            # counts as not agreed and is discarded, and the next open
-            # fetches again, so unverified bytes are never published.
-            if session.unconfirmed_publication:
-                self._discard_superseded_session(session, "unconfirmed")
-                self._record_streaming_stat("streaming_unconfirmed_discards", 1)
+            # Only an eligible worker can confirm a publication. An inline
+            # continuation or destroy discards the complete candidate locally.
+            if session.unconfirmed_publication or self._destroying:
+                self._discard_unverified(session, MemberVersion.UNCONFIRMED)
                 return
-            # A worker's stat is an interactive request: the member's
-            # interactive reserve and its connect deadline, never a bulk
-            # lease. It can still wait behind a bulk lease when SSH
-            # negotiated a single shared channel, or behind other
-            # confirmations on the reserve; that wait yields under
-            # contention and is bounded across yields
-            # (_publication_wait_probe).
-            # A deadline failure is retried once, then the probe stands in
-            # when the size matches (confirm_member_stat); what an
-            # unconfirmed result means beyond that is the decision below,
-            # unchanged from master.
             try:
-                with interactive_request():
-                    confirmed, agreed = confirm_member_stat(
-                        session.backend, session.canonical_path, session.member_stat,
-                        os.fstat(io_fd).st_size)
-            except BulkCapacityCancelled as exc:
-                if session.stop_requested:
-                    # Stopped (destroy) during the channel wait, not
-                    # contention: nothing is published, and the finish
-                    # takes the cancelled-session cleanup.
-                    return
-                if session.confirmation_timed_out:
-                    # The member's wait budget ran out across attempts:
-                    # unconfirmed, so discarded like any result not agreed.
-                    self._discard_superseded_session(session, "unconfirmed")
-                    self._record_streaming_stat("streaming_unconfirmed_discards", 1)
-                    return
-                if current_interactive_cancel_probe() is not None:
-                    # The turn's channel-wait probe gave up under contention.
-                    raise _PublicationYielded() from exc
-                # Otherwise (and a BulkCapacityTimeout, never raised for an
-                # interactive request today) nothing was confirmed or
-                # disagreed, so it is not member-changed: the session fails
-                # and its readers are woken, as for any failed finalize.
-                raise OSError(errno.EINTR, str(exc)) from exc
-            except BulkCapacityTimeout as exc:
-                raise OSError(errno.EAGAIN, str(exc)) from exc
-            if not agreed:
-                self._discard_superseded_session(session, "member-changed")
-                # Counted once the partial is gone and the session finished.
-                self._record_streaming_stat("streaming_member_changed_discards", 1)
+                confirmed, version = self._confirm_publication(session, io_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EPERM):
+                    raise
+                # Existing readers keep their descriptors. Discard directly
+                # so failed cleanup cannot promote a denied partial.
+                self._discard_superseded_session(session, "member-permission-denied")
                 return
-            session.confirmed_stat = confirmed
+            if version is None:
+                return
+            # Positive evidence of another version, or a token the stream
+            # started with that could not be confirmed, discards it: bytes
+            # assembled over many reads are not a verified generation. (The
+            # simplest correct choice: the next open fetches again.) A
+            # member that never supplied a token keeps its stream, with
+            # only the attributes it reported.
+            # (fill_action: a stream's readers already have their bytes, so a
+            # copy that may not be installed is simply not kept.)
+            if fill_action(version) != FillAction.INSTALL:
+                self._discard_unverified(session, version)
+                return
+            if version == MemberVersion.AGREED:
+                session.confirmed_stat = confirmed
             copy_member_attributes(io_fd, confirmed)
             os.fsync(io_fd)
             session.final_cache_path.parent.mkdir(parents=True, exist_ok=True)
             with self.state_manager.metadata_lock:
-                outcome = self._install_partial(session)
+                outcome = "destroyed" if self._destroying else self._install_partial(session)
                 if outcome == "installed":
                     metadata = self._store_finalized_row(session)
                     if metadata is not None:
@@ -1899,6 +1916,9 @@ class StreamingReadManager:
                 session.condition.notify_all()
             return
 
+        if outcome == "destroyed":
+            self._discard_unverified(session, MemberVersion.UNCONFIRMED)
+            return
         if outcome != "installed":
             self._discard_superseded_session(session, outcome)
             return
@@ -2467,6 +2487,8 @@ class StreamingReadManager:
         self,
         virtual_path: str,
         canonical_path: str,
+        *,
+        prepare_prefix_probe: Optional[Callable[[], bool]] = None,
     ) -> PrefetchSession | StreamingOpen:
         """Attach to the file's session or start one; see StreamingOpen for the other outcomes.
 
@@ -2477,7 +2499,9 @@ class StreamingReadManager:
         """
         while True:
             try:
-                return self._create_or_attach_once(virtual_path, canonical_path)
+                return self._create_or_attach_once(
+                    virtual_path, canonical_path, prepare_prefix_probe=prepare_prefix_probe,
+                )
             except _CleanupPending as pending:
                 if not self._wait_for_cleanup(pending.session):
                     exc = OSError(errno.EAGAIN, "streaming cleanup in progress")
@@ -2501,6 +2525,8 @@ class StreamingReadManager:
         self,
         virtual_path: str,
         canonical_path: str,
+        *,
+        prepare_prefix_probe: Optional[Callable[[], bool]],
     ) -> PrefetchSession | StreamingOpen:
         """One attempt of _create_or_attach_prefetch_session.
 
@@ -2521,10 +2547,14 @@ class StreamingReadManager:
                 if attached is not None:
                     return attached
 
-        # A cold open can reach the registry after the publisher retired.
-        # Use the installed whole file without another member probe.
-        if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
-            return StreamingOpen.CACHED
+        # Claimed cleanup publishes before removing its session, so this
+        # check also sees a prefix promoted while an open waited for cleanup.
+        cached = self._cached_outcome(virtual_path, canonical_path)
+        if cached == StreamingOpen.CACHED:
+            return cached
+        if (cached == StreamingOpen.PREFIX_CACHED and prepare_prefix_probe is not None
+                and not prepare_prefix_probe()):
+            return cached
 
         try:
             source = self.select_stream_source(canonical_path)

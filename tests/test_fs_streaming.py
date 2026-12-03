@@ -284,19 +284,38 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.release("/alternate.bin", fd)
 
     def test_nonrange_member_goes_whole_file_without_a_stream_probe(self):
-        # The whole-file copy tolerates a failed stat (it sizes the file
-        # another way); the streaming probe must not fail the open first.
         payload = os.urandom(96 * 1024)
+        path = "/nonrange.bin"
         (self.backend_dir / "nonrange.bin").write_bytes(payload)
         self.backend.copy_delay = 0
         with patch.object(self.backend, "supports_range_reads", return_value=False), \
-                patch.object(self.backend, "stat", side_effect=OSError(errno.EIO, "stat failed")):
-            fd = self.fs.open("/nonrange.bin", os.O_RDONLY)
-        with self.fs._fd_lock:
-            self.assertIsNone(self.fs._fd_map[fd].prefetch_session)
-        self.assertEqual(self.fs.read("/nonrange.bin", len(payload), 0, fd), payload)
-        self.fs.release("/nonrange.bin", fd)
+                patch.object(self.backend, "stat", wraps=self.backend.stat) as member_stat, \
+                patch.object(self.backend, "copy_to_local", wraps=self.backend.copy_to_local) as copy, \
+                patch.object(self.backend, "read_file") as range_read:
+            fd = self.fs.open(path, os.O_RDONLY)
+            try:
+                with self.fs._fd_lock:
+                    self.assertIsNone(self.fs._fd_map[fd].prefetch_session)
+                self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+            finally:
+                self.fs.release(path, fd)
+            # Only the full fill's before/after stats, with no streaming probe.
+            self.assertEqual(member_stat.call_count, 2)
+            copy.assert_called_once()
+            range_read.assert_not_called()
         self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_fallback_opens"], 1)
+
+    def test_nonrange_member_with_failing_stat_leaves_copy_unconfirmed(self):
+        (self.backend_dir / "nonrange.bin").write_bytes(b"payload")
+        self.backend.copy_delay = 0
+        with patch.object(self.backend, "supports_range_reads", return_value=False), \
+                patch.object(self.backend, "stat", side_effect=OSError(errno.EIO, "stat failed")), \
+                patch.object(self.backend, "copy_to_local", wraps=self.backend.copy_to_local) as copy, \
+                self.assertRaises(FuseOSError) as failure:
+            self.fs.open("/nonrange.bin", os.O_RDONLY)
+        copy.assert_called_once()
+        self.assertEqual(failure.exception.errno, errno.EAGAIN)
+        self._assert_not_cached("nonrange.bin")
 
     def test_nonrange_member_without_the_file_leaves_a_range_member_to_stream(self):
         payload = os.urandom(96 * 1024)
@@ -2104,6 +2123,120 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertTrue(read.called)
         self.assertEqual((self.cache_dir / "inline.bin").read_bytes(), payload)
 
+    def test_inline_publication_without_a_token_discards(self):
+        start, _ = self._fail_worker_starts(after=0)
+        name = "inline-tokenless.bin"
+        path = "/" + name
+        payload = b"x" * 8192
+        (self.backend_dir / name).write_bytes(payload)
+        with patch.object(threading.Thread, "start", start), \
+                patch.object(self.backend, "stat", return_value=SimpleNamespace(st_size=len(payload))):
+            fd = self.fs.open(path, os.O_RDONLY)
+            session = self._session_for(fd)
+            self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+            with patch.object(self.backend, "stat",
+                              side_effect=AssertionError("inline member stat")) as confirm:
+                self.fs.release(path, fd)
+            confirm.assert_not_called()
+        self.assertTrue(session.finalized)
+        self.assertFalse((self.cache_dir / name).exists())
+        self.assertFalse(session.partial_cache_path.exists())
+        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_unconfirmed_discards"], 1)
+
+    def test_tokenless_worker_discards_when_publication_wait_expires(self):
+        name = "expired-tokenless.bin"
+        path = "/" + name
+        payload = b"x" * 8192
+        (self.backend_dir / name).write_bytes(payload)
+        reasons = []
+
+        def stat(_path):
+            probe = current_interactive_cancel_probe()
+            if probe is not None:
+                reason = probe(object(), 1.0)
+                reasons.append(reason)
+                raise BulkCapacityCancelled(reason)
+            return SimpleNamespace(st_size=len(payload))
+
+        with patch.object(self.backend, "stat", side_effect=stat), \
+                patch.object(self.backend, "interactive_wait_budget", return_value=1.0):
+            fd = self.fs.open(path, os.O_RDONLY)
+            try:
+                session = self._session_for(fd)
+                self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+                self.assertTrue(session.background_finished.wait(timeout=5))
+                self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+            finally:
+                self.fs.release(path, fd)
+        self.assertEqual(reasons, ["streaming publication's channel wait budget"])
+        self.assertTrue(session.confirmation_timed_out)
+        self.assertFalse((self.cache_dir / name).exists())
+        self.assertFalse(session.partial_cache_path.exists())
+        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_unconfirmed_discards"], 1)
+
+    def test_destroy_during_tokenless_confirmation_discards_the_candidate(self):
+        manager = self.fs._streaming_manager
+        name = "destroy-tokenless.bin"
+        path = "/" + name
+        payload = b"x" * 8192
+        (self.backend_dir / name).write_bytes(payload)
+        confirmed = threading.Event()
+        finish = threading.Event()
+        confirm = manager._confirm_publication
+
+        def confirm_after_destroy(session, io_fd):
+            result = confirm(session, io_fd)
+            confirmed.set()
+            if not finish.wait(timeout=5):
+                raise AssertionError("destroy did not release confirmation")
+            return result
+
+        with patch.object(self.backend, "stat", return_value=SimpleNamespace(st_size=len(payload))), \
+                patch.object(manager, "_confirm_publication", side_effect=confirm_after_destroy):
+            fd = self.fs.open(path, os.O_RDONLY)
+            session = self._session_for(fd)
+            shutdown = threading.Thread(target=manager.destroy)
+            try:
+                self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+                self.assertTrue(confirmed.wait(timeout=5))
+                shutdown.start()
+                self.assertTrue(self._wait_for(lambda: manager._destroying, timeout=3))
+                finish.set()
+                shutdown.join(timeout=5)
+                self.assertFalse(shutdown.is_alive())
+                self.assertTrue(session.background_finished.wait(timeout=5))
+                self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+            finally:
+                finish.set()
+                self.fs.release(path, fd)
+                if shutdown.ident is not None:
+                    shutdown.join(timeout=5)
+        self.assertFalse((self.cache_dir / name).exists())
+        self.assertFalse(session.partial_cache_path.exists())
+
+    def test_tokenless_worker_installs_with_only_confirmed_permissions(self):
+        import stat
+        name = "worker-tokenless.bin"
+        path = "/" + name
+        payload = b"x" * 8192
+        (self.backend_dir / name).write_bytes(payload)
+        probe = SimpleNamespace(st_size=len(payload), st_mode=stat.S_IFREG | 0o644)
+        after = SimpleNamespace(st_size=len(payload))
+        with patch.object(self.backend, "stat", side_effect=[probe, after]) as member_stat:
+            fd = self.fs.open(path, os.O_RDONLY)
+            try:
+                session = self._session_for(fd)
+                self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
+                self.assertTrue(session.background_finished.wait(timeout=5))
+            finally:
+                self.fs.release(path, fd)
+        self.assertEqual(member_stat.call_count, 2)
+        cached = self.cache_dir / name
+        self.assertEqual(cached.read_bytes(), payload)
+        self.assertEqual(self.fs.getattr(path)["st_mode"] & 0o222, 0)
+        check = self.fs._member_checks.get(path)
+        self.assertTrue(check is None or not check.members)
+
     def test_retained_fill_whose_version_changed_releases_its_charge(self):
         manager = self.fs._streaming_manager
         self.backend.worker_gate = threading.Event()
@@ -3007,6 +3140,223 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.release("/" + name, vfd)
         return data, session
 
+    def _no_timestamp_fill(self, name, stat_kwargs):
+        """Stream name whole from a member whose stat gives no comparable
+        timestamp; return (bytes read, cache path) once it is installed."""
+        payload = os.urandom(96 * 1024)
+        (self.backend_dir / name).write_bytes(payload)
+        with patch.object(self.backend, "stat", **stat_kwargs):
+            data, session = self._stream_and_finish(name, len(payload))
+        cache_path = self.cache_dir / name
+        self.assertTrue(self._wait_for(cache_path.exists, timeout=8.0), "stream not installed")
+        self.assertEqual(data, payload)
+        self.assertEqual(cache_path.read_bytes(), payload)
+        return payload, cache_path
+
+    def _assert_warm_and_offline(self, name, payload):
+        with patch.object(self.backend, "read_file",
+                          side_effect=AssertionError("member read on a warm open")), \
+                patch.object(self.backend, "copy_to_local",
+                             side_effect=AssertionError("member download on a warm open")):
+            vfd = self.fs.open("/" + name, os.O_RDONLY)
+            try:
+                self.assertEqual(self.fs.read("/" + name, len(payload), 0, vfd), payload)
+            finally:
+                self.fs.release("/" + name, vfd)
+            self.backend.set_available(False)
+            try:
+                vfd = self.fs.open("/" + name, os.O_RDONLY)
+                try:
+                    self.assertEqual(self.fs.read("/" + name, len(payload), 0, vfd), payload)
+                finally:
+                    self.fs.release("/" + name, vfd)
+            finally:
+                self.backend.set_available(True)
+
+    def test_stream_from_a_member_without_stat_is_installed(self):
+        # The member has no stat: the session sized the file by get_size.
+        payload, _ = self._no_timestamp_fill(
+            "nostat.bin", {"side_effect": NotImplementedError()})
+        self._assert_warm_and_offline("nostat.bin", payload)
+        attrs = self.fs.getattr("/nostat.bin")
+        self.assertEqual(attrs["st_size"], len(payload))
+        self.assertEqual(attrs["st_mode"] & 0o222, 0)  # no member mode: fails closed
+
+    def test_stream_from_a_size_only_stat_is_installed(self):
+        from types import SimpleNamespace
+        payload, _ = self._no_timestamp_fill(
+            "sizeonly.bin", {"side_effect": lambda path: SimpleNamespace(
+                st_size=(self.backend_dir / "sizeonly.bin").stat().st_size)})
+        self._assert_warm_and_offline("sizeonly.bin", payload)
+        self.assertEqual(self.fs.getattr("/sizeonly.bin")["st_mode"] & 0o222, 0)
+
+    def test_stream_with_size_and_mode_but_no_mtime_keeps_the_mode(self):
+        import stat as stat_module
+        from types import SimpleNamespace
+        payload, _ = self._no_timestamp_fill(
+            "partial.bin", {"side_effect": lambda path: SimpleNamespace(
+                st_size=(self.backend_dir / "partial.bin").stat().st_size,
+                st_mode=stat_module.S_IFREG | 0o640, st_uid=4242)})
+        attrs = self.fs.getattr("/partial.bin")
+        self.assertEqual((stat_module.S_IMODE(attrs["st_mode"]), attrs["st_uid"]), (0o640, 4242))
+        self._assert_warm_and_offline("partial.bin", payload)
+
+    def test_cold_streaming_open_without_owner_read_is_refused(self):
+        import stat as stat_module
+        from types import SimpleNamespace
+        for mode in (0o200, 0o040):
+            with self.subTest(mode=oct(mode)):
+                name = f"noread{mode:o}.bin"
+                (self.backend_dir / name).write_bytes(os.urandom(64 * 1024))
+                real = self.backend.stat
+                with patch.object(self.backend, "stat", side_effect=lambda path: SimpleNamespace(
+                        st_size=real(path).st_size, st_mtime_ns=real(path).st_mtime_ns,
+                        st_mtime=real(path).st_mtime, st_mode=stat_module.S_IFREG | mode)):
+                    with self.assertRaises(FuseOSError) as raised:
+                        self.fs.open("/" + name, os.O_RDONLY)  # the first, cold open
+                self.assertEqual(raised.exception.errno, errno.EACCES)
+
+    def test_open_that_finds_the_stream_finished_checks_the_installed_inode(self):
+        # The probe has no mode, the confirmation reports 0o200 (same size and
+        # mtime): the installed inode records 0o200. An open that attaches to
+        # the finished session and falls back to that inode is refused.
+        import stat as stat_module
+        from types import SimpleNamespace
+        payload = os.urandom(64 * 1024)
+        (self.backend_dir / "late.bin").write_bytes(payload)
+        real, seen = self.backend.stat, []
+
+        def stats(path):
+            seen.append(path)
+            st = real(path)
+            mode = None if len(seen) == 1 else stat_module.S_IFREG | 0o200
+            return SimpleNamespace(st_size=st.st_size, st_mtime=st.st_mtime,
+                                   st_mtime_ns=st.st_mtime_ns, st_mode=mode)
+
+        with patch.object(self.backend, "stat", side_effect=stats):
+            vfd = self.fs.open("/late.bin", os.O_RDONLY)
+            with self.fs._fd_lock:
+                session = self.fs._fd_map[vfd].prefetch_session
+            self.fs.read("/late.bin", len(payload), 0, vfd)
+            self.assertTrue(self._wait_for(lambda: session.finalized, timeout=8.0))
+
+        def attach_finished(requested, canonical, **kwargs):
+            with session.lock:
+                session.refcount += 1
+            return session
+
+        # The race: the open saw no cached file and attached to the session,
+        # which then finished and installed before os.open.
+        with patch.object(self.fs, "_create_or_attach_prefetch_session", side_effect=attach_finished), \
+                patch.object(self.fs.cache_manager, "is_cached", return_value=False):
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.open("/late.bin", os.O_RDONLY)
+        self.assertEqual(raised.exception.errno, errno.EACCES)
+        self.fs.release("/late.bin", vfd)
+
+    def test_changed_cached_file_streams_again_for_a_read_only_open(self):
+        # Streaming on: a read-only open of a changed cached file takes the
+        # ordinary path, a stream, with no whole-file download first.
+        import dataclasses
+        first = os.urandom(64 * 1024)
+        member = self.backend_dir / "kept.bin"
+        member.write_bytes(first)
+        os.utime(member, (1_600_000_000, 1_600_000_000))
+        self._stream_and_finish("kept.bin", len(first))
+        self.assertTrue(self._wait_for((self.cache_dir / "kept.bin").exists, timeout=8.0))
+        second = os.urandom(64 * 1024)
+        member.write_bytes(second)
+        os.utime(member, (1_650_000_000, 1_650_000_000))
+        with self.fs._member_checks_lock:
+            for path, check in list(self.fs._member_checks.items()):
+                self.fs._member_checks[path] = dataclasses.replace(
+                    check, verified_at=check.verified_at - 10_000)
+        with patch.object(self.backend, "copy_to_local",
+                          side_effect=AssertionError("a whole-file download")):
+            vfd = self.fs.open("/kept.bin", os.O_RDONLY)
+            try:
+                with self.fs._fd_lock:
+                    self.assertIsNotNone(self.fs._fd_map[vfd].prefetch_session)
+                self.assertEqual(self.fs.read("/kept.bin", 4096, 0, vfd), second[:4096])
+            finally:
+                self.fs.release("/kept.bin", vfd)
+
+    def test_streaming_fill_with_an_unconfirmed_mode_grants_no_write(self):
+        # No version token, a mode only the probe reported: the staging
+        # file's own owner write is not granted through the mount.
+        import stat as stat_module
+        from types import SimpleNamespace
+        payload = os.urandom(64 * 1024)
+        (self.backend_dir / "staged.bin").write_bytes(payload)
+        seen = []
+
+        def probe_then_fail(path):
+            seen.append(path)
+            if len(seen) == 1:
+                return SimpleNamespace(st_size=len(payload), st_mode=stat_module.S_IFREG | 0o644)
+            raise OSError(errno.EIO, "stat failed")
+
+        with patch.object(self.backend, "stat", side_effect=probe_then_fail):
+            self._stream_and_finish("staged.bin", len(payload))
+            self.assertTrue(self._wait_for((self.cache_dir / "staged.bin").exists, timeout=8.0))
+        self.assertEqual(self.fs.getattr("/staged.bin")["st_mode"] & 0o222, 0)
+
+    def test_rewrite_during_range_reads_with_a_lost_final_stat_is_not_published(self):
+        # A comparable probe; the member is rewritten (same size) while the
+        # ranges are read; the stat after the stream fails. The mixed bytes
+        # are never installed under either version, and a later open with
+        # the member answering reads the new version.
+        old, new = b"o" * (96 * 1024), b"n" * (96 * 1024)
+        member = self.backend_dir / "mixed.bin"
+        member.write_bytes(old)
+        os.utime(member, (1_600_000_000, 1_600_000_000))
+        real_read, real_stat = self.backend.read_file, self.backend.stat
+        state = {"rewritten": False, "stats": 0}
+
+        def read_then_rewrite(path, offset, size):
+            data = real_read(path, offset, size)
+            if not state["rewritten"]:
+                state["rewritten"] = True
+                member.write_bytes(new)
+                os.utime(member, (1_650_000_000, 1_650_000_000))
+            return data
+
+        def probe_then_fail(path):
+            state["stats"] += 1
+            if state["stats"] == 1:
+                return real_stat(path)
+            raise OSError(errno.EIO, "stat failed")
+
+        with patch.object(self.backend, "read_file", side_effect=read_then_rewrite), \
+                patch.object(self.backend, "stat", side_effect=probe_then_fail):
+            data, session = self._stream_and_finish("mixed.bin", len(old))
+            self.assertTrue(self._wait_for(lambda: self.fs._streaming_manager._streaming_stats.get(
+                "streaming_unconfirmed_discards") == 1, timeout=8.0))
+        self.assertNotIn("streaming_member_changed_discards",
+                         self.fs._streaming_manager._streaming_stats)
+        self.assertNotEqual(data, new)  # it read from both versions
+        self.assertFalse((self.cache_dir / "mixed.bin").exists())
+        self.assertIsNone(self.fs.state_manager.get_file_metadata("/mixed.bin"))
+        data2, _ = self._stream_and_finish("mixed.bin", len(new))
+        self.assertEqual(data2, new)
+        self.assertTrue(self._wait_for((self.cache_dir / "mixed.bin").exists, timeout=8.0))
+        self.assertEqual((self.cache_dir / "mixed.bin").read_bytes(), new)
+        self.assertEqual(self.fs.getattr("/mixed.bin")["st_mtime"], 1_650_000_000)
+
+    def test_stream_whose_size_only_stat_changes_size_is_discarded(self):
+        # Control: positive evidence of another version still discards.
+        from types import SimpleNamespace
+        payload = os.urandom(96 * 1024)
+        (self.backend_dir / "grew.bin").write_bytes(payload)
+        sizes = iter([len(payload), len(payload) + 1, len(payload) + 1, len(payload) + 1])
+        with patch.object(self.backend, "stat",
+                          side_effect=lambda path: SimpleNamespace(st_size=next(sizes))):
+            data, session = self._stream_and_finish("grew.bin", len(payload))
+            self.assertTrue(self._wait_for(lambda: self.fs._streaming_manager._streaming_stats.get(
+                "streaming_member_changed_discards") == 1, timeout=8.0))
+        self.assertEqual(data, payload)
+        self.assertFalse((self.cache_dir / "grew.bin").exists())
+
     def test_streaming_fill_of_a_member_changed_since_its_probe_is_discarded(self):
         old, new = b"o" * (64 * 1024), b"n" * (64 * 1024)
         member = self.backend_dir / "moved.bin"
@@ -3037,6 +3387,36 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(self.fs.getattr("/moved.bin")["st_mtime"], 1_650_000_000)
         with open(cache_path, "rb") as f:
             self.assertEqual((f.read(), os.fstat(f.fileno()).st_mtime), (new, 1_650_000_000))
+
+    def test_tokenless_stream_with_confirmation_permission_denied_is_discarded(self):
+        import stat as stat_module
+        from types import SimpleNamespace
+
+        payload = b"x" * (64 * 1024)
+        for denied in (errno.EACCES, errno.EPERM):
+            with self.subTest(denied=denied):
+                name = f"denied-{denied}.bin"
+                path = "/" + name
+                (self.backend_dir / name).write_bytes(payload)
+                probe = SimpleNamespace(st_size=len(payload),
+                                        st_mode=stat_module.S_IFREG | 0o640)
+                failure = OSError(denied, "member confirmation denied")
+                with patch.object(self.backend, "stat",
+                                  side_effect=[probe, failure, failure]) as member_stat:
+                    vfd = self.fs.open(path, os.O_RDONLY)
+                    try:
+                        with self.fs._fd_lock:
+                            session = self.fs._fd_map[vfd].prefetch_session
+                        self.assertIsNotNone(session)
+                        self.assertEqual(self.fs.read(path, len(payload), 0, vfd), payload)
+                        self.assertTrue(session.background_finished.wait(timeout=8.0))
+                        self.assertEqual(self.fs.read(path, len(payload), 0, vfd), payload)
+                    finally:
+                        self.fs.release(path, vfd)
+                self.assertFalse((self.cache_dir / name).exists())
+                self.assertFalse(session.partial_cache_path.exists())
+                self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
+                self.assertEqual(member_stat.call_count, 2)
 
     def test_interrupted_confirmation_fails_the_session_and_wakes_readers(self):
         from storage.backends.ssh_pool import BulkCapacityTimeout
@@ -3666,8 +4046,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
         real_create = manager._create_or_attach_prefetch_session
         successor = {}
 
-        def attach_then_replace(virtual_path, canonical_path):
-            attached = real_create(virtual_path, canonical_path)
+        def attach_then_replace(virtual_path, canonical_path, **kwargs):
+            attached = real_create(virtual_path, canonical_path, **kwargs)
             self.assertIs(attached, session_a)
             with session_a.lock:
                 session_a.error = OSError(errno.EHOSTUNREACH, "simulated drop")
@@ -5439,10 +5819,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
         real_create = manager._create_or_attach_prefetch_session
         outcomes = [StreamingOpen.PREFIX_CACHED]
 
-        def first_prefix(virtual_path, canonical_path):
+        def first_prefix(virtual_path, canonical_path, **kwargs):
             if outcomes:
                 return outcomes.pop()
-            return real_create(virtual_path, canonical_path)
+            return real_create(virtual_path, canonical_path, **kwargs)
 
         with patch.object(manager, "_create_or_attach_prefetch_session", side_effect=first_prefix):
             fd = self.fs.open('/changed.bin', os.O_RDONLY)
@@ -5600,9 +5980,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 go.wait(timeout=10.0)
             return real_truncate(fd, size)
 
-        def counted(virtual_path, canonical_path):
+        def counted(virtual_path, canonical_path, **kwargs):
             entered.append(threading.current_thread().name)
-            return real_create(virtual_path, canonical_path)
+            return real_create(virtual_path, canonical_path, **kwargs)
 
         results = {}
 
@@ -5779,10 +6159,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.assertTrue(finish_record.wait(timeout=10.0))
             return real_on_finalized(session)
 
-        def held_attach(virtual_path, canonical_path):
+        def held_attach(virtual_path, canonical_path, **kwargs):
             before_attach.set()
             self.assertTrue(attach.wait(timeout=10.0))
-            return real_create(virtual_path, canonical_path)
+            return real_create(virtual_path, canonical_path, **kwargs)
 
         def held_close(session):
             settling.set()
@@ -6126,6 +6506,175 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 finally:
                     self.backend.set_available(True)
 
+    def test_prefix_refill_source_denial_survives_offline_reopen(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        member_stat = self.backend.stat
+        for phase in ("selection", "range-retry", "whole-confirmation"):
+            with self.subTest(phase=phase):
+                name = phase + ".bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                (self.backend_dir / name).write_bytes(b"prefix and remainder")
+                path = resolved.requested_path
+                original = cache_path.stat().st_ino
+                attempts = 0
+
+                def probe(canonical_path):
+                    nonlocal attempts
+                    attempts += 1
+                    if phase == "selection" or attempts == 2:
+                        raise PermissionError(errno.EPERM, "member refused selection")
+                    return member_stat(canonical_path)
+
+                def confirm(canonical_path):
+                    if phase == "whole-confirmation" and not cache_path.exists():
+                        raise PermissionError(errno.EPERM, "member refused confirmation")
+                    return member_stat(canonical_path)
+
+                try:
+                    with patch.object(self.fs, "_streaming_reads", phase != "whole-confirmation"), \
+                            patch.object(self.backend, "stat",
+                                         side_effect=confirm if phase == "whole-confirmation" else probe), \
+                            self.assertRaises(FuseOSError) as denied:
+                        self.fs.open(path, os.O_RDONLY)
+                    self.assertEqual(denied.exception.errno, errno.EPERM)
+                    self._assert_prefix_restored(cache_path)
+                    self.assertEqual(cache_path.stat().st_ino, original)
+                    self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+                    self.backend.set_available(False)
+                    with self.assertRaises(FuseOSError) as denied:
+                        self.fs.open(path, os.O_RDONLY)
+                    self.assertEqual(denied.exception.errno, errno.EACCES)
+                finally:
+                    self.backend.set_available(True)
+                self.assertEqual(self._read_whole(path, 64), b"prefix and remainder")
+
+    def test_denied_prefix_keeps_its_marker_when_restoration_cannot_name_it(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        cache_path, resolved = self._prefix_and_resolved("saved-denial.bin")
+        (self.backend_dir / cache_path.name).write_bytes(b"prefix and remainder")
+        member_stat = self.backend.stat
+        attempts = 0
+
+        def refuse_retry(canonical_path):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise PermissionError(errno.EACCES, "member refused retry")
+            return member_stat(canonical_path)
+
+        with patch.object(self.backend, "stat", side_effect=refuse_retry), \
+                patch.object(self.fs, "_put_back_prefix", return_value=False), \
+                self.assertRaises(FuseOSError) as denied:
+            self.fs.open(resolved.requested_path, os.O_RDONLY)
+        self.assertEqual(denied.exception.errno, errno.EACCES)
+        self.assertFalse(cache_path.exists())
+        saved, = self.cache_dir.glob(".storage-prefix-*")
+        self.assertEqual(saved.read_bytes(), b"prefix")
+        self.assertEqual(os.getxattr(saved, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+    def test_prefix_stat_read_denial_precedes_missing_size(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        cache_path, resolved = self._prefix_and_resolved("denied-without-size.bin")
+        path = resolved.requested_path
+        observation = SimpleNamespace(st_mode=0o200, st_size=None)
+        with patch.object(self.backend, "stat", return_value=observation), \
+                patch.object(self.backend, "get_size", side_effect=OSError(errno.EIO, "size unavailable")), \
+                self.assertRaises(FuseOSError) as denied:
+            self._read_whole(path, 64)
+        self.assertEqual(denied.exception.errno, errno.EACCES)
+        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self._assert_prefix_restored(cache_path)
+        self.backend.set_available(False)
+        try:
+            with self.assertRaises(FuseOSError) as offline:
+                self._read_whole(path, 64)
+            self.assertEqual(offline.exception.errno, errno.EACCES)
+        finally:
+            self.backend.set_available(True)
+
+    def test_late_prefix_refill_checks_its_own_sources_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        name = "late-denied-prefix.bin"
+        path = "/" + name
+        manager = self.fs._streaming_manager
+        cached_outcome = manager._cached_outcome
+        promoted = False
+
+        def cache_after_open_started(virtual_path, canonical_path):
+            nonlocal promoted
+            if not promoted:
+                self._prefix_and_resolved(name)
+                promoted = True
+            return cached_outcome(virtual_path, canonical_path)
+
+        def deny_before_outage(canonical_path):
+            self.backend.set_available(False)
+            raise PermissionError(errno.EACCES, "prefix source refused the probe")
+
+        cache_path = self.cache_dir / name
+        try:
+            with patch.object(manager, "_cached_outcome", side_effect=cache_after_open_started), \
+                    patch.object(self.backend, "stat", side_effect=deny_before_outage), \
+                    self.assertRaises(FuseOSError) as denied:
+                self._read_whole(path, 64)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+            self._assert_prefix_restored(cache_path)
+            with self.assertRaises(FuseOSError) as offline:
+                self._read_whole(path, 64)
+            self.assertEqual(offline.exception.errno, errno.EACCES)
+        finally:
+            self.backend.set_available(True)
+
+    def test_denied_prefix_keeps_its_errno_when_no_witness_fits(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        cache_path, resolved = self._prefix_and_resolved("denied-witness-cap.bin")
+        os.setxattr(cache_path, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        real_open = os.open
+
+        def no_witness(target, flags, *args, **kwargs):
+            if flags & os.O_PATH:
+                raise OSError(errno.EMFILE, "descriptor table exhausted")
+            return real_open(target, flags, *args, **kwargs)
+
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming), \
+                    patch.object(self.fs, "_streaming_reads", streaming), \
+                    patch.object(self.backend, "stat") as member_stat:
+                with patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0), \
+                        self.assertRaises(FuseOSError) as capped:
+                    self._read_whole(resolved.requested_path, 64)
+                self.assertEqual(capped.exception.errno, errno.EACCES)
+                with patch.object(os, "open", side_effect=no_witness), \
+                        self.assertRaises(FuseOSError) as exhausted:
+                    self._read_whole(resolved.requested_path, 64)
+                self.assertEqual(exhausted.exception.errno, errno.EACCES)
+                member_stat.assert_not_called()
+        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self._assert_prefix_restored(cache_path)
+
+    def test_online_prefix_reserves_a_witness_before_member_selection(self):
+        cache_path, resolved = self._prefix_and_resolved("witness-cap.bin")
+        (self.backend_dir / cache_path.name).write_bytes(b"prefix and remainder")
+        manager = self.fs._streaming_manager
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming), \
+                    patch.object(self.fs, "_streaming_reads", streaming), \
+                    patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0), \
+                    patch.object(manager, "select_stream_source") as range_probe, \
+                    patch.object(self.fs, "_select_backend_for_read") as whole_probe, \
+                    self.assertRaises(FuseOSError) as refused:
+                self.fs.open(resolved.requested_path, os.O_RDONLY)
+            self.assertEqual(refused.exception.errno, errno.EAGAIN)
+            range_probe.assert_not_called()
+            whole_probe.assert_not_called()
+            self._assert_prefix_restored(cache_path)
+
     def test_ranged_refetch_restores_prefix_when_retry_and_recompute_fail(self):
         cache_path, resolved = self._prefix_and_resolved("ranged-outage.bin")
         path = resolved.requested_path
@@ -6238,6 +6787,130 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 finally:
                     self.backend.set_available(True)
                 self.assertEqual(self._read_whole(resolved.requested_path, 64), payload)
+
+    def test_range_retry_hands_its_saved_prefix_to_the_whole_copy(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        other_dir = self.temp_dir / "prefix-nonrange-replacement"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        manager = self.fs._streaming_manager
+        select = manager.select_stream_source
+        restore = self.fs._put_back_prefix
+
+        for durable_denial in (False, True):
+            with self.subTest(durable_denial=durable_denial):
+                name = f"prefix-range-switch-{durable_denial}.bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                initial_inode = cache_path.stat().st_ino
+                (self.backend_dir / name).write_bytes(b"prefix and remainder")
+                (other_dir / name).write_bytes(b"prefix and remainder")
+                if durable_denial:
+                    os.setxattr(cache_path, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+                probes = 0
+
+                def switch_to_nonrange(canonical_path):
+                    nonlocal probes
+                    probes += 1
+                    if probes == 2:
+                        self.backend.set_available(False)
+                    return select(canonical_path)
+
+                def restore_after_copy(*args):
+                    if durable_denial and not copy.called:
+                        return False  # An unnecessary, intermediate restore failed.
+                    return restore(*args)
+
+                path = resolved.requested_path
+                try:
+                    with patch.object(manager, "select_stream_source", side_effect=switch_to_nonrange), \
+                            patch.object(other, "supports_range_reads", return_value=False), \
+                            patch.object(other, "copy_to_local", side_effect=OSError(errno.EIO, "copy failed")) as copy, \
+                            patch.object(self.fs, "_set_aside_unindexed_prefix",
+                                         wraps=self.fs._set_aside_unindexed_prefix) as move, \
+                            patch.object(self.fs, "_put_back_prefix", side_effect=restore_after_copy), \
+                            self.assertRaises(FuseOSError) as failed:
+                        self._read_whole(path, 64)
+                    self.assertEqual(failed.exception.errno, errno.EIO)
+                    self.assertEqual(probes, 2)
+                    copy.assert_called_once()
+                    move.assert_called_once()
+                    self._assert_prefix_restored(cache_path)
+                    self.assertEqual(cache_path.stat().st_ino, initial_inode)
+                    if durable_denial:
+                        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+                        with self.assertRaises(FuseOSError) as denied:
+                            self._read_whole(path, 64)
+                        self.assertEqual(denied.exception.errno, errno.EACCES)
+                    else:
+                        self.assertEqual(self._read_whole(path, 64), b"prefix")
+                finally:
+                    self.backend.set_available(True)
+
+    def test_alternate_member_denial_preserves_the_original_offline_prefix(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        name = "alternate-denial.bin"
+        cache_path, resolved = self._prefix_and_resolved(name)
+        (self.backend_dir / name).write_bytes(b"prefix and remainder")
+        other_dir = self.temp_dir / "prefix-alternate-denied"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        manager = self.fs._streaming_manager
+        select = manager.select_stream_source
+        probes = 0
+
+        def source_goes_offline_on_retry(canonical_path):
+            nonlocal probes
+            probes += 1
+            if probes == 2:
+                self.backend.set_available(False)
+            return select(canonical_path)
+
+        path = resolved.requested_path
+        try:
+            with patch.object(manager, "select_stream_source", side_effect=source_goes_offline_on_retry), \
+                    patch.object(other, "stat", side_effect=PermissionError(errno.EACCES, "alternate refused")), \
+                    self.assertRaises(FuseOSError) as denied:
+                self._read_whole(path, 64)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            self.assertEqual(probes, 2)
+            self._assert_prefix_restored(cache_path)
+            self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cache_path))
+            self.assertEqual(self._read_whole(path, 64), b"prefix")
+        finally:
+            self.backend.set_available(True)
+
+    def test_original_member_denial_survives_failure_after_alternate_selection(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        name = "denial-before-alternate.bin"
+        cache_path, resolved = self._prefix_and_resolved(name)
+        other_dir = self.temp_dir / "prefix-alternate-readable"
+        other_dir.mkdir()
+        (other_dir / name).write_bytes(b"prefix and remainder")
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        path = resolved.requested_path
+
+        with patch.object(self.backend, "stat", side_effect=PermissionError(errno.EACCES, "source refused")), \
+                patch.object(other, "stat", wraps=other.stat) as alternate_stat, \
+                patch("storage.streaming.os.ftruncate", side_effect=OSError(errno.EIO, "staging failed")), \
+                self.assertRaises(FuseOSError) as failed:
+            self._read_whole(path, 64)
+        self.assertEqual(alternate_stat.call_count, 2)
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self._assert_prefix_restored(cache_path)
+        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.backend.set_available(False)
+        try:
+            with self.assertRaises(FuseOSError) as offline:
+                self._read_whole(path, 64)
+            self.assertEqual(offline.exception.errno, errno.EACCES)
+        finally:
+            self.backend.set_available(True)
 
     def test_failed_probe_does_not_serve_a_prefix_cached_meanwhile(self):
         manager = self.fs._streaming_manager
