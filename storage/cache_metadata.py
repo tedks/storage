@@ -160,7 +160,8 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
     BulkCapacityTimeout propagate: an interrupted request is not a fill.
     A shared budget bounds the stats across calls for one transfer (the
     retry here and a caller's second confirmation together); by default
-    each call may make two. A full fill preserves definitive member errors.
+    each call may make two. Permission denials propagate for every transfer.
+    A full fill also preserves other definitive member errors.
     Two transient I/O failures leave the version unconfirmed, even without
     a pathname token. Explicitly unsupported stat is missing evidence.
     """
@@ -181,7 +182,7 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
         except OSError as exc:
             if full_fill and exc.errno in (errno.ENOSYS, errno.ENOTSUP):
                 break
-            if full_fill and exc.errno != errno.EIO:
+            if exc.errno in (errno.EACCES, errno.EPERM) or (full_fill and exc.errno != errno.EIO):
                 raise
             failed = True
         except Exception:  # noqa: BLE001 - streaming confirmation is best effort

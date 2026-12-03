@@ -2037,6 +2037,36 @@ class TestFSStreamingIntegration(unittest.TestCase):
         with open(cache_path, "rb") as f:
             self.assertEqual((f.read(), os.fstat(f.fileno()).st_mtime), (new, 1_650_000_000))
 
+    def test_tokenless_stream_with_confirmation_permission_denied_is_discarded(self):
+        import stat as stat_module
+        from types import SimpleNamespace
+
+        payload = b"x" * (64 * 1024)
+        for denied in (errno.EACCES, errno.EPERM):
+            with self.subTest(denied=denied):
+                name = f"denied-{denied}.bin"
+                path = "/" + name
+                (self.backend_dir / name).write_bytes(payload)
+                probe = SimpleNamespace(st_size=len(payload),
+                                        st_mode=stat_module.S_IFREG | 0o640)
+                failure = OSError(denied, "member confirmation denied")
+                with patch.object(self.backend, "stat",
+                                  side_effect=[probe, failure, failure]) as member_stat:
+                    vfd = self.fs.open(path, os.O_RDONLY)
+                    try:
+                        with self.fs._fd_lock:
+                            session = self.fs._fd_map[vfd].prefetch_session
+                        self.assertIsNotNone(session)
+                        self.assertEqual(self.fs.read(path, len(payload), 0, vfd), payload)
+                        self.assertTrue(session.background_finished.wait(timeout=8.0))
+                        self.assertEqual(self.fs.read(path, len(payload), 0, vfd), payload)
+                    finally:
+                        self.fs.release(path, vfd)
+                self.assertFalse((self.cache_dir / name).exists())
+                self.assertFalse(session.partial_cache_path.exists())
+                self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
+                self.assertEqual(member_stat.call_count, 2)
+
     def test_interrupted_confirmation_fails_the_session_and_wakes_readers(self):
         from storage.backends.ssh_pool import BulkCapacityTimeout
         payload = os.urandom(64 * 1024)

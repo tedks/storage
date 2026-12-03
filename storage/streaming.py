@@ -1488,16 +1488,12 @@ class StreamingReadManager:
             "streaming_member_changed_discards" if changed else "streaming_unconfirmed_discards", 1)
 
     def _discard_superseded_session(self, session: PrefetchSession, outcome: str):
-        """Finish a complete session whose partial was not installed (outcome, see _install_partial).
+        """Discard a completed stream and let attached readers finish.
 
-        Mostly "taken": the final path was filled by something else.
-
-        The partial is dropped (see _install_partial) and the session leaves
-        the registry, so later opens use the cached file. Readers still
-        attached keep reading their descriptors on the partial's inode, which
-        holds every byte. finalized is set so their last release closes the
-        session's descriptor; no metadata is recorded and on_finalized does
-        not run, since the cache holds the other file.
+        The partial is unlinked and the session leaves the registry. Later
+        opens use an existing cached copy or fetch again. Attached readers
+        keep their descriptors on the complete partial inode. Their last
+        release closes the session's descriptor because finalized is set.
         """
         self.logger.info(
             "streaming not installed path=%s backend=%s reason=%s; partial discarded",
@@ -1663,7 +1659,15 @@ class StreamingReadManager:
             if session.unconfirmed_publication:
                 confirmed, version = verdict_without_confirmation(session.member_stat)
             else:
-                confirmed, version = self._confirm_publication(session, io_fd)
+                try:
+                    confirmed, version = self._confirm_publication(session, io_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EPERM):
+                        raise
+                    # Existing readers retain their descriptors. Discard the
+                    # partial directly so failed cleanup cannot promote it.
+                    self._discard_superseded_session(session, "member-permission-denied")
+                    return
                 if version is None:
                     return
             # Positive evidence of another version, or a token the stream
