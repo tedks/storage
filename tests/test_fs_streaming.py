@@ -718,6 +718,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertTrue(session.background_finished.wait(timeout=3))
         self.assertTrue(session.stop_requested)
         self.assertTrue(session.detached)
+        self.assertIsNone(session.error)
         self.assertEqual(session.io_fd, -1)
         self._assert_not_cached("retained.bin")
         self.assertEqual(manager.get_total_cache_size(), block)

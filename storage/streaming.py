@@ -2174,7 +2174,7 @@ class StreamingReadManager:
                     # Its terminal cleanup below closes the descriptor and
                     # releases the charge. A stop elsewhere must complete
                     # the cancellation itself if no turn owns the session.
-                    idle = self._stop_background_locked(session)
+                    idle, _ = self._stop_background_locked(session)
                     assert not idle, "a session stopped from its own turn cannot be idle"
 
         with session.lock:
