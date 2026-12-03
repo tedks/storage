@@ -1356,14 +1356,20 @@ def test_mounted_nonstreaming_read_makes_no_range_reads(remote, mounted_factory,
     assert downloads == ["/stream.bin"], "the whole file must be downloaded exactly once"
 
 
+@pytest.mark.parametrize("transport", ["paramiko", "openssh"])
 def test_mounted_only_holder_reads_while_peer_lists_and_retries_a_closed_channel(
-    remote, mounted_factory, monkeypatch,
+    remote, mounted_factory, monkeypatch, transport,
 ):
     first, holder = remote.members
     name = "single-holder-retry.bin"
     contents = secrets.token_bytes(773)
     remote.write_remote(holder, name, contents)
-    mnt = mounted_factory(streaming_reads=True, progressive_listings=True,
+    registry = SSHTransportRegistry()
+    backends = {member.name: SSHBackend(**remote.backend_kwargs(member),
+                                        transport_registry=registry, ssh_transport=transport)
+                for member in remote.members}
+    logins_before = _accepted_logins(remote, holder)
+    mnt = mounted_factory(backends=backends, streaming_reads=True, progressive_listings=True,
                           num_sync_workers=0, start_sync=False)
     peer = mnt.backends[first.name]
     source = mnt.backends[holder.name]
@@ -1420,7 +1426,7 @@ def test_mounted_only_holder_reads_while_peer_lists_and_retries_a_closed_channel
         assert wrong_probes == []
         assert len(read_channels) == 2
         assert read_channels[0] is not read_channels[1]
-        assert source._pool.connects == 1
+        assert _accepted_logins(remote, holder) - logins_before == 1
         assert mnt.fs._streaming_manager._streaming_stats_snapshot()["streaming_fallback_opens"] == 0
     finally:
         complete.set()
