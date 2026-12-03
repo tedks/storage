@@ -983,7 +983,13 @@ class SSHBackend(Backend):
                     from .openssh_pool import run_mux_command
 
                     def open_command(cmd, inp, out, err):
-                        return client.open_command(cmd, inp, out, err, remaining())
+                        open_timeout = remaining()
+                        try:
+                            return client.open_command(cmd, inp, out, err, open_timeout)
+                        except TimeoutError as exc:
+                            if probe_client is not None:
+                                raise SSHProbeOpenTimeout(str(exc)) from exc
+                            raise
 
                     rc, output = run_mux_command(open_command, cmd, remaining, output_limit=64)
                 else:

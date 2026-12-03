@@ -3,6 +3,7 @@ import shutil
 import threading
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1056,6 +1057,57 @@ class TestSharedFilesystems(unittest.TestCase):
                         "closed", "open", "stat -L -c %d -- /srv/left",
                         "stat -L -c %d -- /srv/right", "closed",
                     ])
+                self.assertEqual(expected, events)
+
+    def test_openssh_probe_replaces_live_owner_only_on_session_open_timeout(self):
+        for open_times_out in (False, True):
+            with self.subTest(open_times_out=open_times_out):
+                registry = SSHTransportRegistry()
+                backends = {
+                    name: SSHBackend(name, "h.example", f"/srv/{name}", "u",
+                                     transport_registry=registry, ssh_transport="openssh")
+                    for name in ("bad", "left", "right")
+                }
+                events = []
+
+                class FakeMaster:
+                    def generation(self):
+                        events.append("open master")
+                        return self
+
+                    def is_active(self):
+                        return True
+
+                    def open_command(self, command, stdin_fd, stdout_fd, stderr_fd, timeout):
+                        root = command.rsplit("/", 1)[-1]
+                        events.append(f"open {root}")
+                        if root == "bad" and open_times_out:
+                            raise TimeoutError("OpenSSH mux response timed out")
+
+                        def wait(timeout):
+                            if root == "bad":
+                                raise TimeoutError("OpenSSH session wait timed out")
+                            return 0
+
+                        @contextmanager
+                        def session():
+                            if root != "bad":
+                                os.write(stdout_fd, b"7\n")
+                            yield SimpleNamespace(wait=wait)
+
+                        return session()
+
+                    def close(self):
+                        events.append("close master")
+
+                with patch("storage.backends.openssh.OpenSSHMaster",
+                           side_effect=lambda *args, **kwargs: FakeMaster()):
+                    self.assertEqual([["left", "right"]], shared_filesystems(backends))
+
+                expected = ["open master", "open bad"]
+                if open_times_out:
+                    expected.extend(["close master", "open master"])
+                expected.extend(["open left", "open right", "close master"])
                 self.assertEqual(expected, events)
 
     def test_shared_failed_connect_skips_only_its_identity(self):

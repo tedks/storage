@@ -69,7 +69,7 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
                         identity = backend.filesystem_identity(client)
                     except SSHProbeOpenTimeout as exc:
                         backend.logger.debug("member %s: filesystem probe failed: %s", name, exc)
-                        # The reader can still report active after a silent peer.
+                        # The connection can still report active after a silent peer.
                         del clients[scope]
                         connection.close()
                         continue
