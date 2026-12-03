@@ -6382,6 +6382,90 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(saved.read_bytes(), b"prefix")
         self.assertEqual(os.getxattr(saved, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
 
+    def test_prefix_stat_read_denial_precedes_missing_size(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        cache_path, resolved = self._prefix_and_resolved("denied-without-size.bin")
+        path = resolved.requested_path
+        observation = SimpleNamespace(st_mode=0o200, st_size=None)
+        with patch.object(self.backend, "stat", return_value=observation), \
+                patch.object(self.backend, "get_size", side_effect=OSError(errno.EIO, "size unavailable")), \
+                self.assertRaises(FuseOSError) as denied:
+            self._read_whole(path, 64)
+        self.assertEqual(denied.exception.errno, errno.EACCES)
+        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self._assert_prefix_restored(cache_path)
+        self.backend.set_available(False)
+        try:
+            with self.assertRaises(FuseOSError) as offline:
+                self._read_whole(path, 64)
+            self.assertEqual(offline.exception.errno, errno.EACCES)
+        finally:
+            self.backend.set_available(True)
+
+    def test_late_prefix_refill_checks_its_own_sources_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        name = "late-denied-prefix.bin"
+        path = "/" + name
+        manager = self.fs._streaming_manager
+        cached_outcome = manager._cached_outcome
+        promoted = False
+
+        def cache_after_open_started(virtual_path, canonical_path):
+            nonlocal promoted
+            if not promoted:
+                self._prefix_and_resolved(name)
+                promoted = True
+            return cached_outcome(virtual_path, canonical_path)
+
+        def deny_before_outage(canonical_path):
+            self.backend.set_available(False)
+            raise PermissionError(errno.EACCES, "prefix source refused the probe")
+
+        cache_path = self.cache_dir / name
+        try:
+            with patch.object(manager, "_cached_outcome", side_effect=cache_after_open_started), \
+                    patch.object(self.backend, "stat", side_effect=deny_before_outage), \
+                    self.assertRaises(FuseOSError) as denied:
+                self._read_whole(path, 64)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+            self._assert_prefix_restored(cache_path)
+            with self.assertRaises(FuseOSError) as offline:
+                self._read_whole(path, 64)
+            self.assertEqual(offline.exception.errno, errno.EACCES)
+        finally:
+            self.backend.set_available(True)
+
+    def test_denied_prefix_keeps_its_errno_when_no_witness_fits(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        cache_path, resolved = self._prefix_and_resolved("denied-witness-cap.bin")
+        os.setxattr(cache_path, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        real_open = os.open
+
+        def no_witness(target, flags, *args, **kwargs):
+            if flags & os.O_PATH:
+                raise OSError(errno.EMFILE, "descriptor table exhausted")
+            return real_open(target, flags, *args, **kwargs)
+
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming), \
+                    patch.object(self.fs, "_streaming_reads", streaming), \
+                    patch.object(self.backend, "stat") as member_stat:
+                with patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0), \
+                        self.assertRaises(FuseOSError) as capped:
+                    self._read_whole(resolved.requested_path, 64)
+                self.assertEqual(capped.exception.errno, errno.EACCES)
+                with patch.object(os, "open", side_effect=no_witness), \
+                        self.assertRaises(FuseOSError) as exhausted:
+                    self._read_whole(resolved.requested_path, 64)
+                self.assertEqual(exhausted.exception.errno, errno.EACCES)
+                member_stat.assert_not_called()
+        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self._assert_prefix_restored(cache_path)
+
     def test_online_prefix_reserves_a_witness_before_member_selection(self):
         cache_path, resolved = self._prefix_and_resolved("witness-cap.bin")
         (self.backend_dir / cache_path.name).write_bytes(b"prefix and remainder")
