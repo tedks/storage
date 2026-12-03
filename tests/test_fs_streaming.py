@@ -87,18 +87,27 @@ class TestDownloadPoolCapacity(unittest.TestCase):
         first = session("root1", shared)
         sibling = session("root2", shared)
         publication = session("publication", shared)
+        other_publication = session("other-publication", shared)
         separate = session("other", object())
 
         pool = _DownloadPool(None, None, None)
         pool.running[first] = False
-        pool.ready = {sibling: (True, False), separate: (True, False), publication: (False, True)}
-        self.assertEqual(list(pool._eligible()), [separate, publication])
+        pool.ready = {
+            sibling: (True, False), separate: (True, False),
+            publication: (False, True), other_publication: (False, True),
+        }
+        # Queued publications share the extra worker allowance even when
+        # their root names differ. An independent scope can still take a turn.
+        self.assertEqual(list(pool._eligible(reserve=True)), [separate, publication])
         self.assertIs(pool._take(), publication)
         self.assertIs(pool._take(), separate)
         self.assertIsNone(pool._take())
 
         del pool.running[first]
-        self.assertEqual(list(pool._eligible()), [sibling])
+        self.assertEqual(list(pool._eligible(reserve=True)), [sibling])
+        self.assertIs(pool._take(), other_publication)
+        self.assertIsNone(pool._take())
+        del pool.running[publication]
         self.assertIs(pool._take(), sibling)
 
 
