@@ -2616,6 +2616,20 @@ class TestSSHBackendOnThePool(_BackendTestCase):
             with self.assertRaises(ChecksumUnavailable):
                 backend.get_fast_checksum("/movie.bin", allow_download=False)
 
+    def test_checksum_without_download_keeps_a_refused_connect_retryable(self):
+        refused = ConnectionRefusedError(errno.ECONNREFUSED, "member refused connection")
+        combined = ssh_module.paramiko.ssh_exception.NoValidConnectionsError(
+            {("127.0.0.1", 22): refused},
+        )
+        for error in (refused, combined):
+            with self.subTest(error=type(error).__name__):
+                backend = self._new_backend()
+                with patch.object(backend._pool, "_connect", side_effect=error), \
+                        patch.object(backend, "copy_to_local", side_effect=AssertionError("downloaded")):
+                    with self.assertRaises(MemberUnavailable) as unavailable:
+                        backend.get_fast_checksum("/movie.bin", allow_download=False)
+                self.assertIs(unavailable.exception.__cause__, error)
+
     def test_run_command_timeout_after_start_is_a_command_timeout(self):
         backend = self._new_backend()
 
