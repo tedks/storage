@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from fuse import FuseOSError
 
 from .backends.base import Backend, MemberSourceMissing
-from .backends.ssh_pool import is_connection_error, member_failure_errno
+from .backends.ssh_pool import member_failure_errno
 from .cache_metadata import (
     cached_member_attributes, legacy_member_mtime, regular_file_stat, reported_mode,
     stale_record_mode,
@@ -954,8 +954,7 @@ class NamespaceService:
                     if isinstance(backend_error, FileNotFoundError):
                         confirmed_miss = True
                     elif kernel_lookup:
-                        failures.append((member_failure_errno(backend_error),
-                                         is_connection_error(backend_error)))
+                        failures.append(member_failure_errno(backend_error))
                     self.logger.debug(
                         "getattr backend fallback failed for %s on %s: %s",
                         resolved.canonical_path,
@@ -966,10 +965,11 @@ class NamespaceService:
             if kernel_lookup and exc.errno == errno.ENOENT:
                 # LOOKUP also precedes CREATE, MKDIR and rename. A definitive
                 # miss on a responsive member lets the kernel proceed while
-                # other members are offline, unless we know the name already.
+                # another member is already offline, unless we know the name.
+                # A new probe failure retains its errno so the lookup can retry.
                 if (
-                    (unavailable or failures) and confirmed_miss and not resolved.backend_name
-                    and all(transport for _, transport in failures) and not present
+                    unavailable and not failures and confirmed_miss
+                    and not resolved.backend_name and not present
                     and self.state_manager.get_file_metadata(resolved.canonical_path) is None
                 ):
                     name = Path(resolved.canonical_path).name
@@ -979,8 +979,8 @@ class NamespaceService:
                     if not retained:
                         raise FuseOSError(errno.ENOENT)
                 if failures:
-                    error = next((error for error, _ in failures if error != errno.EHOSTUNREACH),
-                                 failures[0][0])
+                    error = next((error for error in failures if error != errno.EHOSTUNREACH),
+                                 failures[0])
                     raise FuseOSError(error)
                 if unavailable:
                     raise FuseOSError(errno.EHOSTUNREACH)
