@@ -1101,9 +1101,8 @@ class CacheManager:
                 needed = min(eviction_limit, needed)
             return needed, cover
 
-        # An unrelated whole copy can remove its temp to retry confirmation
-        # without taking the cache lock. Derive both shortfalls from one
-        # measurement, and allow one fresh plan if the live need changes.
+        # Derive both shortfalls from one measurement. Temp files can
+        # grow during a transfer, so recheck the live need before applying.
         for _ in range(2):
             needed, cover = needs()
             if cover == 0:
@@ -1551,7 +1550,10 @@ class CacheManager:
         try:
             for attempt in range(2):
                 if attempt:
-                    temp_path.unlink(missing_ok=True)
+                    # Clearing apparent growth changes another admission's
+                    # underlying shortfall. Order it with eviction apply.
+                    with self._lock:
+                        temp_path.unlink(missing_ok=True)
                 with bulk_request() if self.bulk_cold_copies else nullcontext():
                     backend.copy_to_local(source_virtual_path, temp_path)
                 st = os.lstat(temp_path)

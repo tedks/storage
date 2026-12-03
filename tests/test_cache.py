@@ -1450,45 +1450,155 @@ class TestCacheAccounting(unittest.TestCase):
             writer.join(timeout=5.0)
         self.assertEqual(errors, [])
 
-    def test_retrying_whole_copy_can_remove_the_reason_to_evict(self):
+    @contextmanager
+    def _whole_copy_awaiting_confirmation(self, first_blocks):
+        manager = self.cache_manager
+        source = self.backend_dir / "retry"
+        source.touch()
+        confirming, confirm = threading.Event(), threading.Event()
+        retrying, finish = threading.Event(), threading.Event()
+        temps, outcomes = [], []
+
+        class RetryingBackend(LocalBackend):
+            def copy_to_local(self, virtual_path, local_path):
+                path = Path(local_path)
+                if not temps:
+                    temps.append(path)
+                    path.write_bytes(b"t" * (first_blocks * manager.block_size))
+                else:
+                    retrying.set()
+                    assert finish.wait(10.0)
+                    path.write_bytes(b"")
+
+            def stat(self, virtual_path):
+                confirming.set()
+                assert confirm.wait(10.0)
+                return super().stat(virtual_path)
+
+        backend = RetryingBackend("member", str(self.backend_dir))
+
+        def fetch():
+            try:
+                outcomes.append(manager.fetch_into_cache(
+                    backend, "/retry", self.cache_dir / "retry", member_stat=source.stat(),
+                ))
+            except Exception as exc:
+                outcomes.append(exc)
+
+        thread = threading.Thread(target=fetch)
+        thread.start()
+        try:
+            self.assertTrue(confirming.wait(5.0))
+            yield thread, temps[0], confirm, retrying
+        finally:
+            confirm.set()
+            finish.set()
+            thread.join(timeout=5.0)
+        self.assertEqual(outcomes, [True])
+
+    def test_confirmation_retry_cannot_unlink_while_eviction_is_applying(self):
         manager = self.cache_manager
         block = manager.block_size
         victim, writer, gate, errors = self._full_with_victim(2)
         manager.max_size_bytes += block
-        temp = self.cache_dir / ".retry.partial"
-        # A whole copy reserved no blocks, then fetched one block before
-        # member confirmation asked it to discard the temp and retry.
-        manager._whole_file_temps[temp] = 0
-        temp.write_bytes(b"t" * block)
-        visits = 0
-
-        @contextmanager
-        def guard(path):
-            nonlocal visits
-            if path == "/victim":
-                visits += 1
-                if visits == 2:
-                    # Confirmed plan is about to be revalidated. The retry
-                    # unlinks its temp outside the cache lock.
-                    temp.unlink()
-            yield True
+        retry_lock_attempt = threading.Event()
+        original_lock = manager._lock
+        original_unlink = manager._unlink_eviction_victim
 
         try:
-            with self._partial("stream") as (_, fd), patch.object(manager, "path_guard", guard):
+            with self._whole_copy_awaiting_confirmation(1) as (copy, temp, confirm, retrying):
+                class ObservedLock:
+                    def __enter__(self):
+                        if threading.current_thread() is copy:
+                            retry_lock_attempt.set()
+                        return original_lock.__enter__()
+
+                    def __exit__(self, *exc):
+                        return original_lock.__exit__(*exc)
+
+                def unlink(path, cache_path):
+                    confirm.set()
+                    self.assertTrue(retry_lock_attempt.wait(5.0))
+                    self.assertTrue(temp.exists())
+                    self.assertFalse(retrying.is_set())
+                    original_unlink(path, cache_path)
+
+                with self._partial("stream") as (_, fd), \
+                        patch.object(manager, "_lock", ObservedLock()), \
+                        patch.object(manager, "_unlink_eviction_victim", side_effect=unlink):
+                    self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertFalse(victim.exists())
+                self.assertTrue(retrying.wait(5.0))
+                self.assertFalse(temp.exists())
+        finally:
+            gate.set()
+            writer.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
+    def test_confirmation_retry_can_leave_only_the_allowance_shortfall(self):
+        manager = self.cache_manager
+        block = manager.block_size
+        victim, writer, gate, errors = self._full_with_victim(2)
+        manager.max_size_bytes += block
+        try:
+            with self._whole_copy_awaiting_confirmation(1) as (_, temp, confirm, retrying), \
+                    self._partial("stream") as (_, fd):
+                confirm.set()
+                self.assertTrue(retrying.wait(5.0))
+                self.assertFalse(temp.exists())
                 self.assertFalse(manager.write_streaming_chunk(fd, 0, b"x"))
-                self.assertEqual(visits, 2)
                 self.assertTrue(victim.exists())
                 self.assertIsNone(manager._shortfall)
                 gate.set()
                 writer.join(timeout=5.0)
-                self.assertEqual(errors, [])
                 self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
                 self.assertTrue(victim.exists())
         finally:
             gate.set()
             writer.join(timeout=5.0)
-            manager._whole_file_temps.pop(temp)
-            temp.unlink(missing_ok=True)
+        self.assertEqual(errors, [])
+
+    def test_confirmation_retry_can_leave_room_for_the_allowance_too(self):
+        manager = self.cache_manager
+        block = manager.block_size
+        victim, writer, gate, errors = self._full_with_victim(2)
+        manager.max_size_bytes += 2 * block
+        try:
+            with self._whole_copy_awaiting_confirmation(2) as (_, temp, confirm, retrying), \
+                    self._partial("stream") as (_, fd):
+                confirm.set()
+                self.assertTrue(retrying.wait(5.0))
+                self.assertFalse(temp.exists())
+                self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertTrue(victim.exists())
+                self.assertIsNone(manager._shortfall)
+        finally:
+            gate.set()
+            writer.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
+    def test_confirmation_retry_shortens_the_victim_prefix_for_whole_copy_growth(self):
+        manager = self.cache_manager
+        block = manager.block_size
+        victim, writer, gate, errors = self._full_with_victim(2, second_victim=True)
+        second = self.cache_dir / "second"
+        source = self.backend_dir / "grown"
+        source.write_bytes(b"g" * block)
+        try:
+            with self._whole_copy_awaiting_confirmation(2) as (_, temp, confirm, retrying):
+                self.assertEqual(manager.get_free_space_needed(block), 3 * block)
+                confirm.set()
+                self.assertTrue(retrying.wait(5.0))
+                self.assertFalse(temp.exists())
+                self.assertEqual(manager.get_free_space_needed(block), block)
+                self.assertTrue(manager.fetch_into_cache(self.backend, "/grown", self.cache_dir / "grown"))
+                self.assertFalse(victim.exists())
+                self.assertTrue(second.exists())
+                self.assertIsNone(manager._shortfall)
+        finally:
+            gate.set()
+            writer.join(timeout=5.0)
+        self.assertEqual(errors, [])
 
     def _touch_victim_before_apply(self):
         visits = 0
