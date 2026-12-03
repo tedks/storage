@@ -1320,8 +1320,9 @@ class NamespaceService:
         snapshot = self.readdir_snapshot.get(path)
         listing = self.entry_attrs.get(path)
         if (
-            snapshot is None or listing is None or snapshot[0] != revision
-            or name in listing[2] or self.listing_state(revision, time.monotonic()) == "expired"
+            snapshot is None or listing is None or listing.started_at != revision
+            or name in listing.unknown_names
+            or self.listing_state(snapshot[0], time.monotonic()) == "expired"
         ):
             return False
         names = snapshot[1]
