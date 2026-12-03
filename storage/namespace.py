@@ -5,6 +5,7 @@ import functools
 import os
 import stat
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
@@ -85,6 +86,12 @@ class _EntryAttrs(NamedTuple):
     by_member: Dict[str, Dict[str, dict]]
     unknown_names: Set[str]
     member_started_at: Dict[str, float]
+
+
+@dataclass
+class _ProgressiveMemberListing:
+    ticket: _ListingTicket
+    receiver: Optional[concurrent.futures.Future] = None
 
 
 def _member_mutation(path_args: int):
@@ -245,9 +252,12 @@ class NamespaceService:
         self._refresh_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._listing_executors_lock = Lock()
         self._listing_shut_down = False
-        # A replacement scan can skip a member still doing superseded work
-        # for this directory. Guarded by _listing_executors_lock.
-        self._progressive_member_listings: Set[Tuple[str, str]] = set()
+        # One queued or active operation per directory and member. A
+        # replacement foreground scan can take over its result. Guarded by
+        # _listing_executors_lock.
+        self._progressive_member_listings: Dict[
+            Tuple[str, str], _ProgressiveMemberListing
+        ] = {}
         # Members whose listing a background refresh gave up waiting for and
         # that is still running: {member: its future}. Refreshes skip such a
         # member (counting it failed) until the listing ends, so one hung
@@ -1130,10 +1140,6 @@ class NamespaceService:
                     first = current[1]
                     ticket = None
                 else:
-                    if current is not None and current[0] == generation:
-                        # An expired first publication cannot be served again.
-                        # Fence any late result from its superseded scan.
-                        self._listing_generation[path] += 1
                     ticket = self._begin_listing_locked(path)
                     first = concurrent.futures.Future()
                     self._first_publications[path] = (ticket.generation, first)
@@ -1165,7 +1171,7 @@ class NamespaceService:
         listed_wall = time.time()
         try:
             cache_names = self._local_listing(path)
-            pending = self._submit_member_listings(path, progressive=True)
+            pending, ticket = self._submit_member_listings(path, ticket, progressive=True)
         except BaseException as exc:
             self._finish_progressive(path, first)
             first.set_exception(exc)
@@ -1186,13 +1192,17 @@ class NamespaceService:
                 outcomes[member] = result
                 finished = len(outcomes) == member_count
                 try:
+                    with self.listing_lock:
+                        current = self._first_publications.get(path)
+                    if current != (ticket.generation, first) and first.done():
+                        return
                     if self._listing_shut_down:
                         if not first.done():
                             first.set_exception(FuseOSError(errno.EINTR))
                     elif finished or not isinstance(result, Exception):
                         entries = self._publish_listing(
                             path, ticket, started_at, listed_wall, cache_names,
-                            outcomes, complete=finished,
+                            outcomes, complete=finished, first=first,
                         )
                         if not first.done():
                             first.set_result(entries)
@@ -1278,7 +1288,7 @@ class NamespaceService:
             if path in self._background_refreshes or path in self._first_publications:
                 return
             self._background_refreshes.add(path)
-        ticket = self._begin_listing(path)
+            ticket = self._begin_listing_locked(path)
         executor = self._background_executor()
         future = None
         if executor is not None:
@@ -1377,57 +1387,85 @@ class NamespaceService:
             return exc
 
     def _submit_member_listings(
-        self, path: str, background: bool = False, *, progressive: bool = False,
-    ) -> Dict[str, Optional[concurrent.futures.Future]]:
-        """Start listing every member; None means list it inline.
-
-        A background refresh does not queue behind a listing it already gave
-        up waiting for: that member's future is a failed one. It lists even
-        a lone member on the member's executor, so that it can stop waiting.
-        """
+        self, path: str, ticket: _ListingTicket, background: bool = False,
+        *, progressive: bool = False,
+    ) -> Tuple[Dict[str, Optional[concurrent.futures.Future]], _ListingTicket]:
+        """Start or take over member work. None means list the member inline."""
         futures: Dict[str, Optional[concurrent.futures.Future]] = {}
         if len(self.backends) <= 1 and not background:
-            return {name: None for name in self.backends}
+            return {name: None for name in self.backends}, ticket
+        oldest_child_seq = ticket.child_seq
         for backend_name, backend in self.backends.items():
             key = (path, backend_name)
+            operation = None
+            displaced = None
+            receiver = concurrent.futures.Future() if progressive else None
             with self._listing_executors_lock:
-                busy = (background and backend_name in self._hung_listings) or (
-                    (progressive or background) and key in self._progressive_member_listings
-                )
-                if progressive and not busy:
-                    self._progressive_member_listings.add(key)
+                active = self._progressive_member_listings.get(key)
+                if progressive and active is not None and active.ticket.generation == ticket.generation:
+                    displaced, active.receiver = active.receiver, receiver
+                    oldest_child_seq = min(oldest_child_seq, active.ticket.child_seq)
+                    futures[backend_name] = receiver
+                else:
+                    busy = (background and backend_name in self._hung_listings) or (
+                        (progressive or background) and active is not None
+                    )
+                    if not busy and (progressive or (background and self.progressive_listings)):
+                        operation = _ProgressiveMemberListing(ticket, receiver)
+                        self._progressive_member_listings[key] = operation
+            if backend_name in futures:
+                # A superseded scan's callback can finish its bookkeeping
+                # now, even if the underlying operation stays blocked.
+                if displaced is not None:
+                    displaced.cancel()
+                continue
             if busy:
                 skipped: concurrent.futures.Future = concurrent.futures.Future()
                 skipped.set_exception(RuntimeError("member listing still in flight"))
                 futures[backend_name] = skipped
                 continue
 
+            if operation is not None:
+                # A background refresh can time out before its I/O ends.
+                # Keep invalidation generations alive until the real future
+                # releases the claim, even with no waiting scan.
+                self._begin_listing(path)
             future = None
             try:
                 executor = self._listing_executor(backend_name, foreground=not background)
                 if executor is not None:
-                    # In the caller's context, so a listing for a FUSE
-                    # request stays interactive on the member's pool.
+                    # A listing for a FUSE request stays interactive on the
+                    # member's pool.
                     future = executor.submit(
                         contextvars.copy_context().run, self._list_member, backend, path)
             except RuntimeError:
                 # shutdown() raced the submit.
-                future = None
-            finally:
-                if progressive:
-                    if future is None:
-                        self._release_progressive_member(key)
-                    else:
-                        # Registered before the publication callback. Once
-                        # released, the old future never touches this claim.
-                        future.add_done_callback(
-                            lambda _, key=key: self._release_progressive_member(key))
-            futures[backend_name] = future
-        return futures
+                pass
 
-    def _release_progressive_member(self, key: Tuple[str, str]):
+            if operation is not None:
+                if future is None:
+                    fallback = concurrent.futures.Future()
+                    fallback.set_exception(RuntimeError("member listing executor unavailable"))
+                    self._complete_progressive_member(key, fallback)
+                else:
+                    future.add_done_callback(
+                        lambda done, key=key: self._complete_progressive_member(key, done))
+            futures[backend_name] = receiver if progressive else future
+        return futures, _ListingTicket(ticket.generation, oldest_child_seq)
+
+    def _complete_progressive_member(self, key: Tuple[str, str], future: concurrent.futures.Future):
         with self._listing_executors_lock:
-            self._progressive_member_listings.remove(key)
+            receiver = self._progressive_member_listings.pop(key).receiver
+        try:
+            if receiver is not None:
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    receiver.set_exception(exc)
+                else:
+                    receiver.set_result(result)
+        finally:
+            self._end_listing(key[0])
 
     def _abandon_listing(self, backend_name: str, future: concurrent.futures.Future):
         """A background refresh stops waiting for a member's listing.
@@ -1492,7 +1530,7 @@ class NamespaceService:
 
         started_at = time.monotonic()
         listed_wall = time.time()
-        futures = self._submit_member_listings(path, background)
+        futures, ticket = self._submit_member_listings(path, ticket, background)
         deadline = started_at + self.refresh_member_timeout if background else None
 
         try:
@@ -1543,7 +1581,7 @@ class NamespaceService:
         return entries
 
     def _publish_listing(self, path, ticket, started_at, listed_wall, cache_names, outcomes,
-                         *, complete=True, verify_out=None):
+                         *, complete=True, verify_out=None, first=None):
         entries = set(cache_names)
         backend_attrs: Dict[str, Dict[str, dict]] = {}
         member_started_at: Dict[str, float] = {}
@@ -1630,6 +1668,9 @@ class NamespaceService:
             with self.listing_lock:
                 if (
                     self._listing_generation[path] == ticket.generation
+                    # Only the latest foreground scan owns publication.
+                    and (first is None or self._first_publications.get(path)
+                         == (ticket.generation, first))
                     and started_at >= self._listing_as_of.get(path, float("-inf"))
                     # A name split by size was split from sizes read before a
                     # change to it: the listing would show the conflict view
@@ -1656,7 +1697,11 @@ class NamespaceService:
                     self.dir_cache.pop(path, None)  # re-inserted: most recently used
                     self.dir_cache[path] = member_entries
                     self._listing_as_of[path] = started_at
-                    self.readdir_snapshot[path] = (started_at, ordered_entries)
+                    # A progressive member can finish after the scan's
+                    # entire serving window. Age the names from publication;
+                    # attribute evidence still records when they were read.
+                    snapshot_at = time.monotonic() if first is not None else started_at
+                    self.readdir_snapshot[path] = (snapshot_at, ordered_entries)
                     self._view_inputs[path] = (entries, member_entries, size_splits, listed_wall)
                     # Re-inserted, so it is the most recently used.
                     self.entry_attrs.pop(path, None)
@@ -1676,7 +1721,9 @@ class NamespaceService:
                 now = time.monotonic()
                 expired = [
                     dir_path for dir_path, listing in self.entry_attrs.items()
-                    if self.listing_state(listing.started_at, now) == "expired"
+                    if self.listing_state(
+                        self.readdir_snapshot.get(dir_path, (listing.started_at,))[0], now,
+                    ) == "expired"
                 ]
                 for dir_path in expired:
                     at = self.entry_attrs.pop(dir_path)[0]

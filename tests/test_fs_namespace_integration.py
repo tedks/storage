@@ -255,11 +255,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         original = self.backends["backend2"].listdir_attrs
 
         def hold_peer(path):
-            observed = original(path)
             entered.set()
             if not release.wait(5):
                 raise AssertionError("the replacement waited for the peer")
-            return observed
+            return original(path)
 
         with patch.object(self.backends["backend2"], "listdir_attrs", side_effect=hold_peer) as peer:
             try:
@@ -281,13 +280,97 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 release.set()
             self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
             self.assertEqual(peer.call_count, 1)
-            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "newer"})
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "newer", "recovered"})
             with namespace.listing_lock:
                 namespace.readdir_snapshot.pop("/")
             self.fs.readdir("/", 0)
             self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
             self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "recovered"})
             self.assertEqual(peer.call_count, 2)
+
+    def test_progressive_expired_read_shares_background_member(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.readdir_snapshot_ttl = 10
+        namespace.listing_max_stale = 20
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        blocked, release, peer_done = (threading.Event() for _ in range(3))
+        first = self.backends["backend1"]
+        second = self.backends["backend2"]
+        original = first.listdir_attrs
+        second_original = second.listdir_attrs
+
+        def hold(path):
+            blocked.set()
+            if not release.wait(5):
+                raise AssertionError("fixture did not release the background listing")
+            return original(path)
+
+        def available(path):
+            result = second_original(path)
+            peer_done.set()
+            return result
+
+        with patch.object(first, "listdir_attrs", side_effect=hold) as held, \
+             patch.object(second, "listdir_attrs", side_effect=available):
+            try:
+                with namespace.listing_lock:
+                    at, entries = namespace.readdir_snapshot["/"]
+                    namespace.readdir_snapshot["/"] = (at - 15, entries)
+                self.fs.readdir("/", 0)
+                self.assertTrue(blocked.wait(2))
+                self.assertTrue(peer_done.wait(2))
+                # Drain the second member's background executor before expiry.
+                namespace._listing_executor("backend2").submit(lambda: None).result(2)
+                (self.backend2_dir / "fresh").touch()
+                with namespace.listing_lock:
+                    namespace.readdir_snapshot["/"] = (at - 30, entries)
+                self.assertIn("fresh", self.fs.readdir("/", 0))
+                self.assertEqual(held.call_count, 1)
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(held.call_count, 1)
+
+    def test_progressive_late_member_publishes_across_expiry(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.readdir_snapshot_ttl = 10
+        namespace.listing_max_stale = 20
+        (self.backend1_dir / "old").touch()
+        blocked, release = threading.Event(), threading.Event()
+        peer = self.backends["backend2"]
+        original = peer.listdir_attrs
+        elapsed = 0
+
+        def hold(path):
+            blocked.set()
+            if not release.wait(5):
+                raise AssertionError("fixture did not release the late listing")
+            return original(path)
+
+        with patch("storage.namespace.time", wraps=time) as clock, \
+             patch.object(peer, "listdir_attrs", side_effect=hold) as held:
+            clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "old"})
+                self.assertTrue(blocked.wait(2))
+                (self.backend1_dir / "old").unlink()
+                (self.backend1_dir / "new").touch()
+                (self.backend2_dir / "late").touch()
+                elapsed = 30
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new"})
+                elapsed = 60
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(held.call_count, 1)
+            with namespace.listing_lock:
+                self.assertEqual(set(namespace.readdir_snapshot["/"][1]),
+                                 {".", "..", "new", "late"})
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new", "late"})
+            self.assertEqual(held.call_count, 1)
 
     def test_progressive_total_outage_serves_local_and_last_known_names(self):
         namespace = self.fs.namespace
