@@ -632,26 +632,19 @@ class TestCacheAbsentCandidacy(unittest.TestCase):
         self.assertEqual(self._absent("/populated"), 0)
         self.assertEqual(list(self.state_manager.iter_lru_paths()), ["/populated"])
 
-    def test_a_pass_clamps_future_access_times_and_reaches_those_rows(self):
-        future = time.time() + 3600.0
-        self._row("/ahead", last_access=future)
-        self._row("/now", last_access=time.time() - 1.0)
-        self.assertEqual(list(self.state_manager.iter_lru_paths()), ["/now", "/ahead"])
-        clamped = self.state_manager.get_file_metadata("/ahead").last_access
-        self.assertLess(clamped, future)
-        self.assertLessEqual(clamped, time.time())
+    def test_reopened_index_preserves_order_and_seeds_new_access_after_a_rewind(self):
+        self._row("/a", last_access=100.0)
+        self._row("/b", last_access=120.0)
+        db = self.state_manager.db_path
+        self.state_manager.close()
+        self.state_manager = StateManager(db)
 
-    def test_the_clamp_clears_a_mark_on_a_row_it_rewrites(self):
-        self._row("/ahead", last_access=time.time() + 3600.0)
-        self.state_manager.mark_cache_absent(["/ahead"])
-        self.assertEqual(list(self.state_manager.iter_lru_paths()), ["/ahead"])
-        self.assertEqual(self._absent("/ahead"), 0)
-
-    def test_the_clamp_uses_the_access_index(self):
-        plan = [tuple(row)[-1] for row in self.state_manager.conn.execute(
-            'EXPLAIN QUERY PLAN ' + StateManager._CLAMP_ACCESS_SQL, (1.0, 1.0),
-        )]
-        self.assertTrue(any("idx_last_access" in step for step in plan), plan)
+        sm = self.state_manager
+        with mock.patch("storage.state.time.time", return_value=50.0):
+            self.assertEqual(list(sm.iter_lru_candidates()), [("/a", 100.0), ("/b", 120.0)])
+            sm.update_access_time("/a")
+            self.assertEqual(list(sm.iter_lru_paths()), ["/b", "/a"])
+            self.assertGreater(sm.get_file_metadata("/a").last_access, 120.0)
 
     def test_rows_read_through_the_model_ignore_unknown_columns(self):
         self._row("/a")
@@ -676,47 +669,29 @@ class TestCacheAbsentCandidacy(unittest.TestCase):
             sm._flush_access_updates(force=True)
         self.assertEqual(visits, [f"/busy-{i}" for i in range(sm.WRITE_BATCH_SIZE)])
 
-    def test_a_backward_clock_step_mid_pass_cannot_keep_busy_rows_refilling_pages(self):
-        # After the first page the clock steps back below the bound but
-        # above the cursor, and readers keep stamping the busy rows at the
-        # current time, which lands them between the cursor and the bound.
+    def test_backward_clock_step_cannot_keep_busy_rows_refilling_pages(self):
         sm = self.state_manager
         sm.WRITE_BATCH_SIZE = 3
         busy = [f"/busy-{i}" for i in range(3)]
         for i, path in enumerate(busy):
             self._row(path, last_access=1.0 + i)
-        start = 1_000_000.0
-        # Ahead of the pass start, so clamped to it, then reached after the step.
-        self._row("/late", last_access=start + 100.0)
-        readings = []
+        self._row("/late", last_access=100.0)
 
-        def clock():
-            n = len(readings)
-            # The pass start and the first page read the true time; then
-            # the clock steps back below the bound, above the cursor.
-            now = start + 0.001 * n if n < 2 else 500.0 + 0.001 * n
-            if n >= 2:  # readers stamp the busy rows at the current time
-                sm.conn.executemany(
-                    'UPDATE files SET last_access = ? WHERE virtual_path = ?',
-                    [(now, path) for path in busy],
-                )
-                sm.conn.commit()
-            readings.append(now)
-            self.assertLess(len(readings), 100, "the pass did not end")
-            return now
+        with mock.patch("storage.state.time.time", return_value=110.0) as clock:
+            walk = sm.iter_lru_candidates()
+            self.assertEqual(next(walk), (busy[0], 1.0))
+            # After the first page is loaded, touch each busy path at a wall
+            # time below the pass bound but above the page cursor.
+            clock.return_value = 50.0
+            for path in busy:
+                sm.update_access_time(path)
+            sm._flush_access_updates(force=True)
 
-        visits = []
-        with mock.patch("storage.state.time.time", side_effect=clock):
-            for path in sm.iter_lru_paths():
-                visits.append(path)
-                self.assertLess(len(visits), 50, "the pass did not end")
-                clock()  # the busy files are read again while the pass runs
-        # The rewind meets the busy rows once more, on the tie at the new
-        # bound; after that their stamps are above it. Nothing else repeats.
-        self.assertEqual(visits[-1], "/late")
-        self.assertEqual(visits.count("/late"), 1)
-        for path in busy:
-            self.assertLessEqual(visits.count(path), 2)
+            for path, stamp in [(busy[1], 2.0), (busy[2], 3.0), ("/late", 100.0)]:
+                self.assertEqual(next(walk), (path, stamp))
+            self.assertIsNone(next(walk))  # eligible recency retry
+            with self.assertRaises(StopIteration):
+                next(walk)
 
     def test_marked_rows_leave_the_scan_and_the_model_ignores_the_column(self):
         self._row("/a")

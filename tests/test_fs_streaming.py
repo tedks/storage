@@ -1,5 +1,6 @@
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -3494,13 +3495,15 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(earlier.exists())
         self.assertEqual((self.cache_dir / "later.bin").read_bytes(), payload)
         row = self.fs.state_manager.get_file_metadata('/earlier.bin')
-        self.assertEqual(row.last_access, 10.0)
+        self.assertEqual(row.last_access, math.nextafter(10.0, math.inf))
 
     def test_read_between_finalize_snapshot_and_row_store_is_kept(self):
         # The finalizer snapshots session.last_access, then stores the row.
         # A read in between advances the session and queues an update; a
         # batch flush before the row exists matches nothing. The stored row
         # must still carry that read.
+        first_read = math.nextafter(10.0, math.inf)
+        latest_read = math.nextafter(first_read, math.inf)
         payload = b"g" * (384 * 1024)
         (self.backend_dir / "gap.bin").write_bytes(payload)
         self.backend.worker_gate = threading.Event()
@@ -3517,7 +3520,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         def read_in_the_gap(metadata, *args, **kwargs):
             if metadata.virtual_path == '/gap.bin' and not injected:
                 injected.append(metadata.last_access)
-                with patch("storage.fs.time.time", return_value=50.0):
+                with patch("storage.fs.time.time", return_value=5.0):
                     self.fs._mark_demand_access('/gap.bin', session)
                 self.fs.state_manager._flush_access_updates(force=True)
                 injected.append(self.fs.state_manager.get_file_metadata('/gap.bin'))
@@ -3528,7 +3531,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         replay_under_index_lock = []
 
         def record_replay(path, **kwargs):
-            if path == '/gap.bin' and kwargs.get("accessed_at") == 50.0 and len(injected) == 2:
+            if path == '/gap.bin' and kwargs.get("accessed_at") == latest_read and len(injected) == 2:
                 # The access batch takes its lock before the index lock.
                 replay_under_index_lock.append(state_manager.metadata_lock._is_owned())
             return real_update(path, **kwargs)
@@ -3541,10 +3544,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         self.assertTrue(session.finalized)
         # The snapshot predates the read, and the flush found no row.
-        self.assertEqual(injected, [10.0, None])
+        self.assertEqual(injected, [first_read, None])
         self.assertEqual(replay_under_index_lock, [False])
         self.fs.state_manager._flush_access_updates(force=True)
-        self.assertEqual(self.fs.state_manager.get_file_metadata('/gap.bin').last_access, 50.0)
+        self.assertEqual(self.fs.state_manager.get_file_metadata('/gap.bin').last_access, latest_read)
 
     def test_finalized_stream_stays_pinned_and_its_open_handle_can_heat_it(self):
         payload = b"a" * (32 * 1024)

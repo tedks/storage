@@ -10,6 +10,7 @@ This module manages the state of all files in the Storage filesystem, including:
 """
 
 import errno
+import math
 import os
 import threading
 import sqlite3
@@ -61,11 +62,9 @@ class StateManager:
     # dirty_generation: when the stored generation is newer than the one in
     # the incoming row, a write() landed after that row was read, and those
     # columns keep the stored values. Policy columns take the new values;
-    # an older access timestamp never replaces a newer one. A timestamp
-    # taken ahead of the clock (a forward jump that is later corrected)
-    # would stick under MAX; each eviction pass clamps such timestamps to
-    # its start time (iter_lru_paths), so they cannot keep a file out of
-    # eviction. Parameters are a _metadata_row tuple.
+    # an older access stamp never replaces a newer one. Access capture
+    # advances past persisted stamps even when wall time is earlier.
+    # Parameters are a _metadata_row tuple.
     _UPSERT_FILES_SQL = '''
         INSERT INTO files
         (virtual_path, size, checksum, last_access, last_modified,
@@ -98,10 +97,15 @@ class StateManager:
         self.conn.row_factory = sqlite3.Row
         self._db_lock = threading.RLock()
         self._access_lock = threading.RLock()
+        self._access_clock_lock = threading.Lock()  # Leaf lock, including under metadata_lock.
         self._pending_access_updates: Dict[str, float] = {}
         self._last_access_flush_mono = time.monotonic()
         self._configure_connection()
         self._init_db()
+        # The existing last_access index supplies the largest persisted stamp
+        # without a table scan, including indexes written by older versions.
+        latest = self.conn.execute('SELECT MAX(last_access) FROM files').fetchone()[0]
+        self._access_high_water = 0.0 if latest is None else latest
         # member_checksums has its own connection and lock: callers hold
         # StorageFS._checksum_lock across these statements, and readdir
         # takes that lock, so they must not wait behind the index lock
@@ -584,8 +588,8 @@ class StateManager:
             int(location.is_cached)
         ))
 
-    @staticmethod
-    def _metadata_row(metadata: FileMetadata) -> tuple:
+    def _metadata_row(self, metadata: FileMetadata) -> tuple:
+        self._observe_access_stamp(metadata.last_access)
         return (
             metadata.virtual_path,
             metadata.size,
@@ -973,12 +977,28 @@ class StateManager:
                 return None
             offset += page
 
+    def _observe_access_stamp(self, stamp: float):
+        # Imported metadata and replayed stamps retain their original order.
+        # Only new accesses advance the clock past the observed high-water.
+        with self._access_clock_lock:
+            self._access_high_water = max(self._access_high_water, stamp)
+
+    def access_stamp(self) -> float:
+        """Capture a new access in index order, even at equal or earlier wall time."""
+        with self._access_clock_lock:
+            now = time.time()
+            self._access_high_water = max(now, math.nextafter(self._access_high_water, math.inf))
+            return self._access_high_water
+
     def update_access_time(self, virtual_path: str, *, accessed_at: Optional[float] = None):
-        """Coalesce demand accesses by path until the next batch write."""
-        now = time.time() if accessed_at is None else accessed_at
+        """Batch a demand access; an explicit stamp was captured earlier."""
+        if accessed_at is None:
+            accessed_at = self.access_stamp()
+        else:
+            self._observe_access_stamp(accessed_at)
         with self._access_lock:
             self._pending_access_updates[virtual_path] = max(
-                self._pending_access_updates.get(virtual_path, now), now,
+                self._pending_access_updates.get(virtual_path, accessed_at), accessed_at,
             )
         self._flush_access_updates()
 
@@ -1030,14 +1050,6 @@ class StateManager:
             )
             self.conn.commit()
 
-    _CLAMP_ACCESS_SQL = 'UPDATE files SET last_access = ? WHERE last_access > ?'
-
-    def _clamp_future_access(self, now: float):
-        """Bring access timestamps later than `now` down to it (idx_last_access)."""
-        with self._db_lock:
-            self.conn.execute(self._CLAMP_ACCESS_SQL, (now, now))
-            self.conn.commit()
-
     _LRU_CANDIDATES_SQL = '''
         FROM files
         WHERE sync_status = ? AND recomputable = ?
@@ -1082,46 +1094,18 @@ class StateManager:
         candidates. Page past missing and pinned paths without loading the
         whole index.
 
-        A pass has an upper bound on last_access, first T0, taken after
-        the forced flush: a busy file read during the pass gets a newer
-        timestamp and would otherwise come back in a later page, again and
-        again while reads continue. A file read since the pass began is
-        recently used, so skipping it is right. Rows stamped above T0 (a
-        forward jump, or a backward step before the pass) are first
-        clamped to T0, so none is out of reach of the bound. The clamp
-        writes the rows it moves, so the trigger clears their cache_absent
-        marks, which costs one revisit.
-
-        Termination. Before each page query the clock is read again. If it
-        is below the bound (the clock stepped back), rows above it are
-        clamped down to it, the bound is lowered to it, and the cursor is
-        rewound to (bound, '') if it is past that, since the clamp can move
-        an unvisited row below the cursor. Between rewinds the cursor only
-        moves forward in (last_access, virtual_path) order, and a row comes
-        back only with a stamp in (cursor, bound]. A read stamped after a
-        page query is stamped at or above that query's clock reading, which
-        is at or above the bound, so it comes back only on an exact tie
-        (walked once, by path) or after a further backward step, and each
-        step lowers the bound once, at the next page. A read taken before a
-        query and flushed after it can come back once. So with the clock
-        running forward between steps, every page advances the cursor
-        through rows that cannot be refilled, and the pass ends. A row that
-        does come back is yielded again: one more stat and path try-lock,
-        which the caller handles like any other visit. Nothing is kept per
-        path, so a pass needs O(page) memory however many rows it walks
-        (the first pass after a mount starts can walk every row evicted
-        before, since startup clears the absence marks).
+        At the start of the pass, capture the access clock's high-water and
+        flush pending accesses. Newly stamped reads sort above the bound and
+        cannot keep refilling later pages, even if wall time goes backward.
+        The cursor advances in (last_access, virtual_path) order, keeping
+        memory bounded to a page. The caller rechecks recency after locking
+        the candidate and can retry once with a fresh bound.
         """
+        with self._access_clock_lock:
+            bound = self._access_high_water
         self._flush_access_updates(force=True)
-        bound = time.time()
-        self._clamp_future_access(bound)
         cursor: Tuple[float, str] = (float('-inf'), '')
         while True:
-            now = time.time()
-            if now < bound:
-                self._clamp_future_access(now)
-                bound = now
-                cursor = min(cursor, (bound, ''))
             with self._db_lock:
                 rows = self.conn.execute(self._LRU_PAGE_SQL, (
                     SyncStatus.CLEAN.value, int(recomputable), cursor[0], cursor[1],

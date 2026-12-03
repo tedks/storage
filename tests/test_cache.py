@@ -493,6 +493,51 @@ class TestEvictionSkipsStaleClean(unittest.TestCase):
                 patch.object(self.cache_manager, "path_guard", guard):
             yield visits
 
+    def _assert_eviction_after_backward_step(self, *, after_selection, flush):
+        hot = self._clean_cached("a-hot.txt", b"hot", last_access=100.0)
+        cold = self._clean_cached("b-cold.txt", b"cold", last_access=120.0)
+        state = self.state_manager
+        touched = []
+
+        def read_after_rewind():
+            with patch("storage.state.time.time", return_value=50.0):
+                self.cache_manager.mark_accessed("/a-hot.txt")
+            if flush:
+                state._flush_access_updates(force=True)
+            touched.append(True)
+            if not flush:
+                self.assertEqual(state.get_file_metadata("/a-hot.txt").last_access, 100.0)
+
+        @contextmanager
+        def guard(path):
+            if after_selection and path == "/a-hot.txt" and not touched:
+                read_after_rewind()
+            yield True
+
+        with patch.object(state, "WRITE_BATCH_SIZE", 1), \
+                patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")), \
+                patch.object(self.cache_manager, "path_guard", guard), \
+                patch("storage.state.time.time", return_value=150.0 if after_selection else 50.0):
+            if not after_selection:
+                read_after_rewind()
+            self.assertTrue(self.cache_manager.evict_lru_files(1))
+
+        self.assertEqual(touched, [True])
+        self.assertTrue(hot.exists())
+        self.assertFalse(cold.exists())
+
+    def test_eviction_rechecks_pending_access_after_a_backward_step(self):
+        self._assert_eviction_after_backward_step(after_selection=True, flush=False)
+
+    def test_eviction_rechecks_flushed_access_after_a_backward_step(self):
+        self._assert_eviction_after_backward_step(after_selection=True, flush=True)
+
+    def test_eviction_flushes_pending_access_before_ordering_after_a_backward_step(self):
+        self._assert_eviction_after_backward_step(after_selection=False, flush=False)
+
+    def test_eviction_orders_an_already_flushed_access_after_a_backward_step(self):
+        self._assert_eviction_after_backward_step(after_selection=False, flush=True)
+
     def test_eviction_retry_reclaims_the_only_eligible_copy(self):
         hot = self._clean_cached("hot.txt", b"hot")
         with self._touch_during_eviction("/hot.txt"):

@@ -2659,7 +2659,7 @@ class StorageFS(Operations):
                 virtual_path=resolved.canonical_path,
                 size=0,
                 checksum=None,
-                last_access=time.time(),
+                last_access=self.state_manager.access_stamp(),
                 last_modified=time.time(),
                 sync_status=SyncStatus.DIRTY,
                 replica_count=config.replica_count,
@@ -2681,7 +2681,7 @@ class StorageFS(Operations):
             raise FuseOSError(e.errno)
 
     def _mark_demand_access(self, canonical_path: str, session: Optional[PrefetchSession]):
-        accessed_at = time.time()
+        accessed_at = self.state_manager.access_stamp()
         if session is not None:
             with session.lock:
                 session.last_access = max(session.last_access, accessed_at)
@@ -3295,7 +3295,7 @@ class StorageFS(Operations):
                 virtual_path=link_path,
                 size=st.st_size,
                 checksum=None,
-                last_access=time.time(),
+                last_access=self.state_manager.access_stamp(),
                 last_modified=st.st_mtime,
                 sync_status=SyncStatus.DIRTY,
                 replica_count=config.replica_count,
