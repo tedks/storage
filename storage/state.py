@@ -100,6 +100,8 @@ class StateManager:
         self._access_clock_lock = threading.Lock()  # Leaf lock, including under metadata_lock.
         self._pending_access_updates: Dict[str, float] = {}
         self._last_access_flush_mono = time.monotonic()
+        # Rows changed by access-time flushes alone (content_change_count).
+        self._access_flush_changes = 0
         self._configure_connection()
         self._init_db()
         # The existing last_access index supplies the largest persisted stamp
@@ -131,6 +133,27 @@ class StateManager:
     def _commit_locked(self):
         """Commit the current transaction while the caller holds _db_lock."""
         self.conn.commit()
+
+    def change_count(self) -> int:
+        """Rows inserted, updated or deleted through the index connection so far.
+
+        Monotonic for the life of this StateManager (sqlite3 total_changes),
+        so an unchanged count means no row of files or file_locations moved
+        in between: no CLEAN transition, new row, rename or delete. The
+        member_checksums connection is not counted. A caller that cached an
+        answer derived from the index compares counts to know it still holds.
+        """
+        with self._db_lock:
+            return self.conn.total_changes
+
+    def content_change_count(self) -> int:
+        """change_count less the direct access-time updates.
+
+        An access flush that also clears a cache_absent mark still moves
+        the count, since that can change which rows are eligible.
+        """
+        with self._db_lock:
+            return self.conn.total_changes - self._access_flush_changes
 
     @property
     def metadata_lock(self) -> threading.RLock:
@@ -282,6 +305,11 @@ class StateManager:
                 UPDATE files SET cache_absent = 0 WHERE rowid = NEW.rowid;
             END
         ''')
+        self.conn.execute('''
+            CREATE INDEX IF NOT EXISTS idx_clean_cache_access
+            ON files(sync_status, last_access, virtual_path)
+            WHERE link_target IS NULL AND size > 0 AND cache_absent = 0
+        ''')
         self.conn.commit()
 
     def _flush_access_updates(self, force: bool = False):
@@ -301,11 +329,14 @@ class StateManager:
 
             rows = [(ts, path) for path, ts in self._pending_access_updates.items()]
             with self._db_lock:
-                self.conn.executemany(
+                updated = self.conn.executemany(
                     'UPDATE files SET last_access = MAX(last_access, ?) WHERE virtual_path = ?',
                     rows
-                )
+                ).rowcount
                 self.conn.commit()
+                # Count just the direct updates. The cache_absent trigger
+                # can also make a row eligible, which is a content change.
+                self._access_flush_changes += updated
             self._pending_access_updates.clear()
             self._last_access_flush_mono = now_mono
 
@@ -1015,13 +1046,19 @@ class StateManager:
         self._flush_access_updates()
 
     @contextmanager
+    def eviction_index_guard(self):
+        """Keep the rows and pending access marks stable across eviction."""
+        with self._access_lock, self._db_lock:
+            yield
+
+    @contextmanager
     def eviction_metadata(self, virtual_path: str) -> Iterator[Optional[Tuple[FileMetadata, float]]]:
         """Hold a candidate's row and effective access time stable during eviction.
 
         Take the locks in flush order so a demand mark is visible either in
         the pending batch or in the row, even if a flush just moved it.
         """
-        with self._access_lock, self._db_lock:
+        with self.eviction_index_guard():
             row = self.get_file_metadata(virtual_path)
             if row is None:
                 yield None
@@ -1079,19 +1116,22 @@ class StateManager:
         LIMIT 1
     '''
 
-    def iter_lru_paths(self, *, recomputable: bool = False) -> Iterator[str]:
+    def iter_lru_paths(self, *, recomputable: Optional[bool] = False) -> Iterator[str]:
         """Walk candidate paths in access order."""
         for candidate in self.iter_lru_candidates(recomputable=recomputable):
             if candidate is not None:
                 yield candidate[0]
 
     def iter_lru_candidates(
-        self, *, recomputable: bool = False,
+        self, *, recomputable: Optional[bool] = False, stop_on_reorder: bool = False,
     ) -> Iterator[Optional[Tuple[str, float]]]:
         """Walk CLEAN regular-file candidates as (path, selected access time).
 
         Yield None at exhaustion if the same index has a candidate past
         the bound. Its access may have advanced before we reached its page.
+        With stop_on_reorder, yield None after an intervening access flush.
+        An access stamped before the bound but published later can repeat
+        a candidate. The dry run retries instead of taking credit twice.
 
         The cache tree is authoritative for whether the bytes are present,
         so evicted rows are walked too, except rows whose file eviction
@@ -1117,18 +1157,29 @@ class StateManager:
             bound = self._access_high_water
         self._flush_access_updates(force=True)
         cursor: Tuple[float, str] = (float('-inf'), '')
+        kind = (int(recomputable),) if recomputable is not None else ()
+        page_sql = self._LRU_PAGE_SQL if kind else self._LRU_PAGE_SQL.replace(' AND recomputable = ?', '')
+        newer_sql = self._LRU_NEWER_SQL if kind else self._LRU_NEWER_SQL.replace(' AND recomputable = ?', '')
+        access_changes = None
         while True:
             with self._db_lock:
-                rows = self.conn.execute(self._LRU_PAGE_SQL, (
-                    SyncStatus.CLEAN.value, int(recomputable), cursor[0], cursor[1],
-                    bound, self.WRITE_BATCH_SIZE,
-                )).fetchall()
+                reordered = (stop_on_reorder and access_changes is not None
+                             and access_changes != self._access_flush_changes)
+                if not reordered:
+                    rows = self.conn.execute(page_sql, (
+                        SyncStatus.CLEAN.value, *kind, cursor[0], cursor[1],
+                        bound, self.WRITE_BATCH_SIZE,
+                    )).fetchall()
+                    access_changes = self._access_flush_changes
+            if reordered:
+                yield None
+                return
             for row in rows:
                 yield row['virtual_path'], row['last_access']
             if len(rows) < self.WRITE_BATCH_SIZE:
                 with self._db_lock:
-                    newer = self.conn.execute(self._LRU_NEWER_SQL, (
-                        SyncStatus.CLEAN.value, int(recomputable), bound,
+                    newer = self.conn.execute(newer_sql, (
+                        SyncStatus.CLEAN.value, *kind, bound,
                     )).fetchone()
                 if newer is not None:
                     yield None

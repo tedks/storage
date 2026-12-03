@@ -319,6 +319,7 @@ class StorageFS(Operations):
             bulk_cold_copies=bulk_cold_copies,
         )
         self.cache_manager.descriptor_guard = self._eviction_descriptor_guard
+        self.cache_manager.eviction_descriptors = self._eviction_descriptors
         # Before any worker, eviction or FUSE request (docs/member-rename-repairs.md).
         self.cache_manager.recover_views(list(backends))
         self.replication_manager = ReplicationManager(self.state_manager, backends)
@@ -592,6 +593,12 @@ class StorageFS(Operations):
         accesses, so the path stays pinned until release.
         """
         return self._descriptor_guard(virtual_path, include_prefetch=True)
+
+    @contextlib.contextmanager
+    def _eviction_descriptors(self):
+        """Keep all victims unpinned from batch revalidation through unlink."""
+        with self._fd_lock:
+            yield {entry.canonical_path for entry in self._fd_map.values()}
 
     def _has_open_descriptor(self, virtual_path: str) -> bool:
         """Whether any descriptor other than a prefetch session is open on the path."""
@@ -2002,20 +2009,17 @@ class StorageFS(Operations):
     def _record_streaming_stat(self, key: str, value: int = 1):
         self._streaming_manager._record_streaming_stat(key, value)
 
-    def _write_session_bytes(self, session: PrefetchSession, offset: int, data: bytes):
-        self._streaming_manager._write_session_bytes(session, offset, data)
+    def _write_session_bytes(self, session: PrefetchSession, offset: int, data: bytes) -> bool:
+        return self._streaming_manager._write_session_bytes(session, offset, data)
 
-    def _fetch_range_into_session(self, session: PrefetchSession, start: int, end: int, source: str) -> int:
+    def _fetch_range_into_session(self, session: PrefetchSession, start: int, end: int, source: str):
         return self._streaming_manager._fetch_range_into_session(session, start, end, source)
 
     def _ensure_streaming_range(self, session: PrefetchSession, start: int, end: int):
-        self._streaming_manager._ensure_streaming_range(session, start, end)
+        return self._streaming_manager._ensure_streaming_range(session, start, end)
 
     def _close_streaming_session_resources(self, session: PrefetchSession):
         self._streaming_manager._close_streaming_session_resources(session)
-
-    def _remove_prefetch_session(self, session: PrefetchSession):
-        self._streaming_manager._remove_prefetch_session(session)
 
     def _discard_unregistered_prefetch_session(self, session: PrefetchSession):
         self._streaming_manager._discard_unregistered_prefetch_session(session)
@@ -2242,6 +2246,9 @@ class StorageFS(Operations):
                         return True
                 except (BulkCapacityCancelled, BulkCapacityTimeout):
                     raise
+                except OSError as exc:
+                    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                        raise FuseOSError(exc.errno) from exc
                 except Exception:
                     pass
 
@@ -2268,17 +2275,24 @@ class StorageFS(Operations):
                     member_stat = backend.stat(canonical_path)
                 except Exception:
                     member_stat = None
-            # Download to cache
+            # Carry the post-copy confirmation into the baseline.
             confirmed: list = []
-            outcome = self._fetch_canonical_file(
-                resolved, backend, member_stat, confirmed, preserve_prefix=require_whole,
-            )
-            if outcome == CacheFetch.ALREADY_CACHED and self._is_unindexed_prefix(canonical_path, cache_path):
-                # A failed stream's prefix was installed before this copy
-                # (whose link then found it): once more, for the whole file.
+            try:
                 outcome = self._fetch_canonical_file(
-                    resolved, backend, member_stat, confirmed, preserve_prefix=True,
+                    resolved, backend, member_stat, confirmed, preserve_prefix=require_whole,
                 )
+                if (outcome == CacheFetch.ALREADY_CACHED
+                        and self._is_unindexed_prefix(canonical_path, cache_path)):
+                    # A failed stream's prefix won the link race. Retry once.
+                    outcome = self._fetch_canonical_file(
+                        resolved, backend, member_stat, confirmed, preserve_prefix=True,
+                    )
+            except FuseOSError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                    raise FuseOSError(exc.errno) from exc
+                raise
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
                 # and state rows belong to them.
@@ -2751,7 +2765,7 @@ class StorageFS(Operations):
 
         try:
             # Promotion uses the index lock to install the prefix.
-            with self.state_manager.metadata_lock:
+            with self.cache_manager.cache_size_change(cache_path), self.state_manager.metadata_lock:
                 self._refuse_prefix_write(resolved)
                 self._require_imported_write_permission(cache_path)
                 with open(cache_path, 'r+b') as f:
@@ -2760,7 +2774,6 @@ class StorageFS(Operations):
                     # A no-op truncate of a view changes no content.
                     if resized or not resolved.backend_name:
                         f.truncate(length)
-            self.cache_manager.mark_cache_size_dirty()
 
             # Mark as dirty
             if not resolved.backend_name:
@@ -2864,6 +2877,7 @@ class StorageFS(Operations):
                 self._require_imported_write_permission(cache_path)
 
         real_fd = -1
+        vfd = None
         try:
             if prefetch_session is not None:
                 # The session's own inode, whatever its path names now. Not
@@ -2877,37 +2891,46 @@ class StorageFS(Operations):
             # Hold _fd_lock across a by-name os.open AND _fd_map registration
             # so that _invalidate_file_cache (which also holds _fd_lock)
             # cannot unlink the cache file between os.open and registration.
-            # Couple prefix checks with descriptor acquisition against a
-            # promotion that won after the fetch or the first write check.
+            # Account for O_TRUNC before taking the index and descriptor locks.
+            allocation = (self.cache_manager.cache_size_change(cache_path) if flags & os.O_TRUNC
+                          else contextlib.nullcontext())
             check_prefix = not read_only or (require_whole and real_fd < 0)
             index_guard = self.state_manager.metadata_lock if check_prefix else contextlib.nullcontext()
-            with index_guard, self._fd_lock:
-                if real_fd < 0:
-                    if not read_only:
-                        self._refuse_prefix_write(resolved)
-                    elif require_whole and self._is_unindexed_prefix(resolved.canonical_path, cache_path):
-                        raise FuseOSError(errno.EAGAIN)
-                    real_fd = os.open(str(cache_path), flags)
+            accounting = (self.cache_manager.descriptor_accounting_lock if prefetch_session is None
+                          else contextlib.nullcontext())
+            with allocation, accounting:
+                with index_guard, self._fd_lock:
+                    if real_fd < 0:
+                        if not read_only:
+                            self._refuse_prefix_write(resolved)
+                        elif require_whole and self._is_unindexed_prefix(resolved.canonical_path, cache_path):
+                            raise FuseOSError(errno.EAGAIN)
+                        real_fd = os.open(str(cache_path), flags)
 
-                vfd = self._fd_counter
-                self._fd_counter += 1
-                entry = FDEntry(
-                    virtual_path=resolved.requested_path,
-                    cache_path=cache_path,
-                    real_fd=real_fd,
-                    flags=flags,
-                    backend_name=resolved.backend_name,
-                    canonical_path=resolved.canonical_path,
-                    prefetch_session=prefetch_session,
-                    view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
-                )
-                self._fd_map[vfd] = entry
+                    vfd = self._fd_counter
+                    self._fd_counter += 1
+                    entry = FDEntry(
+                        virtual_path=resolved.requested_path,
+                        cache_path=cache_path,
+                        real_fd=real_fd,
+                        flags=flags,
+                        backend_name=resolved.backend_name,
+                        canonical_path=resolved.canonical_path,
+                        prefetch_session=prefetch_session,
+                        view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
+                    )
+                    self._fd_map[vfd] = entry
+                if prefetch_session is None:
+                    self.cache_manager.track_cached_descriptor(real_fd)
         except BaseException as e:
             # Until the descriptor table holds them, the descriptor and the
             # session ref are this open's to give back, whatever was raised.
+            if vfd is not None:
+                with self._fd_lock:
+                    self._fd_map.pop(vfd, None)
             if real_fd >= 0:
                 try:
-                    os.close(real_fd)
+                    self.cache_manager.close_cached_descriptor(real_fd)
                 except OSError:
                     pass
             if prefetch_session is not None:
@@ -2944,21 +2967,29 @@ class StorageFS(Operations):
         cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
 
         try:
-            with self.state_manager.metadata_lock, self._fd_lock:
-                self._refuse_prefix_write(resolved)
-                real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-                vfd = self._fd_counter
-                self._fd_counter += 1
-                self._fd_map[vfd] = FDEntry(
-                    virtual_path=resolved.requested_path,
-                    cache_path=cache_path,
-                    real_fd=real_fd,
-                    flags=os.O_WRONLY,
-                    backend_name=resolved.backend_name,
-                    canonical_path=resolved.canonical_path,
-                    prefetch_session=None,
-                    view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
-                )
+            with self.cache_manager.cache_size_change(cache_path), self.cache_manager.descriptor_accounting_lock:
+                with self.state_manager.metadata_lock, self._fd_lock:
+                    self._refuse_prefix_write(resolved)
+                    real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                    vfd = self._fd_counter
+                    self._fd_counter += 1
+                    self._fd_map[vfd] = FDEntry(
+                        virtual_path=resolved.requested_path,
+                        cache_path=cache_path,
+                        real_fd=real_fd,
+                        flags=os.O_WRONLY,
+                        backend_name=resolved.backend_name,
+                        canonical_path=resolved.canonical_path,
+                        prefetch_session=None,
+                        view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
+                    )
+                try:
+                    self.cache_manager.track_cached_descriptor(real_fd)
+                except OSError:
+                    with self._fd_lock:
+                        self._fd_map.pop(vfd, None)
+                    os.close(real_fd)
+                    raise
             if resolved.backend_name:
                 # A create truncates or makes the view's copy: content to send.
                 self._mark_view_changed(cache_path, self._fd_map[vfd].view_ino)
@@ -3015,6 +3046,7 @@ class StorageFS(Operations):
             if entry is None:
                 raise FuseOSError(errno.EBADF)
 
+        transient = []
         session = entry.prefetch_session
         if session is not None:
             read_start = max(0, offset)
@@ -3023,7 +3055,7 @@ class StorageFS(Operations):
             if read_start >= read_end:
                 return b""
 
-            self._ensure_streaming_range(session, read_start, read_end)
+            transient = self._ensure_streaming_range(session, read_start, read_end)
 
         try:
             if hasattr(os, "pread"):
@@ -3031,6 +3063,18 @@ class StorageFS(Operations):
             else:
                 os.lseek(entry.real_fd, offset, os.SEEK_SET)
                 data = os.read(entry.real_fd, size)
+
+            if transient:
+                # Use the open descriptor for cached spans and overlay only
+                # bytes fetched directly for this request. Sparse holes
+                # alone never stand in for an uncached backend range.
+                merged = bytearray(data)
+                for start, chunk in transient:
+                    first = max(offset, start)
+                    end = min(offset + len(data), start + len(chunk))
+                    if first < end:
+                        merged[first - offset:end - offset] = chunk[first - start:end - start]
+                data = bytes(merged)
 
             if entry.backend_name is None:
                 self._mark_demand_access(entry)
@@ -3056,8 +3100,11 @@ class StorageFS(Operations):
         try:
             # Positional: a descriptor's offset is shared state, and
             # concurrent writes through one fh must not move each other's.
-            written = os.pwrite(entry.real_fd, data, offset)
-            self.cache_manager.mark_cache_size_dirty()
+            with self.cache_manager.cache_size_change(
+                fd=entry.real_fd, span=self._write_span(entry, offset, data),
+                growth=len(data),
+            ):
+                written = os.pwrite(entry.real_fd, data, offset)
 
             if entry.backend_name is None:
                 # Keep the write's row update and access mark at the same
@@ -3097,12 +3144,26 @@ class StorageFS(Operations):
                     # (an alias that survived, then moved out of the fence).
                     raise FuseOSError(errno.EBUSY)
                 try:
-                    written = os.pwrite(entry.real_fd, data, offset)
+                    with self.cache_manager.cache_size_change(
+                        fd=entry.real_fd, span=self._write_span(entry, offset, data),
+                        growth=len(data),
+                    ):
+                        written = os.pwrite(entry.real_fd, data, offset)
                 except OSError as e:
                     raise FuseOSError(e.errno)
                 self._mark_view_changed(entry.cache_path, entry.view_ino)
-                self.cache_manager.mark_cache_size_dirty()
                 return written
+
+    @staticmethod
+    def _write_span(entry: "FDEntry", offset: int, data: bytes):
+        """The byte span a pwrite through entry changes, for cache charging.
+
+        None (measure the whole file) for an O_APPEND descriptor: Linux
+        pwrite on one writes at end of file whatever offset it is given.
+        """
+        if entry.flags & os.O_APPEND:
+            return None
+        return (offset, offset + len(data))
 
     def release(self, path, fh):
         """Release (close) a file
@@ -3159,9 +3220,11 @@ class StorageFS(Operations):
                     pending = None
         view_write = pending is not None
         try:
-            os.close(entry.real_fd)
+            self.cache_manager.close_cached_descriptor(entry.real_fd)
         except OSError as exc:
             close_error = exc
+        # The copy may be an eviction victim now that this descriptor is gone.
+        self.cache_manager.note_evictable_change()
 
         if entry.prefetch_session is not None:
             self._release_prefetch_session(entry.prefetch_session)

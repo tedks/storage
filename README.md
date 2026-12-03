@@ -253,6 +253,23 @@ a 2 GiB file, a 1 MiB contiguous read opens a speculative window of up to
 4 MiB after that span, while a contiguous read of about 614.4 MiB
 (644,245,095 bytes) qualifies the file to keep downloading after close.
 
+The cache budget charges data blocks as the partial download writes them.
+An open or a sparse seek reserves space only when bytes arrive and need
+new blocks. When the next write cannot fit after reclaiming eligible
+copies, foreground reads can return the fetched bytes directly and
+preloading pauses.
+
+Block charging needs a cache filesystem whose `SEEK_DATA`/`SEEK_HOLE`
+report allocated extents exactly: ext4, xfs, btrfs and tmpfs do. A
+download's first grant checks the reported extents against the blocks the
+file has allocated; later grants charge the blocks the download itself
+has written, with no extent query. A filesystem that reports holes as
+data, such as one with only the generic `lseek`, fails that check, and so
+can OpenZFS while a file has changes not yet synced (with
+`zfs_dmu_offset_next_sync=0`). Downloads that fail it are served without
+being cached, and the mount logs one warning. OpenZFS is not a supported
+cache filesystem.
+
 Streaming read-ahead and retained fills share an adaptive pool. Workers
 start as chunks become runnable and retire after 30 idle seconds. By
 default the pool grows with demand up to each member's own limit: bulk
@@ -272,11 +289,11 @@ retained. The old mount settings `max_streaming_sessions` and
 load and warn that the settings are ignored. Two resources bound
 streaming instead:
 
-- Cache space. A cold streaming open is admitted against `cache_size`
-  for the file's full length, even while the partial is still sparse. If
-  the cache cannot make that much room, even after discarding unfinished
-  retained fills, the open fails with `ENOSPC`; it does not fall back to
-  a whole-file copy.
+- Cache space. A cold streaming open creates a sparse partial. Data
+  blocks count as they are written; cache pressure can pause read-ahead
+  and cause foreground reads to return transient member bytes. Retained
+  fills can occupy the budget until they finish or stop. A whole-file open
+  can return `ENOSPC` during that interval.
 - Descriptors. Each streaming file holds one descriptor on its partial
   while it fills, with or without readers, and each open handle holds
   another. At mount the soft `RLIMIT_NOFILE` is raised to the hard limit
@@ -322,8 +339,6 @@ A recomputable file whose members cannot be reached is recomputed. A selected me
 range support uses the whole-file cache path, as do write opens and opens
 with streaming disabled.
 
-Cache pressure discards unfinished retained fills, fewest bytes first,
-to admit a reader or a whole-file copy.
 When no worker can start, a readerless fill is discarded. A worker must
 confirm even a fully fetched file with its member before publishing it.
 
@@ -769,10 +784,9 @@ Configuration is hierarchical - child directories inherit from parents, with the
 7. Limits of a missed-rename repair: a file that was not cached when its rename was missed can be readable on that member only under the old name; every rename with a member target first writes an intent record, so one fails, with nothing changed, if the cache refuses it (full, no `user.*` xattrs, or a record over 1 MiB, far beyond two PATH_MAX paths, ENAMETOOLONG); a rename interrupted before it settles leaves its intent fencing every target member until resolved
 
 **Cache Management:**
-1. Track file access order for LRU. The index's access stamp keeps advancing through wall-clock corrections and is used only for ordering.
-2. Evict clean files when space needed
-3. Evict the least recently accessed non-recomputable files first. Reclaim recomputable files in the same access order by truncating them in place to preserve their xattrs.
-4. Never evict dirty (unsynced) files
+1. Track demand access order for LRU. The index's access stamp keeps advancing through wall-clock corrections and is used only for ordering.
+2. Reclaim clean, recoverable copies in access order as new data needs space
+3. Keep dirty, open, repair-pinned, and recompute-only files, and copies no member is recorded to hold, under cache pressure
 
 **Metadata and Recovery:**
 1. File/directory policy remains xattr-defined via `user.storage.config`

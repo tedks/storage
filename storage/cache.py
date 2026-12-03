@@ -5,6 +5,7 @@ Manages the local cache of files from remote backing filesystems.
 Files are cached on first access and evicted using LRU when space is needed.
 """
 
+import bisect
 import errno
 import logging
 import os
@@ -13,14 +14,14 @@ import secrets
 import time
 import threading
 from pathlib import Path
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
-from typing import Callable, ContextManager, Optional, List, Set, Tuple
+from typing import Callable, ContextManager, NamedTuple, Optional, List, Set, Tuple
 
 from .backends.base import Backend, bulk_request
 from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
 from .cache_metadata import (
-    PARTIAL_SUFFIX, PREFIX_XATTR, confirm_member_stat, copy_member_attributes, regular_file_stat,
+    PARTIAL_SUFFIX, PREFIX_XATTR, confirm_member_stat, copy_member_attributes, read_cache_metadata, regular_file_stat,
     write_cache_metadata,
 )
 from .member_repairs import VIEW_WRITE, MemberRepairs, is_at_or_under
@@ -72,14 +73,104 @@ def _remove_prefix_marker(path: Path):
             os.chmod(path, mode)
 
 
-class NewFileReservation:
-    """A new file's charge: its size, and the inode a scan must not count."""
+class _PartialCharge:
+    """The data blocks one streaming descriptor has written, as sorted,
+    disjoint, block-aligned [start, end) ranges, and their total.
 
-    __slots__ = ("size", "inode")
+    The ranges are what this cache wrote (plus the extents the inode had
+    when its first grant measured them), so each later grant knows which
+    of its blocks are new without asking the filesystem. Bounded by the
+    number of disjoint spans the session fetched. identity is the inode's
+    (st_dev, st_ino): while the descriptor is open, eviction leaves any
+    name for that inode alone (see CacheManager._held_identities).
 
-    def __init__(self, size: int, inode):
-        self.size = size
-        self.inode = inode  # (st_dev, st_ino)
+    bytes is the inode's only charge while the descriptor is open. A
+    direct change to the inode (a write, truncate or O_TRUNC through any
+    name or descriptor for it) replaces bytes with the inode's measured
+    data, read through this descriptor, and sets direct: the ranges then
+    no longer describe the inode, so no grant is made from them
+    (unreachable today: a session writes nothing more once its inode is
+    named). unmeasured marks a charge that could not even be bounded
+    after such a change; allocations are withheld while one stands.
+    """
+
+    __slots__ = ("ranges", "bytes", "identity", "direct", "unmeasured")
+
+    def __init__(self, ranges, identity):
+        self.identity = identity
+        self.direct = False
+        self.unmeasured = False
+        self.ranges = list(ranges)
+        self.bytes = sum(end - start for start, end in self.ranges)
+
+    def overlap(self, start: int, end: int) -> int:
+        ranges = self.ranges
+        i = bisect.bisect_left(ranges, (start, -1))
+        if i and ranges[i - 1][1] > start:
+            i -= 1
+        covered = 0
+        while i < len(ranges) and ranges[i][0] < end:
+            covered += min(end, ranges[i][1]) - max(start, ranges[i][0])
+            i += 1
+        return covered
+
+    def add(self, start: int, end: int) -> int:
+        """Record [start, end) as written; return the bytes it added."""
+        if start >= end:
+            return 0
+        added = end - start - self.overlap(start, end)
+        ranges = self.ranges
+        i = bisect.bisect_left(ranges, (start, -1))
+        if i and ranges[i - 1][1] >= start:
+            i -= 1
+        j = bisect.bisect_right(ranges, (end, float("inf")))
+        if i < j:
+            start = min(start, ranges[i][0])
+            end = max(end, ranges[j - 1][1])
+        ranges[i:j] = [(start, end)]
+        self.bytes += added
+        return added
+
+    def trim(self, end: int) -> int:
+        """Drop everything at or past end; return the bytes dropped."""
+        kept = [(s, min(e, end)) for s, e in self.ranges if s < end]
+        dropped = self.bytes - sum(e - s for s, e in kept)
+        self.ranges = kept
+        self.bytes -= dropped
+        return dropped
+
+
+class _InFlight:
+    """A direct change between its two measurements (cache_size_change).
+
+    before is its charge measurement (None: unknown, settles to a rescan),
+    whole_before its whole-inode extents when the allocation cap may bind,
+    epoch the scan epoch it measured in, and held whether a streaming
+    descriptor held its inode then. allowance bounds the charge it can add
+    before it settles; withhold means no bound is known, so admits wait.
+    identity is the inode it measured; scan_base what the latest rescan
+    counted for that inode, when it could (see _scan_total_cache_size).
+    """
+
+    __slots__ = ("before", "whole_before", "epoch", "held", "allowance", "withhold",
+                 "identity", "scan_base")
+
+    def __init__(self, before, whole_before, epoch, held, allowance, withhold, identity=None):
+        self.identity = identity
+        self.scan_base = None
+        self.before = before
+        self.whole_before = whole_before
+        self.epoch = epoch
+        self.held = held
+        self.allowance = allowance
+        self.withhold = withhold
+
+
+class _EvictionVictim(NamedTuple):
+    path: str
+    access: Optional[float]
+    identity: Tuple[int, int]
+    allocated_bytes: int
 
 
 class CacheFetch(Enum):
@@ -123,6 +214,7 @@ class CacheManager:
         # written through one after the stat would die with the inode.
         # None (no StorageFS attached: tests, CLI tools) means no descriptors.
         self.descriptor_guard: Optional[Callable[[str], ContextManager[bool]]] = None
+        self.eviction_descriptors: Optional[Callable[[], ContextManager[Set[str]]]] = None
         # Set by StorageFS: NamespaceService.forget_listed_attrs, which
         # StorageFS._invalidate_file_cache also calls. Called before a cached
         # file is evicted and when one is recorded dirty, so getattr never
@@ -138,53 +230,224 @@ class CacheManager:
         # path the evicting thread holds itself is not). None (no
         # StorageFS) means no contention.
         self.path_guard: Optional[Callable[[str], ContextManager[bool]]] = None
-        # Set by StreamingReadManager: frees cache space held by readerless
-        # streaming fills (sparse partials with no index row, so eviction
-        # cannot see them) for a whole-file fill whose eviction fell short.
-        # Takes a byte count; True means the caller should ask again.
-        # cache_file_result calls it without self._lock: it takes the
-        # streaming registry and session locks, and the streaming paths
-        # take self._lock inside those, never the other way.
-        # None (no streaming manager: tests, CLI tools) means nothing to free.
-        self.reclaim_space: Optional[Callable[[int], bool]] = None
         self.state_manager = state_manager
         self.bulk_cold_copies = bulk_cold_copies
         self.max_size_bytes = max_size_bytes
         self._lock = threading.RLock()
-        # Bytes promised to fetches in flight (cache_file): counted against
-        # max_size_bytes so concurrent fetches cannot each see the same free
-        # space. Under _lock.
-        self._reserved_bytes = 0
-        # Reservations for new files (reserve_new_file), each charging one
-        # inode; the scan skips that inode under any name, so each new file
-        # is charged once. Added and removed under _lock.
-        self._new_file_reservations: Set["NewFileReservation"] = set()
-        # Bumped by every rescan; a fetch that sees it move knows the scan
-        # may have counted its temp file (see _replace_into_cache).
-        self._scan_count = 0
-
-        # Ensure cache root exists
         self.cache_root.mkdir(parents=True, exist_ok=True)
+        filesystem = os.statvfs(self.cache_root)
+        self.block_size = filesystem.f_frsize or filesystem.f_bsize
+        # Keep whole-copy reservations separate from the normal tree scan.
+        # Streaming data is charged immediately, including an unlinked
+        # partial until its last session descriptor closes.
+        self._whole_file_temps: dict[Path, int] = {}
+        self._streaming_fds: dict[int, _PartialCharge] = {}
+        self._cached_streaming_descriptors: dict[int, _PartialCharge] = {}
+        # Serialize opening an ordinary handle with settling its session's
+        # charge. Allocation itself does not wait for this lock.
+        self.descriptor_accounting_lock = threading.Lock()
+        # Direct changes between their measurements: token -> _InFlight.
+        # Their allowances hold back admits until they settle
+        # (_admit_pending). Before the first scan, which reads it.
+        self._in_flight: dict = {}
         self._current_size_bytes = self._scan_total_cache_size()
+        # Notified whenever a direct change settles; set when an admit was
+        # refused only for pending allowances.
+        self._settled = threading.Condition(self._lock)
+        self._refused_for_allowance = False
         self._size_dirty = False
+        # The last eviction dry run that found too few victims: (epoch,
+        # index change count, monotonic time, bytes it could free). Until
+        # one of those moves, or SHORTFALL_TTL passes, a request for more
+        # than that fails without walking the index again (see
+        # _known_shortfall). Only a request it would fail anyway is refused.
+        self._shortfall: Optional[Tuple[int, int, float, int]] = None
+        # Direct changes in flight, by inode identity (or by path for a
+        # target that does not exist yet): [lock, users]. See
+        # cache_size_change. The mutex guards only the table.
+        self._inode_locks: dict = {}
+        self._inode_locks_mutex = threading.Lock()
+        # New blocks granted to streaming writes not yet settled.
+        self._stream_reserved = 0
+        # Moves at every tree rescan: a change that measured before a
+        # rescan settles to another rescan instead of adding its delta.
+        self._scan_epoch = 0
+        self._evictable_epoch = 0
+        self._grant_warning_logged = False
+
+    # How long a dry run's "too few victims" stands without any change the
+    # cache or the index can see (a path lock released, a member repair
+    # resolved). A stale answer only keeps a stream transient for this long.
+    SHORTFALL_TTL_SECONDS = 1.0
+
+    # How long a whole copy refused only because direct writes in flight
+    # hold back their allowances waits for them to settle before it
+    # reports ENOSPC (_admit_whole_copy). A stream does not wait: it
+    # serves transient bytes instead.
+    ALLOWANCE_WAIT_SECONDS = 1.0
+
+    def _round_up(self, size: int) -> int:
+        return (size + self.block_size - 1) // self.block_size * self.block_size
+
+    def _extent_ranges(self, fd: int, start: int, end: int) -> List[Tuple[int, int]]:
+        """Allocated data extents within a block-aligned interval, as
+        sorted, disjoint, block-aligned ranges (SEEK_DATA/SEEK_HOLE)."""
+        ranges = []
+        while start < end:
+            try:
+                data = os.lseek(fd, start, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:  # no data before EOF
+                    break
+                raise
+            start = data // self.block_size * self.block_size
+            if start >= end:
+                break
+            hole = os.lseek(fd, data, os.SEEK_HOLE)
+            next_block = min(end, self._round_up(hole))
+            if ranges and ranges[-1][1] == start:
+                ranges[-1] = (ranges[-1][0], next_block)
+            else:
+                ranges.append((start, next_block))
+            start = next_block
+        return ranges
+
+    def _data_bytes(self, fd: int, start: int, end: int) -> int:
+        """Count allocated data blocks intersecting a block-aligned interval."""
+        return sum(stop - begin for begin, stop in self._extent_ranges(fd, start, end))
+
+    def _path_data_bytes(self, path: Path, st: os.stat_result) -> int:
+        return self._path_measure(path, st)[0]
+
+    def _path_measure(self, path: Path, st: os.stat_result) -> Tuple[int, bool]:
+        """(_path_data_bytes, whether it is the exact measure: False for the
+        allocation fallback or a name that no longer holds the inode)."""
+        if st.st_size == 0 or st.st_blocks == 0:
+            return 0, True
+        rounded = self._round_up(st.st_size)
+        # No shortcut on st_blocks alone: it counts metadata (an external
+        # xattr block) as well as data, and a sparse inode charged by its
+        # data extents while streaming must be counted the same once it is
+        # a named file.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                    return 0, False
+                return min(self._data_bytes(fd, 0, rounded), opened.st_blocks * 512), True
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return 0, False
+            # Use allocated sectors when the file cannot be opened for an
+            # extent query or the filesystem does not support extent seeks.
+            return min(rounded, st.st_blocks * 512), False
+
+    def _held_identities(self):
+        """Inodes held by a streaming session or an ordinary successor.
+
+        Such an inode is charged through its descriptor until
+        close_streaming_fd, even once it has a name in the tree (an
+        installed fill, a promoted prefix): unlinking that name frees no
+        blocks while the descriptor is open, so eviction skips it, and a
+        direct change to it is charged to the descriptor (cache_size_change).
+        Caller holds the lock.
+        """
+        return {charge.identity for charge in self._streaming_fds.values()}
+
+    def _recharge_held(self, identity):
+        """Charge a held inode, after a direct change, what it now holds.
+
+        Absolute, not a delta: the descriptor's charge is the blocks the
+        download wrote, a different measure from a named file's, so adding
+        a change measured on the name could leave phantom bytes. The inode
+        is measured through the session's own descriptor, whatever name or
+        descriptor the change went through (a hard-link alias included),
+        and the total moves by the new charge minus the old. When the
+        extents cannot be read the charge rises to a bound (rounded size or
+        allocation, whichever is larger); when the descriptor cannot even
+        be stat'd it stays and is marked unmeasured, which withholds every
+        allocation until a measurement succeeds (_withheld).
+        Caller holds the lock.
+        """
+        for fd, charge in self._streaming_fds.items():
+            if charge.identity != identity:
+                continue
+            charge.direct = True
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                if not charge.unmeasured:
+                    # Once per transition, not per withheld grant.
+                    logger.warning(
+                        "Cache allocations are withheld: a streaming download's "
+                        "file changed and its descriptor cannot be measured (%s). "
+                        "Downloads are served uncached until it can.", exc.strerror)
+                charge.unmeasured = True
+                continue
+            if charge.unmeasured:
+                logger.info("Cache allocations resumed: the download's descriptor can be measured again.")
+            charge.unmeasured = False
+            try:
+                new = self._fd_data_bytes(fd, st)
+            except OSError:
+                new = max(charge.bytes, self._round_up(st.st_size), st.st_blocks * 512)
+            self._current_size_bytes = max(0, self._current_size_bytes + new - charge.bytes)
+            charge.bytes = new
+
+    def _withheld(self) -> bool:
+        """Whether a held inode's charge is still unknown after a direct
+        change; retried at every allocation. Caller holds the lock."""
+        stale = [charge.identity for charge in self._streaming_fds.values() if charge.unmeasured]
+        for identity in stale:
+            self._recharge_held(identity)
+        return any(charge.unmeasured for charge in self._streaming_fds.values())
 
     def _scan_total_cache_size(self) -> int:
-        """Calculate total size of cache in bytes by scanning the filesystem.
+        """Reconcile data blocks, counting named and held inodes only once.
 
-        Counts regular files only, by lstat: a symlink in the cache tree is
-        not a cached copy, and following it would charge its target's size
-        (anything on the host) against a cache that can never evict it.
-        """
-        total = 0
-        # Stable during the scan: the caller holds _lock.
-        reserved = {reservation.inode for reservation in self._new_file_reservations}
+        A held inode is counted at its descriptor's charge and recognized
+        by the identity recorded at its first grant, which cannot change
+        while the descriptor is open: the scan makes no call on a session
+        descriptor, so one that fails (see _recharge_held) cannot fail an
+        unrelated allocation.
+
+        An inode a keyed direct change has in flight (measured at entry,
+        one name, not held) is measured once like any other, and that one
+        measurement is both what the scan counts and the change's baseline
+        (scan_base): its settlement charges what it holds then minus that,
+        so the write is counted once whenever its bytes landed, and a scan
+        that overlaps writes does not make each of them rescan again."""
+        total = sum(charge.bytes for charge in self._streaming_fds.values())
+        seen = self._held_identities()
+        keyed = {}
+        for record in self._in_flight.values():
+            record.scan_base = None
+            if record.before is not None and not record.held and record.identity is not None:
+                keyed[record.identity] = record
         for root, dirs, files in os.walk(self.cache_root):
             for name in files:
-                st = regular_file_stat(Path(root) / name)
-                if st is not None and (st.st_dev, st.st_ino) in reserved:
+                path = Path(root) / name
+                if path in self._whole_file_temps:
                     continue
-                if st is not None:
-                    total += st.st_size
+                st = regular_file_stat(path)
+                if st is None:
+                    continue
+                identity = (st.st_dev, st.st_ino)
+                if identity in seen:
+                    continue
+                if st.st_nlink > 1:
+                    seen.add(identity)
+                record = keyed.get(identity)
+                if record is None:
+                    total += self._path_data_bytes(path, st)
+                    continue
+                measured, exact = self._path_measure(path, st)
+                total += measured
+                if exact and st.st_nlink == 1:
+                    record.scan_base = measured
         return total
 
     def _ensure_size_current_locked(self):
@@ -201,7 +464,7 @@ class CacheManager:
             except BaseException:
                 self._size_dirty = True
                 raise
-            self._scan_count += 1
+            self._scan_epoch += 1
 
     def recover_views(self, member_names: List[str]):
         """At mount start, before any worker, eviction or FUSE request: drop
@@ -337,10 +600,16 @@ class CacheManager:
         return st.st_size if st is not None else 0
 
     def get_total_cache_size(self) -> int:
-        """Calculate total size of cache in bytes"""
+        """Return materialized data bytes, including in-flight whole copies."""
         with self._lock:
             self._ensure_size_current_locked()
-            return self._current_size_bytes
+            return self._current_size_bytes + sum(
+                self._temp_data_bytes(path) for path in self._whole_file_temps
+            )
+
+    def _temp_data_bytes(self, path: Path) -> int:
+        st = regular_file_stat(path)
+        return self._path_data_bytes(path, st) if st is not None else 0
 
     def mark_cache_size_dirty(self):
         """Mark cache size accounting as stale after direct external file mutations.
@@ -355,16 +624,347 @@ class CacheManager:
         """
         self._size_dirty = True
 
-    def get_free_space_needed(self, required_bytes: int) -> int:
+    def note_evictable_change(self):
+        """Forget a remembered victim shortfall: a copy may be evictable now
+        (a descriptor closed, a copy was installed).
+
+        Takes no lock, so a release never waits behind an eviction pass. A
+        lost race between two notes still moves the epoch.
+        """
+        self._evictable_epoch += 1
+
+    def _direct_charge(self, path: Optional[Path], fd: Optional[int],
+                       span: Optional[Tuple[int, int]], st: Optional[os.stat_result]):
+        """(inode identity or None, data bytes, stat or None) for
+        cache_size_change, given the target's stat (None: the path names
+        no regular file), or None when the change cannot be charged
+        incrementally.
+
+        Only a regular file with exactly one name qualifies: the tree scan
+        counts such an inode once, at that name. A hard-linked or unlinked
+        inode, or a measurement error, makes the caller rescan instead.
+        (An inode a streaming descriptor holds never gets here; see
+        _recharge_held.) With a span only the data blocks it touches are
+        measured, and the stat is returned for _span_delta.
+        """
+        if st is None:
+            return (None, 0, None)
+        try:
+            if not stat_module.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return None
+            identity = (st.st_dev, st.st_ino)
+            if fd is None:
+                return identity, self._path_data_bytes(path, st), None
+            if span is None:
+                return identity, self._fd_data_bytes(fd, st), None
+            start = span[0] // self.block_size * self.block_size
+            return identity, self._data_bytes(fd, start, self._round_up(span[1])), st
+        except OSError:
+            return None
+
+    @staticmethod
+    def _target_stat(path: Optional[Path], fd: Optional[int]):
+        """(stat or None, whether the stat failed) for a change's target."""
+        try:
+            return (os.fstat(fd) if fd is not None else regular_file_stat(path)), False
+        except OSError:
+            return None, True
+
+    def _fd_data_bytes(self, fd: int, st: os.stat_result) -> int:
+        """What the tree scan charges a named inode (_path_data_bytes): its
+        data extents, at most its allocated blocks."""
+        return min(self._data_bytes(fd, 0, self._round_up(st.st_size)), st.st_blocks * 512)
+
+    def _span_delta(self, fd: int, before, after,
+                    whole_before: Optional[int] = None) -> Optional[int]:
+        """The change in a named inode's charge across a pwrite of a span,
+        from the span's data blocks measured before and after it.
+
+        The charge is min(data extents, allocated blocks). While the
+        rounded size is within the allocation on both sides, the extents
+        are below the cap, and the change is the span's. Otherwise (a
+        compressed or sparse inode with metadata blocks) the cap may bind,
+        and the whole inode is measured once, after: the extents outside
+        the span did not change (every write to a named cache inode runs
+        under the cache lock), so the extents before are those after minus
+        the span's growth. When the whole extents before are known
+        (measured at entry because the cap could bind then), those after
+        are derived from them instead, with no walk. None when the
+        measurement fails.
+        """
+        _, span_before, st_before = before
+        _, span_after, st_after = after
+        cap_before = st_before.st_blocks * 512
+        cap_after = st_after.st_blocks * 512
+        if (self._round_up(st_before.st_size) <= cap_before
+                and self._round_up(st_after.st_size) <= cap_after):
+            return span_after - span_before
+        if whole_before is not None:
+            whole_after = whole_before + span_after - span_before
+        else:
+            try:
+                whole_after = self._data_bytes(fd, 0, self._round_up(st_after.st_size))
+            except OSError:
+                return None
+            whole_before = max(0, whole_after - span_after + span_before)
+        return min(whole_after, cap_after) - min(whole_before, cap_before)
+
+    @contextmanager
+    def cache_size_change(self, path: Optional[Path] = None, *, fd: Optional[int] = None,
+                          span: Optional[Tuple[int, int]] = None,
+                          growth: Optional[int] = None):
+        """Serialize a direct write or truncate with grants, charging its blocks.
+
+        Give the cache file it changes: a path (a truncate, an O_TRUNC open,
+        a create) or an open descriptor, and for a pwrite the byte span
+        [start, end) it covers, or for an O_APPEND write (no span) the
+        bytes it writes as growth. The data blocks are measured before and
+        after the change under the cache lock and the difference charged,
+        so the next grant needs no rescan. The change itself runs without
+        the cache lock, so a slow write to one file does not stall grants
+        or writes to others: changes to one inode (through any name or
+        descriptor) are serialized by a per-inode lock instead, and
+        eviction skips an inode with a change in flight.
+
+        Until it settles, a change holds back admits by an allowance fixed
+        at entry, an upper bound on the charge it can add (_entry_allowance):
+        a direct write is never refused or made to evict, but no stream or
+        whole copy is admitted into blocks it may already have used.
+
+        The change settles to a rescan, never to a guessed delta, when a
+        rescan ran in between, when a streaming descriptor held its inode
+        at entry or at settlement but not both (a last close mid-change),
+        when a measurement failed, or when a path's name moved to another
+        inode. An inode a streaming descriptor holds at both ends is
+        charged only through that descriptor: recognized by a stat alone,
+        measured nowhere before the change, and recharged absolutely after
+        it (_recharge_held), never charged a second time for the name. A
+        change's own error propagates unchanged.
+        """
+        if path is None and fd is None:
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._size_dirty = True
+            return
+        st_key, _ = self._target_stat(path, fd)
+        key = (st_key.st_dev, st_key.st_ino) if st_key is not None else ("path", str(path))
+        with self._inode_lock(key):
+            with self._lock:
+                held = self._held_identities() if self._streaming_fds else set()
+                st_before, failed_before = self._target_stat(path, fd)
+                id_before = (st_before.st_dev, st_before.st_ino) if st_before is not None else None
+                if st_key is not None and id_before != key:
+                    failed_before = True  # the name moved to another inode: unknown
+                allowance, withhold, whole_before = self._entry_allowance(
+                    path, fd, span, growth, st_before, failed_before)
+                before = None
+                if id_before not in held and not failed_before:
+                    before = self._direct_charge(path, fd, span, st_before)
+                if before is not None and before[2] is not None:
+                    # A pwrite can add no data where its span already has
+                    # some: the span's data blocks were just measured.
+                    allowance = max(0, allowance - before[1])
+                token = object()
+                record = _InFlight(before, whole_before, self._scan_epoch, id_before in held,
+                                   allowance, withhold,
+                                   before[0] if before is not None else None)
+                self._in_flight[token] = record
+            try:
+                yield
+            finally:
+                with self._lock:
+                    del self._in_flight[token]
+                    self._settle_direct_change(path, fd, span, record, id_before, failed_before)
+                    self._settled.notify_all()
+
+    def _entry_allowance(self, path, fd, span, growth, st, failed):
+        """(allowance, withhold, whole extents or None) for a change about to
+        run; caller holds the lock and the inode's lock.
+
+        The charge is min(data extents, allocation), so a change adds at
+        most the data it writes plus any existing data the allocation cap
+        hides now: an overwrite that stops compressing lifts it. With the
+        rounded size within the allocation nothing is hidden and the bound
+        is the block-aligned span (less the data already in it, which the
+        caller subtracts once it has measured the span for a named inode;
+        unknown or held targets keep the whole span), an append's bytes
+        plus a block, or 0
+        for a path change (a truncate, O_TRUNC or create shrinks or extends
+        sparsely). When the cap may bind the inode's extents are measured
+        once (the settlement reuses them) and the hidden part added. A
+        failed stat or measurement, or a descriptor change with neither a
+        span nor growth, has no bound: withhold. A path that names nothing
+        yet (a create) adds nothing.
+        """
+        if failed:
+            return 0, True, None
+        if st is None:
+            return 0, False, None
+        if span is not None:
+            start = span[0] // self.block_size * self.block_size
+            allowance = self._round_up(span[1]) - start
+        elif growth is not None:
+            allowance = self._round_up(growth) + self.block_size
+        elif fd is not None:
+            return 0, True, None
+        else:
+            allowance = 0
+        allocated = st.st_blocks * 512
+        if self._round_up(st.st_size) <= allocated:
+            return allowance, False, None
+        try:
+            extents = self._whole_extents(path, fd, st)
+        except OSError:
+            return allowance, True, None
+        if extents is None:
+            return allowance, True, None
+        return allowance + max(0, extents - allocated), False, extents
+
+    def _whole_extents(self, path, fd, st) -> Optional[int]:
+        """The inode's data extents in bytes, through fd or by path (None if
+        the path no longer names that inode)."""
+        rounded = self._round_up(st.st_size)
+        if fd is not None:
+            return self._data_bytes(fd, 0, rounded)
+        opened_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            opened = os.fstat(opened_fd)
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                return None
+            return self._data_bytes(opened_fd, 0, rounded)
+        finally:
+            os.close(opened_fd)
+
+    def _admit_pending(self) -> Optional[int]:
+        """The allowances of every direct change in flight, summed, or None
+        when one has no bound. Caller holds the lock."""
+        total = 0
+        for record in self._in_flight.values():
+            if record.withhold:
+                return None
+            total += record.allowance
+        return total
+
+    @contextmanager
+    def _inode_lock(self, key):
+        """Serialize direct changes to one inode, never holding the cache lock.
+
+        Lock order: an inode lock, then the cache lock. Nothing holding the
+        cache lock waits for an inode lock; eviction only checks the table
+        (_inode_busy) and skips a busy inode.
+        """
+        with self._inode_locks_mutex:
+            entry = self._inode_locks.setdefault(key, [threading.RLock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._inode_locks_mutex:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._inode_locks[key]
+
+    def _inode_busy(self, identity) -> bool:
+        """Whether a direct change to the inode is in flight or waiting.
+
+        Caller holds the cache lock. A change that registers after this
+        check measures before it changes anything, under the cache lock, so
+        it measures after whatever the caller does now.
+        """
+        with self._inode_locks_mutex:
+            return identity in self._inode_locks
+
+    def _settle_direct_change(self, path, fd, span, record, id_before, failed_before):
+        """The second half of cache_size_change; never raises, so the
+        change's own error is the one the caller sees."""
+        st_after, failed_after = self._target_stat(path, fd)
+        id_after = (st_after.st_dev, st_after.st_ino) if st_after is not None else None
+        # Held-ness is decided now, from the live descriptors.
+        held = self._held_identities() if self._streaming_fds else set()
+        if failed_before and failed_after:
+            if held:
+                for identity in held:  # the target is unknown: any of them
+                    self._recharge_held(identity)
+            self._size_dirty = True
+            return
+        holders = {identity for identity in (id_before, id_after) if identity in held}
+        for identity in holders:
+            self._recharge_held(identity)
+        if record.held or holders:
+            if not (record.held and holders == {id_before} and id_before == id_after
+                    and not failed_before and not failed_after):
+                # Held at one end only (a last close mid-change), or the
+                # name moved: the tree total is left to a rescan, which
+                # counts held inodes at the charges set above.
+                self._size_dirty = True
+            return
+        before = record.before
+        if record.epoch != self._scan_epoch:
+            # A rescan counted this inode as far as the change had got. If
+            # it measured it (scan_base), charge the rest from there;
+            # otherwise leave the total to another rescan.
+            if record.scan_base is not None and not failed_after:
+                whole = self._whole_after(path, fd, st_after, record.identity)
+                if whole is not None:
+                    self._current_size_bytes = max(
+                        0, self._current_size_bytes + whole - record.scan_base)
+                    return
+            before = None
+        delta = None
+        if before is not None and not failed_after:
+            after = self._direct_charge(path, fd, span, st_after)
+            if (after is not None and after[0] is not None
+                    and (before[0] is None or before[0] == after[0])):
+                delta = after[1] - before[1]
+                if after[2] is not None and before[2] is not None:
+                    delta = self._span_delta(fd, before, after, record.whole_before)
+        if delta is None:
+            self._size_dirty = True
+        else:
+            self._current_size_bytes = max(0, self._current_size_bytes + delta)
+
+    def _whole_after(self, path, fd, st, identity) -> Optional[int]:
+        """The scan's measure of the changed inode now, or None when it is
+        not still that inode with one name or cannot be measured exactly."""
+        if (st is None or (st.st_dev, st.st_ino) != identity or st.st_nlink != 1
+                or not stat_module.S_ISREG(st.st_mode)):
+            return None
+        if fd is None:
+            measured, exact = self._path_measure(path, st)
+            return measured if exact else None
+        try:
+            return self._fd_data_bytes(fd, st)
+        except OSError:
+            return None
+
+    def get_free_space_needed(self, required_bytes: int, *,
+                              finishing: Optional[Tuple[Path, int]] = None) -> int:
         """
         Calculate how much space needs to be freed
+
+        An in-flight whole copy counts at least its reservation, or its
+        apparent allocation if larger. finishing, (temp path, data bytes),
+        counts a finished copy by the data bytes measured for it instead:
+        what the total charges it once installed.
 
         Returns:
             Bytes to free (0 if enough space available)
         """
         with self._lock:
             self._ensure_size_current_locked()
-            available = self.max_size_bytes - self._current_size_bytes - self._reserved_bytes
+            reserved = 0
+            for path, size in self._whole_file_temps.items():
+                if finishing is not None and path == finishing[0]:
+                    reserved += finishing[1]
+                    continue
+                st = regular_file_stat(path)
+                apparent_growth = min(self._round_up(st.st_size), st.st_blocks * 512) if st else 0
+                reserved += max(size, apparent_growth)
+            available = (self.max_size_bytes - self._current_size_bytes - reserved
+                         - self._stream_reserved)
 
         if available >= required_bytes:
             return 0
@@ -382,18 +982,39 @@ class CacheManager:
         """Reclaim CLEAN, recomputable cache entries in access order."""
         return self._evict_by_access(bytes_needed, recomputable=True)
 
-    def _evict_by_access(self, bytes_needed: int, *, recomputable: bool) -> bool:
+    def _evict_by_access(
+        self, bytes_needed: int, *, recomputable: Optional[bool], dry_run: bool = False,
+        count: bool = False, victims: Optional[List[_EvictionVictim]] = None,
+    ):
+        """Whether bytes_needed were freed (or, dry, could be); with count,
+        the bytes found instead, stopping once they reach bytes_needed.
+        A count that fell short and still needs a retry returns None."""
         if bytes_needed <= 0:
-            return True
+            return 0 if count else True
         with self._lock:
-            freed, deferred = self._evict_access_pass(bytes_needed, recomputable=recomputable)
+            freed, deferred = self._evict_access_pass(
+                bytes_needed, recomputable=recomputable, dry_run=dry_run, victims=victims,
+            )
             if deferred and freed < bytes_needed:
                 # Refresh the ordering once before giving up on this tier.
-                more_freed, _ = self._evict_access_pass(bytes_needed - freed, recomputable=recomputable)
+                # The dry run left its candidates in place, so start its
+                # measurement over instead of counting their blocks twice.
+                if dry_run:
+                    freed = 0
+                    if victims is not None:
+                        victims.clear()
+                more_freed, deferred = self._evict_access_pass(
+                    bytes_needed - freed, recomputable=recomputable, dry_run=dry_run, victims=victims,
+                )
                 freed += more_freed
+            if count:
+                return None if deferred and freed < bytes_needed else freed
             return freed >= bytes_needed
 
-    def _evict_access_pass(self, bytes_needed: int, *, recomputable: bool) -> Tuple[int, bool]:
+    def _evict_access_pass(
+        self, bytes_needed: int, *, recomputable: Optional[bool], dry_run: bool,
+        victims: Optional[List[_EvictionVictim]],
+    ) -> Tuple[int, bool]:
         """Return the bytes reclaimed and whether recency calls for a fresh pass."""
         freed = 0
         deferred = False
@@ -401,16 +1022,24 @@ class CacheManager:
         # after an upgrade finds every row ever evicted.
         absent: List[Tuple[str, Path]] = []
         try:
-            candidates = self.state_manager.iter_lru_candidates(recomputable=recomputable)
+            candidates = self.state_manager.iter_lru_candidates(
+                recomputable=recomputable, stop_on_reorder=dry_run,
+            )
             for candidate in candidates:
                 if candidate is None:
-                    # The index has a newer row that this walk never considered.
+                    # A row moved outside this walk, or continuing a dry
+                    # run could count a row that it already measured.
                     deferred = True
                     break
                 virtual_path, selected_access = candidate
                 cache_path = self.get_cache_path(virtual_path)
                 with self._path_guard(virtual_path) as free:
                     if not free:
+                        if victims is not None:
+                            # A busy older path may become eligible again
+                            # without changing any index or access stamp.
+                            deferred = True
+                            break
                         continue
                     if regular_file_stat(cache_path) is None:
                         absent.append((virtual_path, cache_path))
@@ -421,13 +1050,17 @@ class CacheManager:
                     try:
                         reclaimed = self._evict_if_still_clean(
                             virtual_path, cache_path, recomputable=recomputable,
-                            selected_access=selected_access,
+                            selected_access=selected_access, dry_run=dry_run, victims=victims,
                         )
                     except OSError as e:
                         print(f"Warning: Failed to evict {virtual_path}: {e}")
                         continue
                 if reclaimed is None:
                     deferred = True
+                    if victims is not None:
+                        # A newer stamp may still belong in this prefix.
+                        # Refresh its position before counting substitutes.
+                        break
                 else:
                     freed += reclaimed
                 if freed >= bytes_needed:
@@ -438,84 +1071,389 @@ class CacheManager:
         return freed, deferred
 
     def ensure_space(self, bytes_needed: int) -> bool:
-        """
-        Ensure enough cache space is available
-
-        Attempts eviction in this order:
-        1. LRU non-recomputable files
-        2. LRU recomputable files
-
-        Args:
-            bytes_needed: Amount of space needed in bytes
-
-        Returns:
-            True if space was made available, False if insufficient space
-        """
-        space_needed = self.get_free_space_needed(bytes_needed)
-
-        if space_needed <= 0:
-            return True  # Already have enough space
-
-        # Try evicting LRU files first
-        if self.evict_lru_files(space_needed):
+        """Free the minimum whole-file LRU victims for a cache allocation."""
+        if bytes_needed <= 0:
             return True
+        with self._lock:
+            if bytes_needed > self.max_size_bytes or self._withheld():
+                return False
+            pending = self._admit_pending() if self._in_flight else 0
+            if pending is None:
+                self._refused_for_allowance = True  # settles with the write
+                return False
+            if not pending:
+                return self._free_space(self.get_free_space_needed(bytes_needed))
+            return self._admit_beside_pending(
+                pending, lambda: self.get_free_space_needed(bytes_needed + pending),
+            )
 
-        # The first tier may have freed some of the space.
-        return self.evict_recomputable_files(self.get_free_space_needed(bytes_needed))
+    def _admit_beside_pending(
+        self, pending: int, needed_with_pending: Callable[[], int], *,
+        eviction_limit: Optional[int] = None,
+    ) -> bool:
+        """Admit an allocation while direct changes hold back `pending` bytes.
 
-    def hold_unlinked_bytes(self, size: int):
-        """Charge bytes of an unlinked file that descriptors still hold.
+        Measure total shortfall with `needed_with_pending`, subtract the
+        allowance to derive actual need, and cap that need at `eviction_limit`
+        for a whole copy's own excess. Caller holds the allocation lock.
 
-        A cache-path scan cannot see such a file (a replaced streaming
-        session's partial, kept by its readers), so it is charged like a
-        reservation until release_unlinked_bytes.
+        Victims are chosen for actual need alone, never for an allowance (bytes
+        a write may not have put on disk). The exact victims that eviction
+        would take for it (the dry run's prefix in access order) must also
+        cover the allowance: otherwise the allocation is refused with
+        nothing evicted, since evicting would only lose a recoverable copy
+        and refuse anyway, and the refusal is not remembered as a victim
+        shortfall (the allowance goes when the write settles). An
+        allocation that fits only without the allowance evicts nothing.
         """
-        with self._lock:
-            self._reserved_bytes += size
+        def needs():
+            cover = needed_with_pending()
+            needed = max(0, cover - pending)
+            if eviction_limit is not None:
+                needed = min(eviction_limit, needed)
+            return needed, cover
 
-    def release_unlinked_bytes(self, size: int):
-        with self._lock:
-            self._reserved_bytes -= size
+        # Derive both shortfalls from one measurement. Temp files can
+        # grow during a transfer, so recheck the live need before applying.
+        for _ in range(2):
+            needed, cover = needs()
+            if cover == 0:
+                return True
+            if needed == 0:
+                self._refused_for_allowance = True
+                return False
+            if self._known_shortfall(needed):
+                return False
+            stamp = self._eviction_stamp()
+            victims: List[_EvictionVictim] = []
+            freeable = self._measure_eviction(needed, victims)
+            if needs() != (needed, cover):
+                self._shortfall = None
+                continue
+            if freeable is None:
+                return False
+            if freeable < cover:
+                self._refused_for_allowance = True
+                return False
+            applied = self._apply_eviction_plan(victims, stamp, needed, needs)
+            if applied is None:
+                continue
+            if applied and needed_with_pending() > 0:
+                self._refused_for_allowance = True
+                return False
+            return applied
 
-    @contextmanager
-    def admit_streaming_partial(self, file_size: int):
-        """Charge the new sparse file's apparent size before another open can allocate.
+        # A whole copy may retry when the writer settles within its deadline.
+        self._refused_for_allowance = True
+        return False
 
-        Yields whether it fits. The caller creates the file inside the block
-        and, once it exists, charges it with reserve_new_file until it is at
-        its final name (see there).
+    _WINNER = "winner"
+
+    def _admit_whole_copy(self, admit, cache_path: Path):
+        """Run a whole copy's admit: True (admitted), False (refused), or
+        _WINNER. If it is refused only for pending allowances, wait for
+        direct changes to settle, at most ALLOWANCE_WAIT_SECONDS in all,
+        and try again. A copy has no transient fallback, and a write in
+        flight is normally brief; a stuck one costs the copy this bound,
+        then ENOSPC as before. Before each retry the cache path is checked
+        again: if anything was installed there while the copy waited, the
+        copy cannot win, so _WINNER is returned with nothing evicted or
+        admitted for it. Caller holds the lock (released while waiting)."""
+        deadline = time.monotonic() + self.ALLOWANCE_WAIT_SECONDS
+        while True:
+            self._refused_for_allowance = False
+            if admit():
+                return True
+            remaining = deadline - time.monotonic()
+            if not self._refused_for_allowance or remaining <= 0:
+                return False
+            self._settled.wait(remaining)
+            if os.path.lexists(cache_path):
+                return self._WINNER
+
+    def _free_space(self, needed: int) -> bool:
+        """Evict CLEAN copies in access order until `needed` bytes are freed.
+
+        A dry run first keeps useful copies when even every eligible victim
+        would leave the allocation over budget. It is best effort, not a
+        guarantee: opens, closes and index changes do not take the cache
+        lock, so the real pass can find fewer victims than the dry run did,
+        evict some copies, and still fail. A dry run that falls short is
+        remembered (see _known_shortfall), so a stream asking chunk after
+        chunk does not walk the whole index each time. Caller holds the lock.
         """
+        if needed <= 0:
+            return True
+        if self._known_shortfall(needed):
+            return False
+        if self._measure_eviction(needed) is None:
+            return False
+        return self._evict_by_access(needed, recomputable=None)
+
+    def _eviction_stamp(self) -> Tuple[int, int]:
+        return self._evictable_epoch, self.state_manager.content_change_count()
+
+    def _measure_eviction(
+        self, needed: int, victims: Optional[List[_EvictionVictim]] = None,
+    ) -> Optional[int]:
+        # A close or content change may have made a passed row eligible.
+        # Ordinary demand order alone does not invalidate an exhaustive walk.
+        epoch, changes = self._eviction_stamp()
+        freeable = (self._freeable_bytes(needed) if victims is None
+                    else self._freeable_bytes(needed, victims=victims))
+        self._shortfall = None
+        if freeable is None:
+            if victims is not None:
+                self._refused_for_allowance = True  # a whole copy can wait within its deadline
+            return None
+        if freeable < needed:
+            if changes == self.state_manager.content_change_count():
+                self._shortfall = (epoch, changes, time.monotonic(), freeable)
+            return None
+        return freeable
+
+    def _apply_eviction_plan(
+        self, victims: List[_EvictionVictim], stamp: Tuple[int, int],
+        needed: int, needs: Callable[[], Tuple[int, int]],
+    ) -> Optional[bool]:
+        """Revalidate the selected prefix as one batch before removing any inode."""
+        with ExitStack() as guards:
+            for victim in victims:
+                if not guards.enter_context(self._path_guard(victim.path)):
+                    return None
+            guards.enter_context(self.state_manager.eviction_index_guard())
+            if self.eviction_descriptors is not None:
+                pinned = guards.enter_context(self.eviction_descriptors())
+                if any(victim.path in pinned for victim in victims):
+                    return None
+            elif self.descriptor_guard is not None:
+                for victim in victims:
+                    if guards.enter_context(self.descriptor_guard(victim.path)):
+                        return None
+            if stamp != self._eviction_stamp():
+                return None
+            for victim in victims:
+                checked: List[_EvictionVictim] = []
+                try:
+                    self._evict_if_still_clean(
+                        victim.path, self.get_cache_path(victim.path), recomputable=None,
+                        dry_run=True, selected_access=victim.access, victims=checked,
+                        descriptors_guarded=True,
+                    )
+                except OSError:
+                    return None
+                if checked != [victim]:
+                    return None
+            live_needed, live_cover = needs()
+            if live_needed != needed:
+                return None
+            if sum(victim.allocated_bytes for victim in victims) < live_cover:
+                self._refused_for_allowance = True
+                return False
+            for victim in victims:
+                path = self.get_cache_path(victim.path)
+                try:
+                    self._unlink_eviction_victim(victim.path, path)
+                    self._record_eviction(victim.path, path, victim.allocated_bytes)
+                except OSError as exc:
+                    logger.warning("Failed to evict %s: %s", victim.path, exc)
+                    return False
+        return True
+
+    def _known_shortfall(self, needed: int) -> bool:
+        shortfall = self._shortfall
+        if shortfall is None:
+            return False
+        epoch, changes, at, freeable = shortfall
+        if (epoch != self._evictable_epoch
+                or changes != self.state_manager.content_change_count()
+                or time.monotonic() - at >= self.SHORTFALL_TTL_SECONDS):
+            self._shortfall = None
+            return False
+        return needed > freeable
+
+    def _freeable_bytes(
+        self, needed: int, *, victims: Optional[List[_EvictionVictim]] = None,
+    ) -> Optional[int]:
+        """Bytes an eviction pass could free, or None after an incomplete retry."""
+        return self._evict_by_access(needed, recomputable=None, dry_run=True, count=True, victims=victims)
+
+    def _grants_unavailable(self, reason: str) -> bool:
+        """Refuse a streaming grant the filesystem cannot measure; log it once."""
+        if not self._grant_warning_logged:
+            self._grant_warning_logged = True
+            logger.warning(
+                "Some streaming reads are not being cached in %s: %s. Those "
+                "reads are served from the member without keeping their bytes. "
+                "Use a cache filesystem with exact SEEK_DATA/SEEK_HOLE (ext4, "
+                "xfs, btrfs, tmpfs). Logged once.",
+                self.cache_root, reason,
+            )
+        return False
+
+    def write_streaming_chunk(self, fd: int, offset: int, data: bytes) -> bool:
+        """Keep a chunk when its new data blocks fit, else leave the inode alone.
+
+        The caller serializes writes on this sparse inode and keeps the
+        descriptor open across the call: it holds the session's io_lock
+        from reading session.io_fd to the end of the write, and the session
+        gives its descriptor up only by swapping session.io_fd to -1 under
+        that lock (_close_streaming_session_resources) before closing it,
+        so a close waits for a write in progress and no write starts on a
+        closed descriptor. It fetches the network bytes before entering. The grant is made under the cache lock and
+        its new blocks reserved there (_stream_reserved, counted by every
+        other allocation); the local write runs without the lock, so a slow
+        write to the partial stalls no write or grant for another file.
+        The settlement, under the lock again, charges the blocks the bytes
+        reached and releases the reservation, whether the write completed,
+        was short or failed.
+
+        The first grant on a descriptor measures the inode's extents once
+        (SEEK_DATA/SEEK_HOLE) and refuses, logging once, when they exceed
+        the blocks it has allocated (st_blocks): a filesystem that reports
+        holes as data cannot be charged. From then on the charge is the
+        blocks this descriptor has written (_PartialCharge), so a grant
+        costs a lookup in that range list, not an extent walk, and an
+        extent report that goes wrong later cannot hide a block the budget
+        has not paid for. On a filesystem that allocates less than it is
+        given (compression), that only overstates the charge.
+        """
+        if not data:
+            return True
+        start = offset // self.block_size * self.block_size
+        end = self._round_up(offset + len(data))
         with self._lock:
-            admitted = self.ensure_space(file_size)
+            st = os.fstat(fd)
+            if st.st_nlink == 0:
+                return False
+            charge = self._streaming_fds.get(fd)
+            if charge is None:
+                try:
+                    extents = self._extent_ranges(fd, 0, self._round_up(st.st_size))
+                except OSError as exc:
+                    if exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+                        return self._grants_unavailable(f"extent seeks failed ({exc.strerror})")
+                    raise
+                charge = _PartialCharge(extents, (st.st_dev, st.st_ino))
+                if charge.bytes > st.st_blocks * 512:
+                    return self._grants_unavailable("the filesystem reports sparse holes as data")
+                # The tree scan counted this inode at its path; from here it
+                # is counted through the descriptor, at the same bytes.
+                self._streaming_fds[fd] = charge
+            if charge.direct:
+                return False
+            self._ensure_size_current_locked()
+            required = end - start - charge.overlap(start, end)
+            if required and not self.ensure_space(required):
+                return False
+            self._stream_reserved += required
+        cursor = offset
+        try:
+            remaining = memoryview(data)
+            while remaining:
+                written = os.pwrite(fd, remaining, cursor)
+                if written <= 0:
+                    raise OSError(errno.EIO, "partial cache write made no progress")
+                remaining = remaining[written:]
+                cursor += written
+        finally:
+            # Only the blocks bytes reached; nothing here can raise and
+            # replace the write's own error.
+            with self._lock:
+                self._stream_reserved -= required
+                if cursor > offset:
+                    self._current_size_bytes += charge.add(start, self._round_up(cursor))
+        return True
+
+    def track_cached_descriptor(self, fd: int):
+        """Remember an ordinary open of an inode still charged to streaming.
+
+        Caller holds descriptor_accounting_lock across local open and this
+        registration. A visible streaming inode already has its charge.
+        Other sessions can add charges while we copy the table. Close and
+        transfer wait for registration.
+        """
+        if not self._streaming_fds:
+            return
+        st = os.fstat(fd)
+        identity = st.st_dev, st.st_ino
+        for charge in self._streaming_fds.copy().values():
+            if charge.identity == identity:
+                self._cached_streaming_descriptors[fd] = charge
+                break
+
+    def close_cached_descriptor(self, fd: int):
+        # Registration is complete before this descriptor is returned to a
+        # caller. The close itself is the only removal from this table.
+        if fd in self._cached_streaming_descriptors:
+            self.close_streaming_fd(fd)
+        else:
+            os.close(fd)
+
+    def close_streaming_fd(self, fd: int):
+        """Close a charged descriptor, transferring or settling its inode's charge.
+
+        The charge stays with the descriptor until it closes, which is after
+        every reader's: a FUSE reader of the partial holds a session
+        reference, StorageFS._release closes the reader's descriptor before
+        it drops that reference, and the session closes this descriptor only
+        once no references remain (or at unmount). Ordinary opens of the
+        same published inode can outlive the session. Transfer its one charge
+        to a remaining ordinary descriptor until the last one closes.
+
+        An unlinked inode's charge is released. A named one moves into tree
+        accounting: with one name, the charge becomes what the scan counts
+        for it; otherwise, or while a direct change to it is in flight
+        (whose settlement then rescans), the next allocation rescans. Either way a copy may
+        be evictable now, so a remembered shortfall is forgotten.
+        """
+        with self.descriptor_accounting_lock, self._lock:
+            self._cached_streaming_descriptors.pop(fd, None)
+            charge = self._streaming_fds.pop(fd, None)
             try:
-                yield admitted
-            finally:
-                if admitted:
+                if charge is None:
+                    return
+                successor = next((other for other, held in self._cached_streaming_descriptors.items()
+                                  if held is charge), None)
+                if successor is not None:
+                    self._streaming_fds[successor] = charge
+                    return
+                st = os.fstat(fd)
+                if st.st_nlink == 0:
+                    self._current_size_bytes = max(0, self._current_size_bytes - charge.bytes)
+                elif (st.st_nlink == 1 and not self._size_dirty
+                      and not self._inode_busy((st.st_dev, st.st_ino))):
+                    self._current_size_bytes = max(
+                        0, self._current_size_bytes + self._fd_data_bytes(fd, st) - charge.bytes)
+                else:
                     self._size_dirty = True
+            except OSError:
+                self._size_dirty = True
+            finally:
+                self.note_evictable_change()
+                os.close(fd)
 
-    def reserve_new_file(self, size: int, st: os.stat_result) -> "NewFileReservation":
-        """Charge a new file (st: its stat) as a reservation instead of by name.
+    def truncate_streaming_fd(self, fd: int, size: int):
+        """Keep accounting in step when a failed fill preserves only a prefix.
 
-        For a file renamed outside this lock (a streaming partial at
-        registration): a scan in between could see the old name, the new
-        one, or neither. While reserved, the scan skips the file's inode
-        under whatever name it finds it, so it is charged exactly once, by
-        the reservation. Another file at the rename target is a different
-        inode and stays charged until the rename replaces it.
-        release_new_file ends the reservation.
+        The caller holds the session's io_lock, keeping the descriptor live
+        and serializing writes to this partial. While ftruncate runs, a
+        cache scan still counts the held inode at its previous charge.
+        Settle that charge only after a successful truncate, without an
+        extent query that could fail before the caller sets the prefix marker.
         """
-        reservation = NewFileReservation(size, (st.st_dev, st.st_ino))
+        os.ftruncate(fd, size)
         with self._lock:
-            self._reserved_bytes += size
-            self._new_file_reservations.add(reservation)
-        return reservation
-
-    def release_new_file(self, reservation: "NewFileReservation"):
-        """End a reserve_new_file: the scan counts the file by name again."""
-        with self._lock:
-            self._new_file_reservations.discard(reservation)
-            self._reserved_bytes -= reservation.size
-            self._size_dirty = True
+            charge = self._streaming_fds.get(fd)
+            if charge is not None and charge.direct:
+                # The ranges no longer describe the inode: drop only what
+                # cannot be left, an upper bound.
+                dropped = max(0, charge.bytes - self._round_up(size))
+                charge.bytes -= dropped
+                self._current_size_bytes = max(0, self._current_size_bytes - dropped)
+            elif charge is not None:
+                self._current_size_bytes = max(
+                    0, self._current_size_bytes - charge.trim(self._round_up(size)))
 
     def cache_file(self, virtual_path: str, backend: Backend, source_virtual_path: str = None) -> bool:
         """Ensure a member file is cached, including when another fill won."""
@@ -544,6 +1482,11 @@ class CacheManager:
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
+
+        Raises:
+            OSError with ENOSPC or EDQUOT when the cache has no room for the
+            copy (its budget or the filesystem), and what the member probes
+            raise.
         """
         source_virtual_path = source_virtual_path or virtual_path
         # Member probes: no lock, and their errors propagate as before.
@@ -558,34 +1501,29 @@ class CacheManager:
         if file_size is None:
             file_size = backend.get_size(source_virtual_path)
 
-        for attempt in range(2):
-            with self._lock:
-                if self.ensure_space(file_size):
-                    self._reserved_bytes += file_size
-                    break
-            # Outside self._lock (see reclaim_space), and once: what it
-            # frees can be taken by another fill before the retry.
-            reclaim = self.reclaim_space
-            if attempt or reclaim is None or not reclaim(file_size):
-                print(f"Warning: Insufficient cache space for {virtual_path}")
-                return CacheFetch.FAILED
         try:
             installed = self.fetch_into_cache(
                 backend, source_virtual_path, self.get_cache_path(virtual_path), member_stat,
-                confirmed=confirmed,
+                expected_size=file_size, confirmed=confirmed,
             )
             return CacheFetch.INSTALLED if installed else CacheFetch.ALREADY_CACHED
         except (BulkCapacityCancelled, BulkCapacityTimeout):
             raise
+        except OSError as e:
+            if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                # No room in the cache is not a failed member: another
+                # member or a retry would only download the file again to
+                # hit the same limit. The open reports it as it is.
+                raise
+            print(f"Error caching {virtual_path} from {backend.name}: {e}")
+            return CacheFetch.FAILED
         except Exception as e:
             print(f"Error caching {virtual_path} from {backend.name}: {e}")
             return CacheFetch.FAILED
-        finally:
-            with self._lock:
-                self._reserved_bytes -= file_size
 
     def fetch_into_cache(self, backend: Backend, source_virtual_path: str, cache_path: Path,
-                         member_stat=None, *, confirmed: Optional[list] = None) -> bool:
+                         member_stat=None, *, expected_size: int = 0,
+                         confirmed: Optional[list] = None) -> bool:
         """Copy a member file to cache_path through a temp file beside it.
 
         The copy runs without the cache lock into a fresh name that ends in
@@ -596,7 +1534,11 @@ class CacheManager:
         replaced, and the existing inode keeps its bytes and xattrs. The
         link and the size accounting run under the lock. The cache
         filesystem must support hard links (it must support xattrs anyway).
-        No space is reserved here (cache_file does that).
+        The reservation covers this temp file until publication or cleanup.
+        Publication needs room only for data beyond the reservation (a
+        member file that grew during the copy): an unbudgeted local write
+        that took the cache over its limit meanwhile does not undo a copy
+        whose space was already promised to it.
 
         Returns True when this copy was installed, False when a file was
         already there and this copy was discarded. When installed, a given
@@ -608,11 +1550,26 @@ class CacheManager:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = cache_path.parent / f".{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
         with self._lock:
-            scans = self._scan_count
+            reserved = self._round_up(expected_size)
+            admitted = self._admit_whole_copy(lambda: self.ensure_space(reserved), cache_path)
+            if admitted == self._WINNER:
+                # Installed while this copy waited: nothing to download. A
+                # file there is the cached copy; anything else fails as the
+                # no-replace link below would.
+                if regular_file_stat(cache_path) is not None:
+                    return False
+                raise FileExistsError(errno.EEXIST, "cache path is not a regular file",
+                                      str(cache_path))
+            if not admitted:
+                raise OSError(errno.ENOSPC, "insufficient cache space")
+            self._whole_file_temps[temp_path] = reserved
         try:
             for attempt in range(2):
                 if attempt:
-                    temp_path.unlink(missing_ok=True)
+                    # Clearing apparent growth changes another admission's
+                    # underlying shortfall. Order it with eviction apply.
+                    with self._lock:
+                        temp_path.unlink(missing_ok=True)
                 with bulk_request() if self.bulk_cold_copies else nullcontext():
                     backend.copy_to_local(source_virtual_path, temp_path)
                 st = os.lstat(temp_path)
@@ -637,37 +1594,71 @@ class CacheManager:
             fd = os.open(temp_path, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 copy_member_attributes(fd, newest)
-                size = os.fstat(fd).st_size
             finally:
                 os.close(fd)
             with self._lock:
                 try:
-                    os.link(temp_path, cache_path)
-                except FileExistsError:
-                    if not (cache_path.is_file() and not cache_path.is_symlink()):
-                        raise
-                    return False
-                self._current_size_bytes += size
-            if agreed and newest is not None and confirmed is not None:
-                confirmed.append(newest)
-            return True
+                    size = self._temp_data_bytes(temp_path)
+                    # A copy that grew spends space only if it can still be
+                    # installed: something already at the path (another
+                    # fill, a writer) wins at the link below, and this copy
+                    # is discarded without evicting anything for it.
+                    # A winner found while waiting (_WINNER) also goes on to
+                    # the link, which keeps it and its semantics.
+                    if (size > reserved and not os.path.lexists(cache_path)
+                            and self._admit_whole_copy(lambda: self._fits_beyond_reservation(
+                                temp_path, size - reserved, size), cache_path) is False):
+                        raise OSError(errno.ENOSPC, "insufficient cache space")
+                    try:
+                        os.link(temp_path, cache_path)
+                    except FileExistsError:
+                        if regular_file_stat(cache_path) is None:
+                            raise
+                        return False
+                    self._current_size_bytes += size
+                    if agreed and newest is not None and confirmed is not None:
+                        confirmed.append(newest)
+                    self.note_evictable_change()
+                    return True
+                finally:
+                    self._drop_whole_temp(temp_path)
         except BaseException:
-            # Whatever the copy wrote may have been counted by a rescan,
-            # and a failure after the link leaves the sum unknown.
             with self._lock:
-                self._size_dirty = True
+                if temp_path in self._whole_file_temps:
+                    self._drop_whole_temp(temp_path)
             raise
+
+    def _fits_beyond_reservation(self, temp_path: Path, excess: int, size: int) -> bool:
+        """Make room for a finished copy's `excess` bytes past its reservation.
+
+        Caller holds the lock with the temp file still reserved, and the
+        shortfall counts the copy at `size`, its measured data bytes (what
+        the total will charge), not its allocation. Only the part of that
+        shortfall the excess accounts for is evicted for: what other writers
+        overspent is not this copy's to free.
+        """
+        if size > self.max_size_bytes or self._withheld():
+            return False
+        pending = self._admit_pending() if self._in_flight else 0
+        if pending is None:
+            self._refused_for_allowance = True  # settles with the write
+            return False
+        finishing = (temp_path, size)
+        if not pending:
+            return self._free_space(min(excess, self.get_free_space_needed(0, finishing=finishing)))
+        return self._admit_beside_pending(
+            pending, lambda: self.get_free_space_needed(pending, finishing=finishing),
+            eviction_limit=excess,
+        )
+
+    def _drop_whole_temp(self, path: Path):
+        """Release the temp reservation under the cache lock."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            self._size_dirty = True
         finally:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                with self._lock:
-                    self._size_dirty = True
-            with self._lock:
-                if self._scan_count != scans:
-                    # A rescan during the copy may have counted the temp
-                    # file as well as the linked copy.
-                    self._size_dirty = True
+            del self._whole_file_temps[path]
 
     def mark_accessed(self, virtual_path: str, *, accessed_at: Optional[float] = None):
         """Mark a file as accessed (update LRU)"""
@@ -699,14 +1690,20 @@ class CacheManager:
         return generation
 
     def _evict_if_still_clean(
-        self, virtual_path: str, cache_path: Path, *, recomputable: bool = False,
-        selected_access: Optional[float] = None,
+        self, virtual_path: str, cache_path: Path, *, recomputable: Optional[bool] = False,
+        dry_run: bool = False, selected_access: Optional[float] = None,
+        victims: Optional[List[_EvictionVictim]] = None, descriptors_guarded: bool = False,
     ) -> Optional[int]:
         """Reclaim cache bytes if the row is still CLEAN and describes the file.
 
-        Recheck under the index lock, which mark_file_dirty also takes.
-        Mark and keep a stale CLEAN file. Defer a candidate whose access time
-        advanced since selection and continue to colder rows.
+        Recheck after selection under the index lock, which mark_file_dirty
+        also takes. A stale CLEAN is marked and kept: a file is stale when
+        its live size or mtime differs from the stat in its row or in its
+        metadata xattr (CacheMetadataRecord.is_stale_for), whatever status
+        either records. A file whose xattr cannot be read or parsed is kept
+        unmarked: nothing vouches for it. One without the xattr (a mirror
+        that was never possible, such as on a read-only copy) has only its
+        row to go by.
         Hold descriptor_guard across the stat and the unlink or truncation
         so a descriptor cannot be registered in between. Forget listing
         attributes before changing the cache inode. Lock order is cache,
@@ -717,47 +1714,100 @@ class CacheManager:
             if candidate is None:
                 return 0
             row, last_access = candidate
-            if (row.sync_status != SyncStatus.CLEAN or row.link_target is not None
-                    or row.recomputable != recomputable or (recomputable and not row.recompute_cmd)):
+            if row.sync_status != SyncStatus.CLEAN or row.link_target is not None:
+                return 0
+            if recomputable is not None and row.recomputable != recomputable:
+                return 0
+            truncate = recomputable is True
+            if truncate and not row.recompute_cmd:
+                return 0
+            if recomputable is None and not any(
+                not location.is_cached for location in self.state_manager.get_file_locations(virtual_path)
+            ):
+                # Pressure eviction reclaims only a copy a member is recorded
+                # to hold, so the next open can fetch it again. A CLEAN row
+                # alone is not that evidence (a status published without a
+                # location, a rebuilt index), and the cache cannot recreate
+                # a recompute-only placeholder on demand yet.
                 return 0
             # A member that missed a rename may hold these bytes only under
             # the old name: the cached copy stays until the repair is resolved.
             if self.member_repairs.covers(virtual_path) or self.member_repairs.kept_inode(cache_path):
                 return 0
-            guard = self.descriptor_guard(virtual_path) if self.descriptor_guard else nullcontext(False)
+            guard = (self.descriptor_guard(virtual_path)
+                     if self.descriptor_guard and not descriptors_guarded else nullcontext(False))
             with guard as is_open:
                 if is_open:
                     return 0
                 st = regular_file_stat(cache_path)
                 if st is None:
                     return 0
+                identity = (st.st_dev, st.st_ino)
+                if identity in self._held_identities() or self._inode_busy(identity):
+                    # A streaming descriptor holds the inode (a readerless
+                    # fill installed before its session closed, which no
+                    # FUSE descriptor pins): unlinking the name would
+                    # reclaim nothing yet. close_streaming_fd notes the
+                    # change, so the next allocation can take it. Or a
+                    # direct change is in flight: it measured the inode
+                    # before and charges its delta after.
+                    return 0
                 stale = st.st_size != row.size or st.st_mtime != row.last_modified
+                if not stale:
+                    try:
+                        record = read_cache_metadata(cache_path)
+                    except (OSError, ValueError, TypeError, KeyError):
+                        return 0
+                    stale = record is not None and record.is_stale_for(st.st_size, st.st_mtime)
                 if not stale:
                     if st.st_size == 0:
                         return 0
+                    if st.st_nlink > 1 and not truncate:
+                        return 0  # unlinking one alias cannot reclaim its blocks
+                    if st.st_blocks == 0:
+                        return 0
                     if selected_access is not None and last_access > selected_access:
                         return None
-                    if self.forget_listed_attrs:
-                        self.forget_listed_attrs(virtual_path)
-                    if recomputable:
+                    freed = self._path_data_bytes(cache_path, st)
+                    if dry_run:
+                        if victims is not None and freed:
+                            victims.append(_EvictionVictim(virtual_path, selected_access, identity, freed))
+                        return freed
+                    if freed == 0:
+                        return 0
+                    if truncate:
+                        if self.forget_listed_attrs:
+                            self.forget_listed_attrs(virtual_path)
                         truncated = self._truncate_recomputable(cache_path, st)
                         if truncated is None:
                             return 0
                     else:
-                        cache_path.unlink()
+                        self._unlink_eviction_victim(virtual_path, cache_path)
             if stale:
-                self.mark_file_dirty(virtual_path, cache_path)
+                # Batch revalidation only rejects the plan. A normal scan
+                # publishes the verified dirty transition, even in a dry run.
+                if not descriptors_guarded:
+                    self.mark_file_dirty(virtual_path, cache_path)
                 return 0
-            self._current_size_bytes = max(0, self._current_size_bytes - st.st_size)
-            if recomputable:
+            if truncate:
+                self._current_size_bytes = max(0, self._current_size_bytes - freed)
                 row.size = 0
                 row.checksum = None
                 row.last_modified = truncated.st_mtime
                 self.store_file_metadata(row, cache_path=cache_path)
             else:
-                self.state_manager.remove_file_location(virtual_path, "cache")
-                self._note_cache_absent([(virtual_path, cache_path)])
-            return st.st_size
+                self._record_eviction(virtual_path, cache_path, freed)
+            return freed
+
+    def _unlink_eviction_victim(self, virtual_path: str, cache_path: Path):
+        if self.forget_listed_attrs:
+            self.forget_listed_attrs(virtual_path)
+        cache_path.unlink()
+
+    def _record_eviction(self, virtual_path: str, cache_path: Path, freed: int):
+        self._current_size_bytes = max(0, self._current_size_bytes - freed)
+        self.state_manager.remove_file_location(virtual_path, "cache")
+        self._note_cache_absent([(virtual_path, cache_path)])
 
     def _note_cache_absent(self, entries: List[Tuple[str, Path]]):
         """Drop paths with no cache file from later eviction scans until their rows are written.
@@ -905,16 +1955,12 @@ class CacheManager:
         """
         with self._lock:
             cache_path = self.get_cache_path(virtual_path)
-            existing_size = cache_path.stat().st_size if cache_path.exists() else 0
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 cache_path.touch(exist_ok=False)
             except FileExistsError:
-                # A stream may have promoted a prefix just now. Leave its
-                # stat intact until the caller can check under the index lock.
+                # Promotion may have installed a prefix. Keep its provenance stat.
                 pass
-            new_size = cache_path.stat().st_size if cache_path.exists() else 0
-            self._current_size_bytes += (new_size - existing_size)
 
             # Mark as accessed
             self.mark_accessed(virtual_path)
@@ -929,9 +1975,17 @@ class CacheManager:
                 try:
                     # A link is removed, not followed; it was never counted.
                     st = regular_file_stat(cache_path)
-                    file_size = st.st_size if st is not None else 0
+                    # An inode a streaming descriptor holds is charged
+                    # through it; close_streaming_fd refunds it.
+                    held = st is not None and (st.st_dev, st.st_ino) in self._held_identities()
+                    file_size = 0
+                    if st is not None and not held:
+                        file_size = self._path_data_bytes(cache_path, st)
                     cache_path.unlink()
-                    self._current_size_bytes = max(0, self._current_size_bytes - file_size)
+                    if st is not None and st.st_nlink > 1 and not held:
+                        self._size_dirty = True
+                    else:
+                        self._current_size_bytes = max(0, self._current_size_bytes - file_size)
                 except OSError as e:
                     self._size_dirty = True
                     print(f"Warning: Failed to delete cache file {virtual_path}: {e}")

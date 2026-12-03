@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -592,7 +593,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(session.io_fd, -1)
         self._assert_not_cached("unavailable-worker.bin")
 
-    def test_reader_reclaims_retained_space_without_touching_local_writes(self):
+    def test_small_read_keeps_an_unrelated_retained_fill_and_local_writes(self):
         self.fs.cache_manager.max_size_bytes = 512 * 1024
         self.backend.worker_gate = threading.Event()
         payload = os.urandom(384 * 1024)
@@ -613,13 +614,636 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self._session_for(fd)
         self.assertEqual(self.fs.read("/new-reader.bin", 4096, 0, fd), payload[:4096])
         self.fs.release("/new-reader.bin", fd)
-        self.assertTrue(retained.detached)
+        self.assertFalse(retained.detached)
         self.assertEqual((self.cache_dir / "dirty.bin").read_bytes(), b"local write")
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
 
         self.backend.worker_gate.set()
         self.assertTrue(retained.background_finished.wait(timeout=3))
         self.assertEqual(retained.io_fd, -1)
+        self.assertEqual((self.cache_dir / "retained.bin").read_bytes(), payload)
+
+    def test_full_cache_returns_mixed_cached_and_transient_ranges(self):
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        manager.max_size_bytes = 2 * block
+        payload = b"a" * block + b"b" * block + b"c" * block
+        (self.backend_dir / "mixed.bin").write_bytes(payload)
+        dirty = self.fs.create("/dirty.bin", 0o644)
+        self.fs.write("/dirty.bin", b"local bytes", 0, dirty)
+        try:
+            reader = self.fs.open("/mixed.bin", os.O_RDONLY)
+            session = self._session_for(reader)
+            try:
+                self.assertEqual(manager.get_total_cache_size(), block)
+                self.assertEqual(self.fs.read("/mixed.bin", block, 0, reader), payload[:block])
+                self.assertEqual(self.fs.read("/mixed.bin", 2 * block, 0, reader), payload[:2 * block])
+                self.assertEqual(self.fs.read("/mixed.bin", block, 2 * block, reader), payload[2 * block:])
+                with session.lock:
+                    self.assertEqual(session.available_ranges, [(0, block)])
+                    self.assertTrue(session.cache_full)
+                    self.assertFalse(session.prefetch_complete)
+                    # Speculation pauses while the cache is full, and only
+                    # because of it: bytes are still missing.
+                    self.assertTrue(session.read_ahead_started)
+                    next_fetch = self.fs._streaming_manager._next_background_fetch
+                    self.assertIsNone(next_fetch(session))
+                    session.cache_full = False
+                    self.assertIsNotNone(next_fetch(session))
+                    session.cache_full = True
+                self.assertEqual(manager.get_total_cache_size(), 2 * block)
+                self.assertEqual((self.cache_dir / "dirty.bin").read_bytes(), b"local bytes")
+            finally:
+                self.fs.release("/mixed.bin", reader)
+        finally:
+            self.fs.release("/dirty.bin", dirty)
+
+    def _fill_cache_but_one_block(self, name, blocks):
+        """A member file of `blocks` blocks and a dirty local block, with a
+        budget of three blocks: the dirty block and two of the file fit."""
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        manager.max_size_bytes = 3 * block
+        payload = bytes([65 + index for index in range(blocks) for _ in range(block)])
+        (self.backend_dir / name).write_bytes(payload)
+        dirty = self.fs.create("/dirty.bin", 0o644)
+        self.fs.write("/dirty.bin", b"local bytes", 0, dirty)
+        self.fs.release("/dirty.bin", dirty)
+        self.assertEqual(manager.get_total_cache_size(), block)
+        self.assertEqual(self.fs.state_manager.get_file_metadata("/dirty.bin").sync_status,
+                         SyncStatus.DIRTY)
+        return payload
+
+    def test_last_close_stops_a_qualified_fill_the_foreground_found_full(self):
+        """No background fetch in flight: the last close itself stops a
+        qualified fill that cannot be cached, releasing its partial and
+        charge, instead of retaining it with nothing left to run."""
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        payload = self._fill_cache_but_one_block("full.bin", 4)
+        streaming = self.fs._streaming_manager
+        with patch.object(streaming, "_next_background_fetch", return_value=None):
+            reader = self.fs.open("/full.bin", os.O_RDONLY)
+            session = self._session_for(reader)
+            self.assertEqual(self.fs.read("/full.bin", 2 * block, 0, reader), payload[:2 * block])
+            self.assertEqual(self.fs.read("/full.bin", block, 2 * block, reader),
+                             payload[2 * block:3 * block])
+            with session.lock:
+                self.assertTrue(session.readers_consumed)
+                self.assertTrue(session.cache_full)
+                self.assertEqual(session.in_flight_ranges, [])
+            self.assertEqual(manager.get_total_cache_size(), 3 * block)
+            self.fs.release("/full.bin", reader)
+        self.assertTrue(session.stop_requested)
+        self.assertTrue(session.detached)
+        self.assertTrue(session.background_finished.wait(timeout=3))
+        self.assertEqual(session.io_fd, -1)
+        self._assert_not_cached("full.bin")
+        self.assertEqual(manager.get_total_cache_size(), block)
+
+    def test_readerless_fill_stops_when_its_background_chunk_does_not_fit(self):
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        payload = self._fill_cache_but_one_block("retained.bin", 4)
+        self.backend.worker_gate = threading.Event()
+        reader = self.fs.open("/retained.bin", os.O_RDONLY)
+        session = self._session_for(reader)
+        self.assertEqual(self.fs.read("/retained.bin", 2 * block, 0, reader), payload[:2 * block])
+        self.assertTrue(self.backend.worker_in_read.wait(timeout=3))
+        self.fs.release("/retained.bin", reader)
+        with session.lock:
+            self.assertTrue(session.readers_consumed)
+            self.assertFalse(session.stop_requested)  # retained: a qualified fill
+        self.assertEqual(manager.get_total_cache_size(), 3 * block)
+
+        self.backend.worker_gate.set()
+        self.assertTrue(session.background_finished.wait(timeout=3))
+        self.assertTrue(session.stop_requested)
+        self.assertTrue(session.detached)
+        self.assertIsNone(session.error)
+        self.assertEqual(session.io_fd, -1)
+        self._assert_not_cached("retained.bin")
+        self.assertEqual(manager.get_total_cache_size(), block)
+
+    def test_write_open_reports_a_full_cache_as_enospc(self):
+        manager = self.fs.cache_manager
+        (self.backend_dir / "big.bin").write_bytes(b"b" * (4 * manager.block_size))
+        manager.max_size_bytes = 2 * manager.block_size
+        with patch.object(self.backend, "copy_to_local") as copy:
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.open("/big.bin", os.O_RDWR)
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        copy.assert_not_called()
+
+    def test_superseded_partial_stays_charged_until_its_last_reader_closes(self):
+        """R2-I1: a FUSE reader of a superseded session holds a ref, and its
+        release closes its own descriptor before dropping it, so the
+        session descriptor (and with it the charge) outlives every reader."""
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        payload = os.urandom(96 * 1024)
+        (self.backend_dir / "superseded.bin").write_bytes(payload)
+        held, at_finalize, go = self._hold_finalize()
+        with held:
+            vfd_a, session = self._stream_whole_file("superseded.bin", payload)
+            self.assertTrue(at_finalize.wait(timeout=5))
+            vfd_b = self.fs.open("/superseded.bin", os.O_RDONLY)
+            self.assertIs(self._session_for(vfd_b), session)
+            (self.cache_dir / "superseded.bin").write_bytes(b"winner")
+            manager.mark_cache_size_dirty()
+            go.set()
+            self.assertTrue(self._wait_for(lambda: session.finalized))
+        self.assertTrue(session.detached)
+        self.assertGreaterEqual(session.io_fd, 0)
+        self.assertEqual(os.fstat(session.io_fd).st_nlink, 0)
+        expected = len(payload) + block
+        manager.mark_cache_size_dirty()
+        self.assertEqual(manager.get_total_cache_size(), expected)
+        self.fs.release("/superseded.bin", vfd_a)
+        self.assertGreaterEqual(session.io_fd, 0)
+        self.assertEqual(manager.get_total_cache_size(), expected)
+        self.assertEqual(self.fs.read("/superseded.bin", 4096, 0, vfd_b), payload[:4096])
+        self.fs.release("/superseded.bin", vfd_b)
+        self.assertEqual(session.io_fd, -1)
+        self.assertEqual(manager.get_total_cache_size(), block)
+        self.assertEqual((self.cache_dir / "superseded.bin").read_bytes(), b"winner")
+
+    def test_writes_to_a_published_inode_its_reader_holds_are_charged_once(self):
+        """R4: a download is installed while its reader still has it open,
+        so its session descriptor holds the inode and carries its charge.
+        A writable descriptor on the installed name then grows, truncates
+        and O_TRUNCs that inode. Each change moves the descriptor's charge,
+        never a second charge for the name, so the total stays what a
+        rescan counts and no grant spends the same block twice."""
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        payload = os.urandom(64 * 1024)
+        (self.backend_dir / "grown.bin").write_bytes(payload)
+        cache.max_size_bytes = len(payload) + 2 * block
+        final = self.cache_dir / "grown.bin"
+
+        def assert_total(expected):
+            self.assertEqual(cache.get_total_cache_size(), expected)
+            cache.mark_cache_size_dirty()
+            self.assertEqual(cache.get_total_cache_size(), expected)
+
+        reader, session = self._stream_whole_file("grown.bin", payload)
+        self.assertTrue(self._wait_for(lambda: session.finalized))
+        self.assertGreaterEqual(session.io_fd, 0)  # the reader keeps it open
+        self.assertEqual(os.fstat(session.io_fd).st_ino, final.stat().st_ino)
+        assert_total(len(payload))
+
+        writer = self.fs.open("/grown.bin", os.O_RDWR)
+        try:
+            # Two new allocated blocks past the end.
+            self.assertEqual(self.fs.write("/grown.bin", b"g" * (2 * block), len(payload), writer),
+                             2 * block)
+            self.assertEqual(final.stat().st_size, len(payload) + 2 * block)
+            assert_total(len(payload) + 2 * block)
+            # The budget is spent: a competing grant gets nothing.
+            self.assertFalse(cache.ensure_space(block))
+            assert_total(len(payload) + 2 * block)
+
+            self.fs.truncate("/grown.bin", block)
+            assert_total(block)
+            truncating = self.fs.open("/grown.bin", os.O_WRONLY | os.O_TRUNC)
+            try:
+                assert_total(0)
+                self.assertEqual(self.fs.write("/grown.bin", b"t" * block, 0, truncating), block)
+                assert_total(block)
+            finally:
+                self.fs.release("/grown.bin", truncating)
+        finally:
+            self.fs.release("/grown.bin", writer)
+        self.assertGreaterEqual(session.io_fd, 0)
+        assert_total(block)
+
+        self.fs.release("/grown.bin", reader)
+        self.assertEqual(session.io_fd, -1)
+        assert_total(block)
+        # Exactly the rest of the budget is free, and no more.
+        self.assertTrue(cache.ensure_space(len(payload) + block))
+        self.assertFalse(cache.ensure_space(len(payload) + 2 * block))
+        self.assertEqual(final.read_bytes(), b"t" * block)
+        assert_total(block)
+
+    def test_unlinked_published_stream_is_charged_through_either_last_close(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+
+        for stream_closes_first in (True, False):
+            with self.subTest(stream_closes_first=stream_closes_first):
+                name = f"published-{stream_closes_first}.bin"
+                path = "/" + name
+                contender_name = f"contender-{stream_closes_first}.bin"
+                contender_path = "/" + contender_name
+                original, replacement, contender = (os.urandom(block) for _ in range(3))
+                (self.backend_dir / name).write_bytes(original)
+                (self.backend_dir / contender_name).write_bytes(contender)
+                stream, session = self._stream_whole_file(name, original)
+                self.assertTrue(session.background_finished.wait(timeout=5))
+                self.assertTrue((self.cache_dir / name).exists())
+                ordinary = self.fs.open(path, os.O_RDONLY)
+                entry = self.fs._fd_map[ordinary]
+                self.assertIsNone(entry.prefetch_session)
+                old = os.fstat(entry.real_fd)
+                self.fs.unlink(path)
+                self.assertEqual(os.fstat(entry.real_fd).st_nlink, 0)
+                first, last = (stream, ordinary) if stream_closes_first else (ordinary, stream)
+                self.fs.release(path, first)
+                self.assertEqual(self.fs.read(path, block, 0, last), original)
+                cache.mark_cache_size_dirty()
+                self.assertEqual(cache.get_total_cache_size(), block)
+
+                (self.backend_dir / name).write_bytes(replacement)
+                competing = self.fs.open(contender_path, os.O_RDONLY)
+                competing_session = self._session_for(competing)
+                new = self.fs.open(path, os.O_RDONLY)
+                new_session = self._session_for(new)
+                new_stat = os.fstat(new_session.io_fd)
+                self.assertNotEqual((new_stat.st_dev, new_stat.st_ino), (old.st_dev, old.st_ino))
+                self.assertEqual(self.fs.read(contender_path, block, 0, competing), contender)
+                self.assertEqual(self.fs.read(path, block, 0, new), replacement)
+                self.assertEqual(competing_session.available_ranges, [])
+                self.assertEqual(new_session.available_ranges, [])
+
+                self.fs.release(path, last)
+                self.assertEqual(cache.get_total_cache_size(), 0)
+                self.assertEqual(self.fs.read(contender_path, block, 0, competing), contender)
+                self.assertEqual(competing_session.available_ranges, [(0, block)])
+                self.assertEqual(cache.get_total_cache_size(), block)
+                self.assertEqual(self.fs.read(path, block, 0, new), replacement)
+                self.assertEqual(new_session.available_ranges, [])
+                self.fs.release(path, new)
+                self.fs.release(contender_path, competing)
+                self.assertTrue(competing_session.background_finished.wait(timeout=5))
+                if (self.cache_dir / contender_name).exists():
+                    self.fs.unlink(contender_path)
+                self.assertEqual(cache.get_total_cache_size(), 0)
+
+    def test_streaming_close_waits_for_a_published_reader_to_register_its_charge(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+        payload = os.urandom(block)
+        path = '/concurrent-ownership.bin'
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        stream, session = self._stream_whole_file(path[1:], payload)
+        self.assertTrue(session.background_finished.wait(timeout=5))
+        self.assertTrue((self.cache_dir / path[1:]).exists())
+        register = cache.track_cached_descriptor
+        close = cache.close_streaming_fd
+        registering, settling, resume = (threading.Event() for _ in range(3))
+
+        def held_registration(fd):
+            registering.set()
+            self.assertTrue(resume.wait(timeout=5))
+            register(fd)
+
+        def observe_close(fd):
+            settling.set()
+            close(fd)
+
+        with patch.object(cache, "track_cached_descriptor", side_effect=held_registration), \
+                patch.object(cache, "close_streaming_fd", side_effect=observe_close), \
+                ThreadPoolExecutor(max_workers=3) as calls:
+            opening = calls.submit(self.fs.open, path, os.O_RDONLY)
+            try:
+                self.assertTrue(registering.wait(timeout=5))
+                closing = calls.submit(self.fs.release, path, stream)
+                self.assertTrue(settling.wait(timeout=5))
+                # Settlement waits for registration, with no allocation
+                # lock held. An unrelated grant can still be evaluated.
+                self.assertFalse(calls.submit(cache.ensure_space, block).result(timeout=2))
+                with self.assertRaises(TimeoutError):
+                    closing.result(timeout=0.2)
+            finally:
+                resume.set()
+            ordinary = opening.result(timeout=5)
+            closing.result(timeout=5)
+
+        self.fs.unlink(path)
+        cache.mark_cache_size_dirty()
+        self.assertFalse(cache.ensure_space(block))
+        self.assertEqual(self.fs.read(path, block, 0, ordinary), payload)
+        self.fs.release(path, ordinary)
+        self.assertTrue(cache.ensure_space(block))
+        self.assertEqual(cache.get_total_cache_size(), 0)
+
+    def test_a_reader_gets_its_bytes_while_a_held_charge_is_unmeasurable(self):
+        """R6: an installed download's session descriptor (its reader still
+        attached) cannot be stat'd after a direct write changed the inode,
+        so allocations are withheld. With a rescan pending, another file's
+        streaming reader still gets its bytes, uncached, instead of the
+        held descriptor's EIO; once the descriptor is measurable the next
+        read caches again, and the writer's own outcome is untouched."""
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        held_payload = os.urandom(64 * 1024)
+        other_payload = os.urandom(64 * 1024)
+        (self.backend_dir / "held.bin").write_bytes(held_payload)
+        (self.backend_dir / "other.bin").write_bytes(other_payload)
+        held_reader, session = self._stream_whole_file("held.bin", held_payload)
+        self.assertTrue(self._wait_for(lambda: session.finalized))
+        session_fd = session.io_fd
+        self.assertGreaterEqual(session_fd, 0)
+        real_fstat = os.fstat
+
+        def fstat(target):
+            if target == session_fd:
+                raise OSError(errno.EIO, "fstat failed")
+            return real_fstat(target)
+
+        writer = self.fs.open("/held.bin", os.O_RDWR)
+        try:
+            with patch("os.fstat", side_effect=fstat):
+                self.assertEqual(self.fs.write("/held.bin", b"w" * block, len(held_payload), writer),
+                                 block)
+                self.assertTrue(cache._streaming_fds[session_fd].unmeasured)
+                cache.mark_cache_size_dirty()
+                other = self.fs.open("/other.bin", os.O_RDONLY)
+                other_session = self._session_for(other)
+                self.assertEqual(self.fs.read("/other.bin", 4096, 0, other), other_payload[:4096])
+                with other_session.lock:
+                    self.assertTrue(other_session.cache_full)
+                    self.assertEqual(other_session.available_ranges, [])
+                self.assertEqual(self.fs.read("/held.bin", 4096, 0, held_reader), held_payload[:4096])
+            self.assertEqual(self.fs.read("/other.bin", 4096, 4096, other), other_payload[4096:8192])
+            with other_session.lock:
+                self.assertNotEqual(other_session.available_ranges, [])
+            self.fs.release("/other.bin", other)
+        finally:
+            self.fs.release("/held.bin", writer)
+        self.fs.release("/held.bin", held_reader)
+        self.assertEqual((self.cache_dir / "held.bin").read_bytes(), held_payload + b"w" * block)
+        expected = cache.get_total_cache_size()
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), expected)
+
+    def test_readerless_publication_keeps_its_blocks_until_the_session_closes(self):
+        """R3-I2: a readerless fill installs its file (CLEAN, with a member
+        location) while its session descriptor still holds the inode, and
+        no FUSE descriptor pins the path. A grant at capacity in that
+        window, whether it reaches the index lock while finalize holds it or
+        runs after the rows are stored, frees nothing it cannot reclaim, and
+        the next grant after the last close does."""
+        cache = self.fs.cache_manager
+        streaming = self.fs._streaming_manager
+        block = cache.block_size
+        payload = os.urandom(64 * 1024)
+        (self.backend_dir / "published.bin").write_bytes(payload)
+        cache.max_size_bytes = len(payload)
+        final = self.cache_dir / "published.bin"
+
+        in_rows, rows_go = threading.Event(), threading.Event()
+        at_record, record_go = threading.Event(), threading.Event()
+        self.addCleanup(rows_go.set)
+        self.addCleanup(record_go.set)
+        real_locations = streaming._add_finalized_locations
+        real_on_finalized = streaming.on_finalized
+
+        def held_locations(session, metadata):
+            real_locations(session, metadata)
+            in_rows.set()
+            rows_go.wait(timeout=10.0)
+
+        def held_record(session):
+            at_record.set()
+            record_go.wait(timeout=10.0)
+            return real_on_finalized(session)
+
+        reached = threading.Event()
+        real_evict = cache._evict_if_still_clean
+
+        def reaching_evict(*args, **kwargs):
+            reached.set()
+            return real_evict(*args, **kwargs)
+
+        def competing_grant(results):
+            with patch.object(cache, "_evict_if_still_clean", side_effect=reaching_evict):
+                results.append(cache.ensure_space(block))
+
+        hold, at_finalize, go_tail = self._hold_finalize()
+        with hold, patch.object(streaming, "_add_finalized_locations", side_effect=held_locations), \
+                patch.object(streaming, "on_finalized", side_effect=held_record):
+            vfd = self.fs.open("/published.bin", os.O_RDONLY)
+            session = self._session_for(vfd)
+            self.assertEqual(self.fs.read("/published.bin", len(payload), 0, vfd), payload)
+            self.assertTrue(at_finalize.wait(timeout=3.0))
+            self.fs.release("/published.bin", vfd)
+            go_tail.set()
+
+            # Inside finalize's index-lock section: the grant takes the cache
+            # lock, then waits for the index lock finalize holds. Finalize
+            # takes no cache lock before it lets go, so both finish.
+            self.assertTrue(in_rows.wait(timeout=3.0))
+            first = []
+            grant = threading.Thread(target=competing_grant, args=(first,))
+            grant.start()
+            # Usually it is waiting there by now; the outcome does not
+            # depend on it.
+            reached.wait(timeout=1.0)
+            rows_go.set()
+            grant.join(timeout=5.0)
+            self.assertFalse(grant.is_alive(), "the grant and finalize deadlocked")
+            self.assertEqual(first, [False])
+
+            # After the rows and before the session descriptor closes.
+            self.assertTrue(at_record.wait(timeout=3.0))
+            self.assertGreaterEqual(session.io_fd, 0)
+            self.assertEqual(self.fs.state_manager.get_file_metadata("/published.bin").sync_status,
+                             SyncStatus.CLEAN)
+            self.assertFalse(cache.ensure_space(block))
+            self.assertEqual(final.read_bytes(), payload)
+            self.assertEqual(cache.get_total_cache_size(), len(payload))
+            cache.mark_cache_size_dirty()
+            self.assertEqual(cache.get_total_cache_size(), len(payload))
+            record_go.set()
+            self.assertTrue(session.background_finished.wait(timeout=5.0))
+        self.assertEqual(session.io_fd, -1)
+        self.assertEqual(cache.get_total_cache_size(), len(payload))
+        self.assertTrue(cache.ensure_space(block))
+        self.assertFalse(final.exists())
+        self.assertEqual(cache.get_total_cache_size(), 0)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), 0)
+
+    def test_a_blocked_local_write_does_not_stall_a_write_to_another_file(self):
+        """Lead delta: a direct write whose pwrite is stuck (slow disk,
+        page-cache pressure) must not hold the cache lock, so a write to a
+        different file completes with ample room and no eviction. Both are
+        then charged once."""
+        cache = self.fs.cache_manager
+        block = 4096  # a literal, so the same test runs against the base too
+        cache.get_total_cache_size()
+        fa = self.fs.create("/a.bin", 0o644)
+        fb = self.fs.create("/b.bin", 0o644)
+        with self.fs._fd_lock:
+            real_fd_a = self.fs._fd_map[fa].real_fd
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real_pwrite = os.pwrite
+
+        def pwrite(fd, data, offset):
+            if fd == real_fd_a:
+                entered.set()
+                release.wait(timeout=10.0)
+            return real_pwrite(fd, data, offset)
+
+        results = {}
+
+        def write(name, fh, byte):
+            results[name] = self.fs.write("/" + name, byte * (2 * block), 0, fh)
+
+        try:
+            with patch("os.pwrite", side_effect=pwrite), \
+                    patch.object(cache, "_evict_if_still_clean",
+                                 side_effect=AssertionError("evicted with ample room")):
+                writer_a = threading.Thread(target=write, args=("a.bin", fa, b"a"))
+                writer_a.start()
+                self.assertTrue(entered.wait(timeout=5.0))
+                writer_b = threading.Thread(target=write, args=("b.bin", fb, b"b"))
+                writer_b.start()
+                writer_b.join(timeout=3.0)
+                b_finished_while_a_blocked = not writer_b.is_alive()
+                release.set()
+                writer_a.join(timeout=5.0)
+                writer_b.join(timeout=5.0)
+            self.assertTrue(b_finished_while_a_blocked,
+                            "a write to b.bin waited for a stuck write to a.bin")
+            self.assertEqual(results, {"a.bin": 2 * block, "b.bin": 2 * block})
+        finally:
+            self.fs.release("/a.bin", fa)
+            self.fs.release("/b.bin", fb)
+        self.assertEqual((self.cache_dir / "a.bin").read_bytes(), b"a" * (2 * block))
+        self.assertEqual((self.cache_dir / "b.bin").read_bytes(), b"b" * (2 * block))
+        self.assertEqual(cache.get_total_cache_size(), 4 * block)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), 4 * block)
+
+    def test_a_stuck_stream_write_does_not_stall_a_write_to_another_file(self):
+        """Lead delta: a streaming chunk's local pwrite into its partial is
+        stuck; with ample room an ordinary write to a different file must
+        still complete (no eviction, no pressure scan)."""
+        cache = self.fs.cache_manager
+        block = 4096  # a literal, so the same test runs against the base too
+        payload = os.urandom(64 * 1024)
+        (self.backend_dir / "stream.bin").write_bytes(payload)
+        fb = self.fs.create("/b.bin", 0o644)
+        reader = self.fs.open("/stream.bin", os.O_RDONLY)
+        session = self._session_for(reader)
+        io_fd = session.io_fd
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real_pwrite = os.pwrite
+
+        def pwrite(fd, data, offset):
+            if fd == io_fd:
+                entered.set()
+                release.wait(timeout=10.0)
+            return real_pwrite(fd, data, offset)
+
+        read_result, write_result = [], []
+        try:
+            with patch("os.pwrite", side_effect=pwrite), \
+                    patch.object(cache, "_evict_if_still_clean",
+                                 side_effect=AssertionError("evicted with ample room")):
+                streaming = threading.Thread(
+                    target=lambda: read_result.append(self.fs.read("/stream.bin", 4096, 0, reader)))
+                streaming.start()
+                self.assertTrue(entered.wait(timeout=5.0))
+                writer = threading.Thread(
+                    target=lambda: write_result.append(
+                        self.fs.write("/b.bin", b"b" * (2 * block), 0, fb)))
+                writer.start()
+                writer.join(timeout=3.0)
+                b_finished_while_stream_stuck = not writer.is_alive()
+                release.set()
+                streaming.join(timeout=5.0)
+                writer.join(timeout=5.0)
+            self.assertTrue(b_finished_while_stream_stuck,
+                            "a write to b.bin waited for a stuck streaming write")
+            self.assertEqual(write_result, [2 * block])
+            self.assertEqual(read_result, [payload[:4096]])
+        finally:
+            self.fs.release("/b.bin", fb)
+            self.fs.release("/stream.bin", reader)
+        expected = cache.get_total_cache_size()
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), expected)
+
+    def test_a_refused_background_chunk_leaves_the_cursor_at_its_first_byte(self):
+        """Lead nit: the cursor used to step one byte past a refused
+        chunk, so the next unbounded chunk started unaligned and skipped
+        that byte until the wrap pass."""
+        streaming = self.fs._streaming_manager
+        payload = os.urandom(256 * 1024)
+        (self.backend_dir / "cursor.bin").write_bytes(payload)
+        reader = self.fs.open("/cursor.bin", os.O_RDONLY)
+        session = self._session_for(reader)
+        fetch = (64 * 1024, 96 * 1024)
+        try:
+            # No demand has started read-ahead. Model the pool turn's claim
+            # and range read, then make its real local store refuse the chunk.
+            with patch.object(streaming, "_next_background_fetch", return_value=(fetch, False)):
+                claimed, wrapped = streaming._claim_background_chunk(session)
+            try:
+                read = streaming._read_member_range(session, *claimed)
+                with patch.object(self.fs.cache_manager, "write_streaming_chunk", return_value=False):
+                    streaming._store_background_chunk(session, claimed, wrapped, read)
+            finally:
+                streaming._release_claim(session, claimed)
+            with session.lock:
+                self.assertEqual(session.background_cursor, fetch[0])
+                self.assertTrue(session.cache_full)
+                cursor_chunk, _ = streaming._unbounded_read_ahead_chunk(
+                    session, session.background_cursor, session.background_wrapped,
+                )
+            self.assertEqual(cursor_chunk % session.chunk_size, 0)
+        finally:
+            self.fs.release("/cursor.bin", reader)
+
+    def test_an_append_write_is_charged_where_it_lands(self):
+        """pwrite on an O_APPEND descriptor writes at end of file, not at
+        the offset given; the charge follows the bytes."""
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        fh = self.fs.create("/append.bin", 0o644)
+        self.fs.write("/append.bin", b"a" * block, 0, fh)
+        self.fs.release("/append.bin", fh)
+        manager.mark_cache_size_dirty()
+        self.assertEqual(manager.get_total_cache_size(), block)
+        with patch.object(manager, "_scan_total_cache_size",
+                          side_effect=AssertionError("unexpected full cache scan")):
+            fh = self.fs.open("/append.bin", os.O_WRONLY | os.O_APPEND)
+            try:
+                self.assertEqual(self.fs.write("/append.bin", b"b" * block, 0, fh), block)
+                self.assertEqual(manager.get_total_cache_size(), 2 * block)
+            finally:
+                self.fs.release("/append.bin", fh)
+        self.assertEqual((self.cache_dir / "append.bin").read_bytes(), b"a" * block + b"b" * block)
+        manager.mark_cache_size_dirty()
+        self.assertEqual(manager.get_total_cache_size(), 2 * block)
+
+    def test_local_writes_and_truncates_are_charged_without_a_rescan(self):
+        manager = self.fs.cache_manager
+        block = manager.block_size
+        manager.get_total_cache_size()
+        with patch.object(manager, "_scan_total_cache_size",
+                          side_effect=AssertionError("unexpected full cache scan")):
+            fh = self.fs.create("/local.bin", 0o644)
+            try:
+                self.fs.write("/local.bin", b"x" * (3 * block), 0, fh)
+                self.fs.write("/local.bin", b"y" * 10, block, fh)
+                self.fs.truncate("/local.bin", block + 1)
+                self.assertEqual(manager.get_total_cache_size(), 2 * block)
+            finally:
+                self.fs.release("/local.bin", fh)
+            reopened = self.fs.open("/local.bin", os.O_WRONLY | os.O_TRUNC)
+            self.fs.release("/local.bin", reopened)
+            self.assertEqual(manager.get_total_cache_size(), 0)
+        manager.mark_cache_size_dirty()
+        self.assertEqual(manager.get_total_cache_size(), 0)
 
     def _open_retained_fill(self, name, payload, read_bytes=128 * 1024):
         """Open, read enough to keep it after close, and close: a retained fill.
@@ -638,24 +1262,28 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(session.detached)
         return session
 
-    def test_whole_file_fill_reclaims_space_held_by_retained_fills(self):
-        self.fs.cache_manager.max_size_bytes = 512 * 1024
+    def test_whole_file_fill_can_retry_after_a_retained_fill_releases_blocks(self):
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = 512 * 1024
         self.backend.worker_gate = threading.Event()
         payload = os.urandom(384 * 1024)
         retained = self._open_retained_fill("retained.bin", payload)
-
-        written = os.urandom(384 * 1024)
+        written = os.urandom(448 * 1024)
         (self.backend_dir / "write-open.bin").write_bytes(written)
-        fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertTrue(retained.detached)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.assertEqual((self.cache_dir / "write-open.bin").read_bytes(), written)
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
 
+        with self.assertRaises(FuseOSError) as full:
+            self.fs.open("/write-open.bin", os.O_RDWR)
+        self.assertEqual(full.exception.errno, errno.ENOSPC)
+        self.assertFalse(retained.detached)
+
+        manager = self.fs._streaming_manager
+        self.assertEqual(manager.cancel_download_session(retained.session_id), "cancelled")
         self.backend.worker_gate.set()
         self.assertTrue(retained.background_finished.wait(timeout=3))
         self.assertEqual(retained.io_fd, -1)
+        fd = self.fs.open("/write-open.bin", os.O_RDWR)
+        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
+        self.fs.release("/write-open.bin", fd)
 
     def test_whole_file_fill_still_fails_when_retained_fills_cannot_cover_it(self):
         self.fs.cache_manager.max_size_bytes = 512 * 1024
@@ -784,37 +1412,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.release(path, fd)
             self.assertEqual(attempts, 2)
             self.assertEqual((self.cache_dir / "retry.bin").read_bytes(), payload)
-
-    @contextmanager
-    def _reclaim_measurements(self, on_measure):
-        """Call on_measure(deficit) after each deficit measurement space reclaim makes.
-
-        Patches the callees: _reclaim_retained_space marks its own extent
-        (per thread), and get_free_space_needed reports inside it only.
-        Inside reclaim nothing else measures the deficit.
-        """
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        real_reclaim = manager._reclaim_retained_space
-        real_needed = cache.get_free_space_needed
-        inside = threading.local()
-
-        def reclaim(*args, **kwargs):
-            inside.active = True
-            try:
-                return real_reclaim(*args, **kwargs)
-            finally:
-                inside.active = False
-
-        def needed(required):
-            result = real_needed(required)
-            if getattr(inside, "active", False):
-                on_measure(result)
-            return result
-
-        with patch.object(manager, "_reclaim_retained_space", reclaim), \
-                patch.object(cache, "get_free_space_needed", needed):
-            yield
 
     def _bulk_gate(self, poll_probe=True):
         """A run_background_range_read that waits for bulk capacity until released.
@@ -1037,35 +1634,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(manager.list_download_sessions(), [])
         self.assertEqual(pool.snapshot(), (0, 0, 0))
 
-    def test_whole_file_fill_uses_space_a_cancellation_frees_during_reclaim(self):
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 512 * 1024
-        self.backend.worker_gate = threading.Event()
-        retained = self._open_retained_fill("retained.bin", os.urandom(384 * 1024))
-        written = os.urandom(384 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        injected = []
-
-        def measured(deficit):
-            # Between reclaim's first look at the deficit and its scan of
-            # the registry, the retained fill is cancelled by hand.
-            if not injected:
-                injected.append(deficit)
-                self.assertEqual(manager.cancel_download_session(retained.session_id), "cancelled")
-
-        with self._reclaim_measurements(measured):
-            fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertEqual(len(injected), 1)
-        self.assertGreater(injected[0], 0)
-        self.assertTrue(retained.detached)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.assertEqual((self.cache_dir / "write-open.bin").read_bytes(), written)
-        self.assertNotIn("streaming_retained_space_cancellations", self.fs._streaming_stats_snapshot())
-        self.backend.worker_gate.set()
-        self.assertTrue(retained.background_finished.wait(timeout=3))
-
     def test_cancel_reports_a_partial_unlink_failure_after_detaching(self):
         manager = self.fs._streaming_manager
         self.backend.worker_gate = threading.Event()
@@ -1101,100 +1669,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         self._remake_fs()
         self.assertFalse(partial.exists())
-
-    def test_space_reclaim_stops_the_retained_fill_with_fewest_bytes_first(self):
-        self.fs.cache_manager.max_size_bytes = 1024 * 1024
-        self.backend.worker_gate = threading.Event()
-        more = self._open_retained_fill("more.bin", os.urandom(384 * 1024), read_bytes=256 * 1024)
-        fewer = self._open_retained_fill("fewer.bin", os.urandom(384 * 1024))
-        written = os.urandom(384 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.fs.release("/write-open.bin", fd)
-        self.assertTrue(fewer.detached)
-        self.assertFalse(more.detached)
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
-        self.backend.worker_gate.set()
-        self.assertTrue(more.background_finished.wait(timeout=5))
-        self.assertTrue(more.finalized)
-
-    def test_reclaim_selects_again_when_a_cancellation_shrinks_the_deficit(self):
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 1024 * 1024
-        self.backend.worker_gate = threading.Event()
-        large = self._open_retained_fill("large.bin", os.urandom(512 * 1024))
-        small = self._open_retained_fill("small.bin", os.urandom(192 * 1024), read_bytes=96 * 1024)
-        written = os.urandom(896 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        injected = []
-
-        def measured(deficit):
-            # The large fill is cancelled by hand after reclaim's first
-            # look: the deficit drops from 576 KiB, which the small fill
-            # cannot cover, to 64 KiB, which it can.
-            if not injected:
-                injected.append(deficit)
-                self.assertEqual(manager.cancel_download_session(large.session_id), "cancelled")
-
-        with self._reclaim_measurements(measured):
-            fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertEqual(injected, [576 * 1024])
-        self.assertTrue(small.detached)
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.backend.worker_gate.set()
-        self.assertTrue(small.background_finished.wait(timeout=3))
-        self.assertTrue(large.background_finished.wait(timeout=3))
-
-    def test_reclaim_keeps_selecting_while_cancellations_shrink_the_deficit(self):
-        manager = self.fs._streaming_manager
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 1024 * 1024
-        self.backend.worker_gate = threading.Event()
-        fills = [self._open_retained_fill(f"fill-{index}.bin", os.urandom(256 * 1024))
-                 for index in range(4)]
-        written = os.urandom(992 * 1024)
-        (self.backend_dir / "write-open.bin").write_bytes(written)
-        measured = []
-
-        def measure(deficit):
-            measured.append(deficit)
-            # After each of the first three measurements a different fill
-            # is cancelled by hand before reclaim scans, so each of those
-            # selections falls short of a deficit that then shrinks by a
-            # fill. The fourth is covered by the last.
-            if len(measured) <= 3:
-                self.assertEqual(
-                    manager.cancel_download_session(fills[len(measured) - 1].session_id), "cancelled")
-
-        with self._reclaim_measurements(measure):
-            fd = self.fs.open("/write-open.bin", os.O_RDWR)
-        self.assertEqual(measured, [kib * 1024 for kib in (992, 736, 480, 224)])
-        self.assertTrue(all(fill.detached for fill in fills))
-        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_retained_space_cancellations"], 1)
-        self.assertEqual(self.fs.read("/write-open.bin", len(written), 0, fd), written)
-        self.fs.release("/write-open.bin", fd)
-        self.backend.worker_gate.set()
-        for fill in fills:
-            self.assertTrue(fill.background_finished.wait(timeout=3))
-
-    def test_reclaim_without_retained_fills_measures_once_more_and_stops(self):
-        # No retained fill exists; unrelated activity keeps shrinking the
-        # deficit without clearing it. Reclaim remeasures once, then gives
-        # up instead of rescanning for as long as the deficit shrinks.
-        manager = self.fs._streaming_manager
-        deficits = iter([5000, 4000, 3000, 2000, 1000])
-        measured = []
-
-        def needed(required):
-            measured.append(required)
-            return next(deficits)
-
-        with patch.object(self.fs.cache_manager, "get_free_space_needed", needed):
-            self.assertFalse(manager._reclaim_retained_space(4096))
-        self.assertEqual(len(measured), 2)
 
     def test_stalled_publication_does_not_hold_the_members_range_slot(self):
         manager = self.fs._streaming_manager
@@ -1549,46 +2023,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(set(writes), {False})
         self.assertEqual((self.cache_dir / "lease.bin").read_bytes(), payload)
 
-    def test_partial_is_charged_once_while_registration_renames_it(self):
-        cache = self.fs.cache_manager
-        cache.max_size_bytes = 512 * 1024
-        payload = os.urandom(384 * 1024)
-        (self.backend_dir / "charged.bin").write_bytes(payload)
-        real_replace = os.replace
-        needed = {}
-
-        def scan_and_measure(label, scan):
-            with cache._lock:
-                if scan:
-                    cache._size_dirty = True
-                else:
-                    # A scan that saw neither name: the staging file is
-                    # leaving, the partial not yet there.
-                    cache._current_size_bytes = 0
-                    cache._size_dirty = False
-                needed[label] = cache.get_free_space_needed(256 * 1024)
-
-        def replace(src, dst):
-            if ".storage-staging-" not in str(src):
-                return real_replace(src, dst)
-            scan_and_measure("staging name", scan=True)
-            scan_and_measure("neither name", scan=False)
-            result = real_replace(src, dst)
-            scan_and_measure("partial name", scan=True)
-            return result
-
-        with patch("storage.streaming.os.replace", side_effect=replace):
-            fd = self.fs.open("/charged.bin", os.O_RDONLY)
-        self._session_for(fd)
-        # 512 KiB - 384 KiB charged once leaves 128 KiB of a 256 KiB
-        # request short, whichever name the scan saw, or neither.
-        self.assertEqual(needed, {label: 128 * 1024
-                                  for label in ("staging name", "neither name", "partial name")})
-        # After registration the partial is counted by name, once.
-        self.assertEqual(cache._reserved_bytes, 0)
-        self.assertEqual(cache.get_free_space_needed(256 * 1024), 128 * 1024)
-        self.fs.release("/charged.bin", fd)
-
     def test_retained_fill_whose_turn_raises_is_not_stranded(self):
         manager = self.fs._streaming_manager
         self.backend.worker_gate = threading.Event()
@@ -1785,33 +2219,26 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(session.finalized)
         self.assertFalse((self.cache_dir / "unmounting.bin").exists())
 
-    def test_admission_during_registration_charges_the_replaced_partial_too(self):
+    def test_sparse_registration_releases_the_orphan_partials_charge(self):
         cache = self.fs.cache_manager
-        cache.max_size_bytes = 1024 * 1024
         payload = os.urandom(384 * 1024)
         (self.backend_dir / "replacing.bin").write_bytes(payload)
-        # A detached session's partial left at the path: the rename
-        # replaces it, and it is charged until it does.
         orphan = self.cache_dir / "replacing.bin.storage.partial"
         orphan.write_bytes(b"o" * (128 * 1024))
         cache.mark_cache_size_dirty()
         real_replace = os.replace
-        needed = []
+        before = []
 
         def replace(src, dst):
             if ".storage-staging-" in str(src):
-                with cache._lock:
-                    cache._size_dirty = True
-                    # 1024 KiB less 128 KiB (old partial) and 384 KiB (new).
-                    needed.append(cache.get_free_space_needed(600 * 1024))
+                before.append(cache.get_total_cache_size())
             return real_replace(src, dst)
 
         with patch("storage.streaming.os.replace", side_effect=replace):
             fd = self.fs.open("/replacing.bin", os.O_RDONLY)
         self._session_for(fd)
-        self.assertEqual(needed, [88 * 1024])
-        # After the replacement only the new partial is charged.
-        self.assertEqual(cache.get_free_space_needed(600 * 1024), 0)
+        self.assertEqual(before, [128 * 1024])
+        self.assertEqual(cache.get_total_cache_size(), 0)
         self.fs.release("/replacing.bin", fd)
 
     def test_destroy_landing_after_a_confirmation_yield_cleans_up(self):
@@ -1985,14 +2412,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         planted.write_bytes(b"p" * (128 * 1024))
         cache.mark_cache_size_dirty()
         real_replace = os.replace
-        needed = []
+        before = []
 
         def replace(src, dst):
             if ".storage-staging-" in str(src):
-                with cache._lock:
-                    cache._size_dirty = True
-                    # The planted file and one reservation for the new one.
-                    needed.append(cache.get_free_space_needed(600 * 1024))
+                before.append(cache.get_total_cache_size())
                 raise OSError(errno.EIO, "simulated rename failure")
             return real_replace(src, dst)
 
@@ -2000,13 +2424,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
             with self.assertRaises(FuseOSError) as failed:
                 self.fs.open("/planted.bin", os.O_RDONLY)
         self.assertEqual(failed.exception.errno, errno.EIO)
-        self.assertEqual(needed, [88 * 1024])
+        self.assertEqual(before, [128 * 1024])
         self.assertEqual(list(self.cache_dir.rglob("*.storage.partial")), [planted])
-        self.assertEqual(cache._reserved_bytes, 0)
-        on_disk = sum(path.stat().st_size for path in self.cache_dir.rglob("*")
-                      if path.is_file() and not path.is_symlink())
-        self.assertEqual(cache.get_total_cache_size(), on_disk)
-        self.assertGreaterEqual(on_disk, 128 * 1024)
+        self.assertEqual(cache.get_total_cache_size(), 128 * 1024)
 
     def test_offer_during_turn_failure_recovery_starts_no_second_turn(self):
         manager = self.fs._streaming_manager
@@ -4785,41 +5205,42 @@ class TestFSStreamingIntegration(unittest.TestCase):
         for name in ("second", "first"):
             self.fs.release('/serial.bin', results[name])
 
-    def test_replacement_open_fits_a_tight_cache(self):
-        # Lead review L-I1: replacing a failed session charged its unlinked
-        # partial as a reservation but left the last scan counting it too,
-        # so on a cache with room for two such partials (not three) the
-        # replacement's admission failed with ENOSPC, every time, while
-        # the old reader stayed open.
+    def test_replacement_read_fits_beside_a_held_failed_partial(self):
         manager = self.fs._streaming_manager
-        size = 4 * 1024 * 1024
-        payload = os.urandom(size)
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = 2 * block
+        payload = os.urandom(64 * 1024)
         (self.backend_dir / "tight.bin").write_bytes(payload)
-        self.fs.cache_manager.max_size_bytes = 10 * 1024 * 1024
-        vfd_a = self.fs.open('/tight.bin', os.O_RDONLY)
-        session_a = self._session_for(vfd_a)
-        self.assertEqual(self.fs.read('/tight.bin', 4096, 0, vfd_a), payload[:4096])
-        with session_a.lock:
-            session_a.error = OSError(errno.EIO, "simulated failure")
-            manager._schedule_background(session_a)
-        self.assertTrue(session_a.background_finished.wait(timeout=3.0))
-        # A scan now counts A's partial, as any admission meanwhile would.
-        self.assertEqual(self.fs.cache_manager.get_free_space_needed(0), 0)
+        path = "/tight.bin"
+        old_fd = self.fs.open(path, os.O_RDONLY)
+        old = self._session_for(old_fd)
+        self.assertEqual(self.fs.read(path, block, 0, old_fd), payload[:block])
+        with old.lock:
+            old.error = OSError(errno.EIO, "simulated failure")
+            manager._schedule_background(old)
+        self.assertTrue(old.background_finished.wait(timeout=3.0))
 
-        vfd_b = self.fs.open('/tight.bin', os.O_RDONLY)
-        session_b = self._session_for(vfd_b)
-        self.assertIsNot(session_b, session_a)
-        self.assertEqual(self.fs.read('/tight.bin', 4096, 0, vfd_b), payload[:4096])
-        stats = self.fs._streaming_stats_snapshot()
-        self.assertNotIn("streaming_retained_space_cancellations", stats)
-        self.assertEqual(stats.get("streaming_open_error_cache_space", 0), 0)
-        self.fs.release('/tight.bin', vfd_a)
-        self.fs.release('/tight.bin', vfd_b)
+        new_fd = self.fs.open(path, os.O_RDONLY)
+        new = self._session_for(new_fd)
+        self.assertIsNot(old, new)
+        self.assertEqual(cache.get_total_cache_size(), block)
+        self.assertEqual(self.fs.read(path, block, 0, new_fd), payload[:block])
+        self.assertEqual(cache.get_total_cache_size(), 2 * block)
+        self.assertEqual(self.fs.read(path, block, 0, old_fd), payload[:block])
+        self.fs.release(path, old_fd)
+        self.assertEqual(cache.get_total_cache_size(), block)
+        self.fs.release(path, new_fd)
+        self.assertEqual(cache.get_total_cache_size(), 0)
 
     def test_replaced_session_is_charged_before_its_partial_is_unlinked(self):
         # R3-I2: a cache scan between the unlink and the charge would see
-        # the space as free while the old reader still pins it.
+        # the space as free while the old reader still pins it. The block
+        # the old session wrote is charged through its descriptor, which
+        # stays open until its reader's last release.
         manager = self.fs._streaming_manager
+        cache = self.fs.cache_manager
+        block = cache.block_size
         payload = os.urandom(64 * 1024)
         (self.backend_dir / "charged.bin").write_bytes(payload)
         vfd_a = self.fs.open('/charged.bin', os.O_RDONLY)
@@ -4829,19 +5250,26 @@ class TestFSStreamingIntegration(unittest.TestCase):
             session_a.error = OSError(errno.EIO, "simulated failure")
             manager._schedule_background(session_a)
         self.assertTrue(session_a.background_finished.wait(timeout=3.0))
-        real_unlink = manager._unregister_and_unlink
-        reserved_at_unlink = []
+        unlink = manager._unregister_and_unlink
+        seen = []
 
-        def unlink(session):
-            if session is session_a:
-                reserved_at_unlink.append(self.fs.cache_manager._reserved_bytes)
-            return real_unlink(session)
+        def measure_at_unlink(session):
+            unlink(session)
+            self.assertEqual(os.fstat(session.io_fd).st_nlink, 0)
+            cache.mark_cache_size_dirty()
+            seen.append(cache.get_total_cache_size())
 
-        with patch.object(manager, "_unregister_and_unlink", side_effect=unlink):
+        with patch.object(manager, "_unregister_and_unlink", side_effect=measure_at_unlink):
             vfd_b = self.fs.open('/charged.bin', os.O_RDONLY)
-        self.assertEqual(reserved_at_unlink, [session_a.file_size])
+        self.assertEqual(seen, [block])
+        self.assertTrue(session_a.detached)
+        self.assertEqual(os.fstat(session_a.io_fd).st_nlink, 0)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), block)
         self.fs.release('/charged.bin', vfd_a)
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(session_a.io_fd, -1)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), 0)
         self.fs.release('/charged.bin', vfd_b)
 
     def test_non_oserror_at_registration_leaves_nothing_behind(self):
@@ -4859,97 +5287,133 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(manager.session_descriptor_count(), before)
         self.assertEqual(manager.list_download_sessions(), [])
 
-    def test_attach_in_the_finalize_window_opens_the_installed_file(self):
-        # R3-I5: finalize decided to close the descriptor (no readers) and
-        # is recording the file when an open attaches; the descriptor is
-        # then closed under the attached reader. Its open takes the cache
-        # file finalize installed instead of failing with ENOENT.
-        self.backend.copy_delay = 0
+    def test_last_finalized_reader_unregisters_before_closing(self):
         manager = self.fs._streaming_manager
         payload = os.urandom(64 * 1024)
         (self.backend_dir / "window.bin").write_bytes(payload)
         in_record = threading.Event()
         go = threading.Event()
-        self.addCleanup(go.set)
         real_on_finalized = manager.on_finalized
+        real_close = manager._close_streaming_session_resources
+        registered_at_close = []
 
         def held_record(session):
             in_record.set()
             go.wait(timeout=10.0)
             return real_on_finalized(session)
 
-        hold, at_finalize, go_tail = self._hold_finalize()
-        with hold, patch.object(manager, "on_finalized", side_effect=held_record):
-            vfd = self.fs.open('/window.bin', os.O_RDONLY)
-            session = self._session_for(vfd)
-            self.assertEqual(self.fs.read('/window.bin', len(payload), 0, vfd), payload)
-            self.assertTrue(at_finalize.wait(timeout=3.0))
-            self.fs.release('/window.bin', vfd)
-            go_tail.set()
-            self.assertTrue(in_record.wait(timeout=3.0))
-            attached = manager._create_or_attach_prefetch_session('/window.bin', '/window.bin')
-            self.assertIs(attached, session)
-            go.set()
-            self.assertTrue(session.background_finished.wait(timeout=5.0))
-        self.assertEqual(session.io_fd, -1)
-        # The caller opens the installed file by name (under _fd_lock).
-        self.assertEqual(manager.open_session_inode(session, os.O_RDONLY), -1)
-        manager._release_prefetch_session(session)
+        def observe_close(session):
+            with manager.prefetch_sessions_lock:
+                registered_at_close.append(manager.prefetch_sessions.get(session.canonical_path))
+            return real_close(session)
 
-    def test_fs_open_in_the_finalize_window_reads_the_installed_file(self):
-        # R4-N2: the same window through fs.open: the entry records the
-        # final path, the by-name open happens under _fd_lock (R4-I2), and
-        # a read through the handle returns the whole file.
-        self.backend.copy_delay = 0
+        hold, at_finalize, go_tail = self._hold_finalize()
+        with hold, patch.object(manager, "on_finalized", side_effect=held_record), \
+                patch.object(manager, "_close_streaming_session_resources", side_effect=observe_close):
+            try:
+                vfd, session = self._stream_whole_file("window.bin", payload)
+                self.assertTrue(at_finalize.wait(timeout=3.0))
+                self.fs.release('/window.bin', vfd)
+                go_tail.set()
+                self.assertTrue(in_record.wait(timeout=3.0))
+                attached = manager._create_or_attach_prefetch_session('/window.bin', '/window.bin')
+                self.assertIs(attached, session)
+                manager._release_prefetch_session(attached)
+                self.assertEqual(registered_at_close, [None])
+                self.assertEqual(session.io_fd, -1)
+            finally:
+                go_tail.set()
+                go.set()
+            self.assertTrue(session.background_finished.wait(timeout=5.0))
+
+    def test_cold_open_racing_publication_keeps_its_inode_charged(self):
+        for order in ("attach", "handoff", "settled"):
+            with self.subTest(order=order):
+                self._check_cold_open_during_publication(order)
+
+    def _check_cold_open_during_publication(self, order):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
         manager = self.fs._streaming_manager
-        payload = os.urandom(64 * 1024)
-        (self.backend_dir / "fswindow.bin").write_bytes(payload)
-        in_record = threading.Event()
-        go = threading.Event()
-        self.addCleanup(go.set)
+        name = f"fswindow-{order}.bin"
+        path = "/" + name
+        final = self.cache_dir / name
+        payload = os.urandom(block)
+        (self.backend_dir / name).write_bytes(payload)
+        before_attach, attach = threading.Event(), threading.Event()
+        in_record, finish_record = threading.Event(), threading.Event()
+        settling, finish_close = threading.Event(), threading.Event()
         real_on_finalized = manager.on_finalized
         real_create = manager._create_or_attach_prefetch_session
-        real_os_open = os.open
-        by_name_under_fd_lock = []
+        real_close = manager._close_streaming_session_resources
 
         def held_record(session):
             in_record.set()
-            go.wait(timeout=10.0)
+            self.assertTrue(finish_record.wait(timeout=10.0))
             return real_on_finalized(session)
 
-        def attach_then_finish(virtual_path, canonical_path):
-            attached = real_create(virtual_path, canonical_path)
-            go.set()
-            self.assertTrue(attached.background_finished.wait(timeout=5.0))
-            return attached
+        def held_attach(virtual_path, canonical_path):
+            before_attach.set()
+            self.assertTrue(attach.wait(timeout=10.0))
+            return real_create(virtual_path, canonical_path)
 
-        def watched_open(path, *args, **kwargs):
-            if str(path) == str(self.cache_dir / "fswindow.bin"):
-                by_name_under_fd_lock.append(self.fs._fd_lock.locked())
-            return real_os_open(path, *args, **kwargs)
+        def held_close(session):
+            settling.set()
+            self.assertTrue(finish_close.wait(timeout=10.0))
+            return real_close(session)
 
         hold, at_finalize, go_tail = self._hold_finalize()
-        with hold, patch.object(manager, "on_finalized", side_effect=held_record):
-            vfd = self.fs.open('/fswindow.bin', os.O_RDONLY)
-            session = self._session_for(vfd)
-            self.assertEqual(self.fs.read('/fswindow.bin', len(payload), 0, vfd), payload)
-            self.assertTrue(at_finalize.wait(timeout=3.0))
-            self.fs.release('/fswindow.bin', vfd)
-            go_tail.set()
-            self.assertTrue(in_record.wait(timeout=3.0))
-            # The open's cache check ran before the install.
-            with patch.object(self.fs.cache_manager, "is_cached", return_value=False), \
-                    patch.object(manager, "_create_or_attach_prefetch_session", side_effect=attach_then_finish), \
-                    patch("storage.fs.os.open", side_effect=watched_open):
-                vfd_b = self.fs.open('/fswindow.bin', os.O_RDONLY)
-        self.assertEqual(session.io_fd, -1)
-        self.assertEqual(by_name_under_fd_lock, [True])
-        with self.fs._fd_lock:
-            entry = self.fs._fd_map[vfd_b]
-        self.assertIs(entry.prefetch_session, session)
-        self.assertEqual(entry.cache_path, session.final_cache_path)
-        self.assertEqual(self.fs.read('/fswindow.bin', len(payload), 0, vfd_b), payload)
-        self.fs.release('/fswindow.bin', vfd_b)
+        with ExitStack() as releases, ThreadPoolExecutor(max_workers=1) as calls, hold, \
+                patch.object(manager, "on_finalized", side_effect=held_record), \
+                patch.object(manager, "_close_streaming_session_resources", side_effect=held_close):
+            vfd, session = self._stream_whole_file(name, payload)
+            try:
+                self.assertTrue(at_finalize.wait(timeout=3.0))
+                self.fs.release(path, vfd)
+                with patch.object(manager, "_create_or_attach_prefetch_session", side_effect=held_attach), \
+                        patch.object(manager, "select_stream_source",
+                                     wraps=manager.select_stream_source) as source:
+                    opening = calls.submit(self.fs.open, path, os.O_RDONLY)
+                    self.assertTrue(before_attach.wait(timeout=3.0))
+                    self.assertFalse(final.exists())
+                    go_tail.set()
+                    self.assertTrue(in_record.wait(timeout=3.0))
+                    published = final.stat()
+                    if order != "attach":
+                        finish_record.set()
+                        self.assertTrue(settling.wait(timeout=3.0))
+                    if order == "settled":
+                        finish_close.set()
+                        self.assertTrue(session.background_finished.wait(timeout=5.0))
+                    attach.set()
+                    reader = opening.result(timeout=5.0)
+                    releases.callback(self.fs.release, path, reader)
+                    source.assert_not_called()
+            finally:
+                go_tail.set()
+                attach.set()
+                finish_record.set()
+                finish_close.set()
+            self.assertTrue(session.background_finished.wait(timeout=5.0))
+
+            with self.fs._fd_lock:
+                entry = self.fs._fd_map[reader]
+            self.assertIs(entry.prefetch_session, session if order == "attach" else None)
+            self.assertEqual(entry.cache_path, final)
+            opened = os.fstat(entry.real_fd)
+            self.assertEqual((opened.st_dev, opened.st_ino), (published.st_dev, published.st_ino))
+            if order != "settled":
+                self.fs.unlink(path)
+                self.assertEqual(os.fstat(entry.real_fd).st_nlink, 0)
+            cache.mark_cache_size_dirty()
+            self.assertEqual(cache.get_total_cache_size(), block)
+            self.assertFalse(cache.ensure_space(block))
+            self.assertEqual(self.fs.read(path, block + 1, 0, reader), payload)
+            self.assertEqual(self.fs.read(path, 1, block, reader), b"")
+
+        self.assertTrue(cache.ensure_space(block))
+        self.assertEqual(cache.get_total_cache_size(), 0)
 
     def test_session_reopen_waits_for_its_io_lock_outside_the_descriptor_table_lock(self):
         # R3-N2: a reopen blocked on a busy session must not hold _fd_lock.
@@ -5391,6 +5855,64 @@ class TestFSStreamingIntegration(unittest.TestCase):
             session.failed_cleanup_claimed = False
         self.fs.release('/stuck.bin', vfd_a)
 
+    def test_prefix_promotion_truncates_the_session_inode_it_read(self):
+        """Promotion reads session.io_fd before it takes io_lock. Nothing
+        can close that descriptor in between: the failed cleanup is
+        claimed only with no readers and the worker done (or by the
+        worker's own tail), an open meanwhile waits for the claim and is
+        refused rather than attached, and unmount closes only idle
+        sessions once the FUSE loop has stopped. Pinned through the
+        release path with the truncate held and an open racing it."""
+        self.backend.copy_delay = 0
+        manager = self.fs._streaming_manager
+        payload = os.urandom(192 * 1024)
+        (self.backend_dir / "promoted.bin").write_bytes(payload)
+        vfd = self.fs.open('/promoted.bin', os.O_RDONLY)
+        session = self._session_for(vfd)
+        self.assertEqual(self.fs.read('/promoted.bin', 4096, 0, vfd), payload[:4096])
+        with session.lock:
+            session.error = OSError(errno.EHOSTUNREACH, "simulated transient drop")
+            manager._schedule_background(session)
+        self.assertTrue(session.background_finished.wait(timeout=3.0))
+        io_fd = session.io_fd
+        inode = os.fstat(io_fd).st_ino
+        cache = self.fs.cache_manager
+        real_truncate = cache.truncate_streaming_fd
+        entered, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        truncated = []
+
+        def held_truncate(fd, size):
+            entered.set()
+            go.wait(timeout=10.0)
+            truncated.append(os.fstat(fd).st_ino)
+            return real_truncate(fd, size)
+
+        with patch.object(cache, "truncate_streaming_fd", side_effect=held_truncate), \
+                patch("storage.streaming.STREAMING_CLEANUP_WAIT_SECONDS", 0.1):
+            releasing = threading.Thread(target=lambda: self.fs.release('/promoted.bin', vfd))
+            releasing.start()
+            self.assertTrue(entered.wait(timeout=5.0))
+            with self.assertRaises(FuseOSError) as racing:
+                self.fs.open('/promoted.bin', os.O_RDONLY)
+            self.assertEqual(racing.exception.errno, errno.EAGAIN)
+            self.assertEqual(session.io_fd, io_fd)
+            self.assertEqual(os.fstat(io_fd).st_ino, inode)
+            go.set()
+            releasing.join(timeout=5.0)
+        self.assertEqual(truncated, [inode])
+        self.assertEqual(session.io_fd, -1)
+        prefix_charge = cache._round_up(4096)
+        self.assertEqual(cache.get_total_cache_size(), prefix_charge)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), prefix_charge)
+        with patch.object(self.fs, "_streaming_reads", False):
+            self.assertEqual(self._read_whole('/promoted.bin', len(payload)), payload)
+        whole_charge = cache._round_up(len(payload))
+        self.assertEqual(cache.get_total_cache_size(), whole_charge)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), whole_charge)
+
     def test_streaming_open_replaces_a_failed_session_a_reader_still_holds(self):
         # The session failed (a transient member error) while a reader keeps
         # it open. A new open must not inherit that error for as long as the
@@ -5423,7 +5945,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
         # charged while its reader holds them.
         self.assertEqual(manager.session_descriptor_count(), 2)
         self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_session_descriptors"], 2)
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, session_a.file_size)
+        block = self.fs.cache_manager.block_size
+        self.fs.cache_manager.mark_cache_size_dirty()
+        self.assertEqual(self.fs.cache_manager.get_total_cache_size(), block)
 
         # The old reader keeps its bytes and its error; the new one reads everything.
         self.assertEqual(self.fs.read('/failed.bin', 4096, 0, vfd_a), payload[:4096])
@@ -5439,8 +5963,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         # the successor's partial and cache file alone.
         self.fs.release('/failed.bin', vfd_a)
         self.assertEqual(session_a.io_fd, -1)
-        self.assertEqual(session_a.unlinked_charge, 0)
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager.get_total_cache_size(), len(payload))
         self.assertEqual(manager.session_descriptor_count(), 1)
         self.assertFalse(session_b.detached)
         self.fs.release('/failed.bin', vfd_b)

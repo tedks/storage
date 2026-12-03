@@ -222,7 +222,8 @@ for line in sys.stdin:
 # The same rule, for reads of byte ranges: one JSON command per line.
 # {"op": "read", "path", "offset", "size"} opens, reads and closes;
 # "open" holds a descriptor on path, "pread" reads through it, "close"
-# closes it. Reads answer with the bytes' sha256 and length.
+# closes it. "map"/"mapped_read"/"unmap" use a separate, mapping-only
+# handle. Reads answer with the bytes' sha256 and length.
 _RANGE_CLIENT = """
 import hashlib, json, os, sys
 held = None
@@ -246,6 +247,31 @@ for line in sys.stdin:
         os.close(held)
         held = None
         out = {}
+    elif op == "map":
+        import ctypes, mmap
+        # Python 3.11's mmap keeps a dup, so use the syscall wrapper directly.
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_int, ctypes.c_long)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        mapping_size = cmd["size"]
+        fd = os.open(cmd["path"], os.O_RDONLY)
+        try:
+            mapping = libc.mmap(None, mapping_size, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
+            if mapping == ctypes.c_void_p(-1).value:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+        finally:
+            os.close(fd)
+        out = {}
+    elif op == "mapped_read":
+        out = answer(ctypes.string_at(mapping + cmd["offset"], cmd["size"]))
+    elif op == "unmap":
+        if libc.munmap(mapping, mapping_size):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        out = {}
     else:
         break
     print(json.dumps(out), flush=True)
@@ -267,6 +293,10 @@ class TestStreamingSystemRegression(unittest.TestCase):
 
         for path in (self.mount_dir, self.cache_dir, self.backend_dir):
             path.mkdir(parents=True, exist_ok=True)
+
+        block = os.statvfs(self.cache_dir).f_frsize
+        (self.backend_dir / "warm.bin").write_bytes(b"w" * block)
+        (self.backend_dir / "recipe.bin").write_bytes(b"r" * block)
 
         payload_size = 12 * 1024 * 1024
         unit = b"abcdefghijklmnopqrstuvwxyz012345"
@@ -405,6 +435,171 @@ with open(path, "rb") as source:
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(len(result.stdout), len(payload))
         self.assertEqual(result.stdout, payload)
+
+    def test_cache_pressure_waits_for_data_and_evicts_the_least_recent_copy(self):
+        manager = self.fs.cache_manager
+        block = os.statvfs(self.cache_dir).f_frsize
+        manager.max_size_bytes = 3 * block
+        warm = self.cache_dir / "warm.bin"
+        recipe = self.cache_dir / "recipe.bin"
+        ordinary_bytes, recipe_bytes = b"w" * block, b"r" * block
+        for name, content in ((warm.name, ordinary_bytes), (recipe.name, recipe_bytes)):
+            with open(self.mount_dir / name, "rb", buffering=0) as source:
+                self.assertEqual(source.read(), content)
+            self.assertTrue(self._wait_for(lambda: self.fs.state_manager.get_file_metadata("/" + name)))
+        row = self.fs.state_manager.get_file_metadata("/recipe.bin")
+        row.recomputable = True
+        row.recompute_cmd = "true"
+        manager.store_file_metadata(row)
+        # The second file was older after this actual open/read, despite
+        # having been cached later and being a different eviction type.
+        with open(self.mount_dir / warm.name, "rb", buffering=0) as source:
+            self.assertEqual(source.read(), ordinary_bytes)
+
+        reader = os.open(self.mount_dir / "movie.bin", os.O_RDONLY)
+        try:
+            os.posix_fadvise(reader, 0, 0, os.POSIX_FADV_RANDOM)
+            self.assertEqual(manager.get_total_cache_size(), 2 * block)
+            self.assertTrue(warm.exists() and recipe.exists())
+            far = 256 * block
+            self.assertEqual(os.pread(reader, block, far), self.payload[far:far + block])
+            self.assertEqual(manager.get_total_cache_size(), 3 * block)
+            self.assertTrue(warm.exists() and recipe.exists())
+            self.assertEqual(os.pread(reader, block, 0), self.payload[:block])
+            self.assertEqual(manager.get_total_cache_size(), 3 * block)
+            self.assertTrue(warm.exists())
+            self.assertFalse(recipe.exists())
+        finally:
+            os.close(reader)
+
+        with open(self.mount_dir / recipe.name, "rb", buffering=0) as source:
+            self.assertEqual(source.read(), recipe_bytes)
+        self.assertEqual(self.fs.state_manager.get_file_metadata("/recipe.bin").recompute_cmd, "true")
+
+    def test_full_cache_with_only_open_dirty_bytes_still_serves_cold_reads(self):
+        manager = self.fs.cache_manager
+        block = os.statvfs(self.cache_dir).f_frsize
+        manager.max_size_bytes = block
+        dirty = os.open(self.mount_dir / "local-only.bin", os.O_CREAT | os.O_WRONLY, 0o644)
+        try:
+            self.assertEqual(os.write(dirty, b"d" * block), block)
+            reader = os.open(self.mount_dir / "movie.bin", os.O_RDONLY)
+            try:
+                os.posix_fadvise(reader, 0, 0, os.POSIX_FADV_RANDOM)
+                offset = 256 * block
+                self.assertEqual(os.pread(reader, block, offset), self.payload[offset:offset + block])
+                self.assertEqual(os.pread(reader, block, 0), self.payload[:block])
+                self.assertEqual(manager.get_total_cache_size(), block)
+                self.assertFalse((self.cache_dir / "movie.bin").exists())
+                self.assertEqual((self.cache_dir / "local-only.bin").read_bytes(), b"d" * block)
+            finally:
+                os.close(reader)
+        finally:
+            os.close(dirty)
+
+    def _assert_published_inode_charged_until_unmap(self, *, mounted_unlink):
+        cache = self.fs.cache_manager
+        size = 16 * cache.block_size
+        old_bytes, next_bytes = b"o" * size, b"n" * size
+        old_name, next_name = "published.bin", "competing.bin"
+        old_path = self.mount_dir / old_name
+        next_path = self.mount_dir / next_name
+        old_cache = self.cache_dir / old_name
+        next_cache = self.cache_dir / next_name
+        next_partial = self.cache_dir / (next_name + self.fs._PARTIAL_SUFFIX)
+        (self.backend_dir / old_name).write_bytes(old_bytes)
+        (self.backend_dir / next_name).write_bytes(next_bytes)
+        self.fs._on_remote_change("/" + old_name)
+        self.fs._on_remote_change("/" + next_name)
+        client = self._range_client()
+        manager = self.fs._streaming_manager
+
+        def call(op, **args):
+            return self._client_call(client, json.dumps({"op": op, **args}))
+
+        with HeldReader(old_path, size) as stream_reader:
+            self.assertEqual(stream_reader.first_digest, sha256(old_bytes))
+            with self.fs._fd_lock:
+                stream_entry, = self.fs._fd_map.values()
+                session = stream_entry.prefetch_session
+            self.assertIsNotNone(session)
+            self.assertTrue(self._wait_for(lambda: session.finalized))
+            published = old_cache.stat()
+            self.assertEqual(cache.get_total_cache_size(), size)
+            cache.max_size_bytes = size  # Exactly enough room for either file.
+
+            call("map", path=str(old_path), size=size)
+            try:
+                with self.fs._fd_lock:
+                    (mapped_handle, mapped_entry), = (
+                        (fh, entry) for fh, entry in self.fs._fd_map.items()
+                        if entry.prefetch_session is None
+                    )
+                    mapped_stat = os.fstat(mapped_entry.real_fd)
+                self.assertEqual((mapped_stat.st_dev, mapped_stat.st_ino),
+                                 (published.st_dev, published.st_ino))
+
+                if mounted_unlink:
+                    old_path.unlink()
+                    hidden, = self.cache_dir.glob(".fuse_hidden*")
+                    hidden_stat = hidden.stat()
+                    self.assertEqual((hidden_stat.st_dev, hidden_stat.st_ino),
+                                     (published.st_dev, published.st_ino))
+                else:
+                    # Dispatch unlink without libfuse's rename. This removes
+                    # the backing name while keeping the kernel's live handle
+                    # and normal mapping faults and RELEASE callbacks.
+                    self.fs.unlink("/" + old_name)
+                    self.assertEqual(list(self.cache_dir.glob(".fuse_hidden*")), [])
+                self.assertFalse(old_cache.exists())
+                self.assertEqual(os.fstat(session.io_fd).st_nlink, int(mounted_unlink))
+                stream_reader.close()
+                self.assertTrue(self._wait_for(lambda: manager.session_descriptor_count() == 0))
+                with self.fs._fd_lock:
+                    mapped_stat = os.fstat(self.fs._fd_map[mapped_handle].real_fd)
+                self.assertEqual(mapped_stat.st_nlink, int(mounted_unlink))
+                cache.mark_cache_size_dirty()
+                self.assertEqual(cache.get_total_cache_size(), size)
+                self.assertEqual(call("mapped_read", offset=0, size=size),
+                                 {"sha": sha256(old_bytes), "size": size})
+
+                call("open", path=str(next_path))
+                try:
+                    self.assertEqual(call("pread", offset=0, size=size),
+                                     {"sha": sha256(next_bytes), "size": size})
+                    with self.fs._fd_lock:
+                        candidate, = (entry.prefetch_session for entry in self.fs._fd_map.values()
+                                      if entry.canonical_path == "/" + next_name)
+                    with candidate.lock:
+                        self.assertTrue(candidate.cache_full)
+                finally:
+                    if client.poll() is None:
+                        call("close")
+                self.assertTrue(self._wait_for(lambda: not next_partial.exists()))
+                self.assertFalse(next_cache.exists())
+                self.assertEqual(cache.get_total_cache_size(), size)
+            finally:
+                if client.poll() is None:
+                    call("unmap")
+
+        def mapping_released():
+            with self.fs._fd_lock:
+                return mapped_handle not in self.fs._fd_map
+
+        self.assertTrue(self._wait_for(mapping_released))
+        self.assertTrue(self._wait_for(lambda: cache.get_total_cache_size() == 0))
+        self.assertEqual(list(self.cache_dir.glob(".fuse_hidden*")), [])
+        self.assertEqual(call("read", path=str(next_path), offset=0, size=size),
+                         {"sha": sha256(next_bytes), "size": size})
+        self.assertTrue(self._wait_for(next_cache.exists))
+        self.assertEqual(next_cache.read_bytes(), next_bytes)
+        self.assertEqual(cache.get_total_cache_size(), size)
+
+    def test_published_inode_with_hidden_name_stays_charged_until_unmap(self):
+        self._assert_published_inode_charged_until_unmap(mounted_unlink=True)
+
+    def test_published_inode_without_links_stays_charged_until_unmap(self):
+        self._assert_published_inode_charged_until_unmap(mounted_unlink=False)
 
     def test_streaming_seek_and_reopen_during_prefetch(self):
         """
