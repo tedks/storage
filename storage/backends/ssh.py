@@ -128,7 +128,7 @@ def _connect_via_host_resolver(host: str, port: int, timeout: float,
 
 @dataclass(frozen=True, repr=False)
 class _SSHConnectionConfig:
-    """Effective Paramiko connection settings, independent of root.
+    """Effective SSH connection settings, independent of root.
 
     The configured host is the host-key lookup name. The host-key policy
     is fixed, and the presence of a key file controls agent/key discovery.
@@ -136,12 +136,13 @@ class _SSHConnectionConfig:
     """
 
     host: str
-    port: int
+    port: Optional[int]
     username: str
     password: Optional[str]
     key_filename: Optional[str]
     connect_timeout: float
     bulk_capacity_wait_timeout: Optional[float]
+    ssh_transport: str = "paramiko"
 
 
 class SSHProbeOpenTimeout(RuntimeError):
@@ -242,6 +243,12 @@ class _SSHConnector:
             self.logger.error("SSH handshake failed for %s@%s:%s: %s",
                               self.config.username, self.config.host, self.config.port, e)
             raise
+        except (FileNotFoundError, PermissionError) as e:
+            # Connection setup happens before the member path is requested.
+            # A missing or unreadable local key cannot confirm remote absence
+            # or supply a remote permission denial.
+            raise MemberUnavailable(f"SSH credentials or connection setup unavailable for "
+                                    f"{self.config.host}:{self.config.port}") from e
         except Exception as e:
             self.logger.error("Failed to connect to %s@%s:%s: %s",
                               self.config.username, self.config.host, self.config.port, e)
@@ -268,7 +275,7 @@ class _SSHConnector:
 class _SharedTransport:
     """One pool with a reference for each configured member."""
 
-    def __init__(self, pool: MemberConnection):
+    def __init__(self, pool):
         self.pool = pool
         self._lock = threading.Lock()
         self._roots: set[RootAvailability] = set()
@@ -277,6 +284,8 @@ class _SharedTransport:
     def attach(self, name: str) -> Optional[RootAvailability]:
         with self._lock:
             if self._retired:
+                if self._roots:
+                    raise MemberUnavailable("SSH transport teardown is incomplete")
                 return None
             root = RootAvailability(name)
             self._roots.add(root)
@@ -287,10 +296,11 @@ class _SharedTransport:
             if root not in self._roots:
                 return
             self.pool.close_root(root)
-            self._roots.remove(root)
-            if not self._roots:
+            if len(self._roots) == 1:
                 self._retired = True
+                # Keep the last root responsible for retrying a failed close.
                 self.pool.close()
+            self._roots.remove(root)
 
 
 class SSHTransportRegistry:
@@ -307,9 +317,13 @@ class SSHTransportRegistry:
                 root = group.attach(name)
                 if root is not None:
                     return group, root
-            connector = _SSHConnector(config, interactive_tcp=True)
-            group = _SharedTransport(_make_pool(
-                f"{config.host}:{config.port}", config, connector.open))
+            if config.ssh_transport == "openssh":
+                from .openssh_pool import OpenSSHSessionPool
+                pool = OpenSSHSessionPool(config)
+            else:
+                connector = _SSHConnector(config, interactive_tcp=True)
+                pool = _make_pool(f"{config.host}:{config.port}", config, connector.open)
+            group = _SharedTransport(pool)
             self._transports[config] = group
             return group, group.attach(name)
 
@@ -336,10 +350,11 @@ class SSHBackend(Backend):
     def __init__(self, name: str, host: str, remote_path: str,
                  username: str, password: Optional[str] = None,
                  key_filename: Optional[str] = None,
-                 port: int = 22, speed_priority: int = 50,
+                 port: Optional[int] = 22, speed_priority: int = 50,
                  connect_timeout: float = 10.0,
                  bulk_capacity_wait_timeout: Optional[float] = None, *,
-                 transport_registry: Optional[SSHTransportRegistry] = None):
+                 transport_registry: Optional[SSHTransportRegistry] = None,
+                 ssh_transport: str = "paramiko"):
         """
         Initialize SSH backend
 
@@ -356,7 +371,8 @@ class SSHBackend(Backend):
                 handshakes, and for metadata requests
             bulk_capacity_wait_timeout: optional bulk SFTP capacity deadline;
                 None or zero waits for channel capacity to drain
-            transport_registry: the mount's shared Paramiko transports
+            transport_registry: the mount's shared connection owners
+            ssh_transport: Paramiko by default or explicit OpenSSH batch authentication
         """
         super().__init__(
             name,
@@ -369,8 +385,16 @@ class SSHBackend(Backend):
             ),
         )
 
+        if ssh_transport not in ("paramiko", "openssh"):
+            raise ValueError("ssh_transport must be 'paramiko' or 'openssh'")
+        if ssh_transport == "openssh":
+            if password is not None:
+                raise ValueError("OpenSSH transport does not accept a configured password")
+            if transport_registry is None:
+                transport_registry = SSHTransportRegistry()
+        self._uses_openssh = ssh_transport == "openssh"
         self.host = host
-        self.port = port
+        self.port = port if port is not None else 22
         self.remote_path = PurePosixPath(remote_path)
         self.username = username
         self.key_filename = key_filename
@@ -382,9 +406,9 @@ class SSHBackend(Backend):
         self.logger = logging.getLogger(__name__)
         self._reconnect_probe_interval = max(1.0, min(5.0, float(connect_timeout) / 2.0))
         self._connection_config = _SSHConnectionConfig(
-            host, port, username, password or None,
+            host, port if self._uses_openssh else self.port, username, password or None,
             os.fspath(key_filename) if key_filename else None,
-            float(connect_timeout), bulk_capacity_wait_timeout,
+            float(connect_timeout), bulk_capacity_wait_timeout, ssh_transport,
         )
         self._probe_connector = _SSHConnector(self._connection_config)
         self._shared_transport = None
@@ -513,12 +537,14 @@ class SSHBackend(Backend):
 
     def push_invalidation_spec(self) -> Optional[WatcherSpec]:
         return WatcherSpec(
-            group_key=(self.host, self.port, self.username, self.key_filename),
+            group_key=((self._pool,) if self._uses_openssh else
+                       (self.host, self.port, self.username, self.key_filename)),
             ssh_host=self.host,
             ssh_port=self.port,
             username=self.username,
             key_filename=self.key_filename,
             remote_path=str(self.remote_path),
+            session_pool=self._pool if self._uses_openssh else None,
         )
 
     # ------------------------------------------------------------------ #
@@ -904,11 +930,32 @@ class SSHBackend(Backend):
     @contextmanager
     def filesystem_probe_connection(self):
         """Open a transient connection and stop its thread before FUSE forks."""
+        if self._uses_openssh:
+            from .openssh import OpenSSHMaster
+
+            master = OpenSSHMaster(self.username, self.host, self._connection_config.port,
+                                   self.key_filename,
+                                   connect_timeout=self.connect_timeout)
+            try:
+                yield master.generation()
+            finally:
+                try:
+                    master.close()
+                except Exception as exc:
+                    raise SSHProbeCleanupError("Could not stop OpenSSH filesystem probe") from exc
+            return
         client = self._open_client()
         try:
             yield client
         finally:
             _close_probe_client(client, self.connect_timeout)
+
+    def filesystem_probe_active(self, client) -> bool:
+        """Whether a transient startup probe can be reused for another root."""
+        if self._uses_openssh:
+            return client.is_active()
+        transport = client.get_transport()
+        return transport is not None and transport.is_active()
 
     def filesystem_identity(self, probe_client=None):
         """The device id of this root (stat -c %d), on this host and port.
@@ -932,22 +979,36 @@ class SSHBackend(Backend):
                         raise socket.timeout("filesystem probe timed out")
                     return left
 
-                transport = client.get_transport()
-                open_timeout = remaining()
-                try:
-                    channel = transport.open_session(timeout=open_timeout)
-                except Exception as exc:
-                    if probe_client is not None and is_channel_open_timeout(exc):
-                        raise SSHProbeOpenTimeout(str(exc)) from exc
-                    raise
-                try:
-                    rc, output = run_channel_command(channel, cmd, remaining)
-                    text = output.decode(errors="replace").strip()
-                    if rc != 0 or not text.isdigit():
-                        raise ValueError(f"unusable stat output (exit {rc})")
-                    return (self.host, self.port, int(text))
-                finally:
-                    channel.close()
+                if self._uses_openssh:
+                    from .openssh_pool import run_mux_command
+
+                    def open_command(cmd, inp, out, err):
+                        open_timeout = remaining()
+                        try:
+                            return client.open_command(cmd, inp, out, err, open_timeout)
+                        except TimeoutError as exc:
+                            if probe_client is not None:
+                                raise SSHProbeOpenTimeout(str(exc)) from exc
+                            raise
+
+                    rc, output = run_mux_command(open_command, cmd, remaining, output_limit=64)
+                else:
+                    transport = client.get_transport()
+                    open_timeout = remaining()
+                    try:
+                        channel = transport.open_session(timeout=open_timeout)
+                    except Exception as exc:
+                        if probe_client is not None and is_channel_open_timeout(exc):
+                            raise SSHProbeOpenTimeout(str(exc)) from exc
+                        raise
+                    try:
+                        rc, output = run_channel_command(channel, cmd, remaining)
+                    finally:
+                        channel.close()
+                text = output.decode(errors="replace").strip()
+                if rc != 0 or not text.isdigit():
+                    raise ValueError(f"unusable stat output (exit {rc})")
+                return (self.host, self.port, int(text))
         except (SSHProbeCleanupError, SSHProbeOpenTimeout):
             raise
         except Exception as exc:
@@ -1005,8 +1066,9 @@ class SSHBackend(Backend):
             # started and did not finish (CommandTimeout) is not: the hash
             # runs too long for this file, or the member runs exec but never
             # answers (ForceCommand internal-sftp), and would every time.
-            # That, and a command that ran without a digest, is
-            # ChecksumUnavailable.
+            # That, and a command that reported its exit without a digest,
+            # is ChecksumUnavailable. A session that disappeared without
+            # reporting an exit status is retryable.
             if (
                 remote_error is not None
                 and not isinstance(remote_error, CommandTimeout)

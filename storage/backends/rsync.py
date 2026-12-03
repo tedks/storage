@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .base import Backend, BackendType
+from .openssh import _pid_exited, open_pidfd
 from .ssh import SSHBackend, SSHTransportRegistry
 from .ssh_mux import ControlSockets
 
@@ -91,7 +92,8 @@ class RsyncBackend(SSHBackend):
     rsync_args : list, optional
         Extra arguments passed to rsync (e.g. ['--bwlimit=1000']). A mount
         validates their upload behavior and rejects options it cannot
-        safely probe.
+        safely probe. Owned OpenSSH also requires probe-safe arguments
+        for direct backend construction.
     compress : bool
         Enable rsync compression (-z). Default True for remote transfers.
     control_sockets : ControlSockets, optional
@@ -103,13 +105,18 @@ class RsyncBackend(SSHBackend):
     def __init__(self, name: str, host: str, remote_path: str,
                  username: str, password: Optional[str] = None,
                  key_filename: Optional[str] = None,
-                 port: int = 22, speed_priority: int = 50,
+                 port: Optional[int] = 22, speed_priority: int = 50,
                  connect_timeout: float = 10.0,
                  rsync_args: Optional[List[str]] = None,
                  compress: bool = True,
                  control_sockets: Optional[ControlSockets] = None, *,
                  bulk_capacity_wait_timeout: Optional[float] = None,
-                 transport_registry: Optional[SSHTransportRegistry] = None):
+                 transport_registry: Optional[SSHTransportRegistry] = None,
+                 ssh_transport: str = "paramiko"):
+        # Take an immutable snapshot before validating or registering a root.
+        args = tuple(rsync_args or ())
+        if ssh_transport == "openssh":
+            self._check_probe_argv(name, args)
         super().__init__(
             name=name,
             host=host,
@@ -122,11 +129,10 @@ class RsyncBackend(SSHBackend):
             connect_timeout=connect_timeout,
             bulk_capacity_wait_timeout=bulk_capacity_wait_timeout,
             transport_registry=transport_registry,
+            ssh_transport=ssh_transport,
         )
         self.backend_type = BackendType.RSYNC
-        # A later mutation of the caller's list must not change the options
-        # after startup has validated them.
-        self._rsync_args = tuple(rsync_args or ())
+        self._rsync_args = args
         self._compress = compress
         self._control_sockets = control_sockets
         self.logger = logging.getLogger(__name__)
@@ -156,6 +162,8 @@ class RsyncBackend(SSHBackend):
         return " ".join(parts)
 
     def _reset_shared_connection(self) -> None:
+        if self._uses_openssh:
+            return
         if self._control_sockets is not None:
             self._control_sockets.reset(
                 self.username, self.host, self.port, self.key_filename)
@@ -169,7 +177,7 @@ class RsyncBackend(SSHBackend):
 
     def _rsync_argv(self, src: str, dst: str, *,
                     extra_args=(), ssh_cmd: Optional[str] = None) -> List[str]:
-        """Pure argv construction shared by remote uploads and local probes."""
+        """Build the command for a remote upload or local probe."""
         cmd = ["rsync", "-a", f"--partial-dir={_PARTIAL_DIR}", "-s"]
         if self._compress:
             cmd.append("-z")
@@ -177,12 +185,18 @@ class RsyncBackend(SSHBackend):
             cmd.extend(["-e", ssh_cmd])
         cmd.extend(self._rsync_args)
         cmd.extend(extra_args)
+        if self._uses_openssh:
+            # A local filename can start with a dash or contain a colon.
+            # Keep it local and outside rsync's option parsing.
+            src = str(Path(src).absolute())
+            cmd.append("--")
         cmd.extend([src, dst])
         return cmd
 
-    def _check_probe_argv(self) -> None:
+    @staticmethod
+    def _check_probe_argv(name, rsync_args) -> None:
         """Reject options that cannot be safely tested in isolated scratch."""
-        for index, arg in enumerate(self._rsync_args, start=1):
+        for index, arg in enumerate(rsync_args, start=1):
             if isinstance(arg, str) and arg in _PROBE_SAFE_FLAGS:
                 continue
             if isinstance(arg, str) and re.fullmatch(r"--bwlimit=[0-9]+[kKmMgG]?", arg):
@@ -191,11 +205,11 @@ class RsyncBackend(SSHBackend):
             # they may contain private paths or credentials.
             label = ""
             if isinstance(arg, str) and arg.startswith("--"):
-                name = arg.partition("=")[0]
-                if re.fullmatch(r"--[a-z][a-z-]*", name):
-                    label = f" ({name})"
+                option_name = arg.partition("=")[0]
+                if re.fullmatch(r"--[a-z][a-z-]*", option_name):
+                    label = f" ({option_name})"
             raise RsyncUploadContractError(
-                f"rsync member {self.name}: argument {index}{label} cannot be "
+                f"rsync member {name}: argument {index}{label} cannot be "
                 "safely validated for selected uploads"
             )
 
@@ -207,7 +221,7 @@ class RsyncBackend(SSHBackend):
         A local passing probe checks selection semantics, not remote host
         availability or remote rsync compatibility.
         """
-        self._check_probe_argv()
+        self._check_probe_argv(self.name, self._rsync_args)
         stamp = 1_700_000_000_000_000_000
         cases = (
             ("equal-size-mtime", b"new bytes", b"old bytes", stamp, stamp),
@@ -270,10 +284,14 @@ class RsyncBackend(SSHBackend):
 
         Raises RuntimeError on non-zero exit code.
         """
-        cmd = self._rsync_argv(
-            src, dst, extra_args=extra_args or (),
-            ssh_cmd=self._build_rsync_ssh_cmd(),
-        )
+        if self._uses_openssh:
+            with self._pool.rsync_options(root=self._root_availability) as (options, launch):
+                return self._run_rsync_with_shell(
+                    src, dst, extra_args, shlex.join(["ssh", *options]), launch)
+        return self._run_rsync_with_shell(src, dst, extra_args, self._build_rsync_ssh_cmd())
+
+    def _run_rsync_with_shell(self, src, dst, extra_args, ssh_cmd, launch=None):
+        cmd = self._rsync_argv(src, dst, extra_args=extra_args or (), ssh_cmd=ssh_cmd)
 
         self.logger.debug("rsync: %s", " ".join(cmd))
 
@@ -286,17 +304,17 @@ class RsyncBackend(SSHBackend):
         # EOF until the master exits (older OpenSSH releases keep stderr).
         with tempfile.TemporaryFile("w+", errors="replace") as out, \
                 tempfile.TemporaryFile("w+", errors="replace") as err:
-            completed = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=err,
-                timeout=rsync_timeout,
-            )
+            if launch is None:
+                returncode = subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                    timeout=rsync_timeout,
+                ).returncode
+            else:
+                returncode = self._run_openssh_rsync(cmd, out, err, rsync_timeout, launch)
             out.seek(0)
             err.seek(0)
             result = subprocess.CompletedProcess(
-                cmd, completed.returncode, out.read(), err.read())
+                cmd, returncode, out.read(), err.read())
 
         if result.returncode != 0:
             self.logger.warning(
@@ -313,6 +331,19 @@ class RsyncBackend(SSHBackend):
 
         return result
 
+    @staticmethod
+    def _run_openssh_rsync(cmd, out, err, timeout, launch):
+        with launch(cmd, out, err) as process:
+            # Observing exit without reaping keeps the private group ID
+            # pinned until the pool has signalled any remaining passengers.
+            pidfd = open_pidfd(process.pid)
+            try:
+                if not _pid_exited(pidfd, timeout):
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+            finally:
+                os.close(pidfd)
+        return process.returncode
+
     # ------------------------------------------------------------------ #
     # Override write transfer to use rsync; reads use inherited SFTP
     # ------------------------------------------------------------------ #
@@ -323,6 +354,8 @@ class RsyncBackend(SSHBackend):
     # beneficial for writes where delta compression matters.
 
     def sync_upload_capacity(self) -> Optional[int]:
+        if self._uses_openssh:
+            return super().sync_upload_capacity()
         # The transfer runs over the OpenSSH master, not the SFTP pool; only
         # the brief parent mkdir takes a background SFTP lease. The 8-worker
         # remote limit (storage.sync.sync_worker_limit) covers it.

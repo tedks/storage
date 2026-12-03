@@ -3,6 +3,7 @@ import shutil
 import threading
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from click.testing import CliRunner
 
 from storage.backends.local import LocalBackend
 from storage.backends.base import is_interactive_request
-from storage.backends.ssh import SSHBackend, SSHTransportRegistry
+from storage.backends.ssh import SSHBackend, SSHProbeCleanupError, SSHTransportRegistry
 from storage.cli import main
 from storage.cli_mount import shared_filesystems
 
@@ -1001,6 +1002,114 @@ class TestSharedFilesystems(unittest.TestCase):
                                  (bad.probes, left.probes, right.probes))
                 self.assertTrue(all(client.closed for client in bad.clients + left.clients))
 
+    def test_openssh_replacement_waits_for_probe_cleanup(self):
+        for cleanup_fails in (False, True):
+            with self.subTest(cleanup_fails=cleanup_fails):
+                registry = SSHTransportRegistry()
+                backends = {
+                    name: SSHBackend(name, "h.example", f"/srv/{name}", "u",
+                                     transport_registry=registry, ssh_transport="openssh")
+                    for name in ("bad", "left", "right")
+                }
+                events = []
+
+                class FakeMaster:
+                    def __init__(self, *args, **kwargs):
+                        self.active = True
+
+                    def generation(self):
+                        events.append("open")
+                        return self
+
+                    def is_active(self):
+                        return self.active
+
+                    def open_command(self, command, *args):
+                        events.append(command)
+                        if command.endswith("/srv/bad"):
+                            self.active = False
+                            raise EOFError("probe transport lost")
+                        return 0, b"7\n"
+
+                    def close(self):
+                        if not self.active and cleanup_fails:
+                            events.append("cleanup failed")
+                            raise OSError("probe owner did not stop")
+                        events.append("closed")
+
+                def run_command(open_command, command, remaining, *, output_limit):
+                    return open_command(command, None, None, None)
+
+                with patch("storage.backends.openssh.OpenSSHMaster", FakeMaster), patch(
+                    "storage.backends.openssh_pool.run_mux_command", side_effect=run_command,
+                ):
+                    if cleanup_fails:
+                        with self.assertRaisesRegex(SSHProbeCleanupError, "Could not stop"):
+                            shared_filesystems(backends)
+                    else:
+                        self.assertEqual([["left", "right"]], shared_filesystems(backends))
+
+                expected = ["open", "stat -L -c %d -- /srv/bad"]
+                if cleanup_fails:
+                    expected.append("cleanup failed")
+                else:
+                    expected.extend([
+                        "closed", "open", "stat -L -c %d -- /srv/left",
+                        "stat -L -c %d -- /srv/right", "closed",
+                    ])
+                self.assertEqual(expected, events)
+
+    def test_openssh_probe_replaces_live_owner_only_on_session_open_timeout(self):
+        for open_times_out in (False, True):
+            with self.subTest(open_times_out=open_times_out):
+                registry = SSHTransportRegistry()
+                backends = {
+                    name: SSHBackend(name, "h.example", f"/srv/{name}", "u",
+                                     transport_registry=registry, ssh_transport="openssh")
+                    for name in ("bad", "left", "right")
+                }
+                events = []
+
+                class FakeMaster:
+                    def generation(self):
+                        events.append("open master")
+                        return self
+
+                    def is_active(self):
+                        return True
+
+                    def open_command(self, command, stdin_fd, stdout_fd, stderr_fd, timeout):
+                        root = command.rsplit("/", 1)[-1]
+                        events.append(f"open {root}")
+                        if root == "bad" and open_times_out:
+                            raise TimeoutError("OpenSSH mux response timed out")
+
+                        def wait(timeout):
+                            if root == "bad":
+                                raise TimeoutError("OpenSSH session wait timed out")
+                            return 0
+
+                        @contextmanager
+                        def session():
+                            if root != "bad":
+                                os.write(stdout_fd, b"7\n")
+                            yield SimpleNamespace(wait=wait)
+
+                        return session()
+
+                    def close(self):
+                        events.append("close master")
+
+                with patch("storage.backends.openssh.OpenSSHMaster",
+                           side_effect=lambda *args, **kwargs: FakeMaster()):
+                    self.assertEqual([["left", "right"]], shared_filesystems(backends))
+
+                expected = ["open master", "open bad"]
+                if open_times_out:
+                    expected.extend(["close master", "open master"])
+                expected.extend(["open left", "open right", "close master"])
+                self.assertEqual(expected, events)
+
     def test_shared_failed_connect_skips_only_its_identity(self):
         registry = SSHTransportRegistry()
         bad = _fake("bad", "h.example", registry=registry, fail=True)
@@ -1090,6 +1199,7 @@ backends = [
                 opened = []
 
                 def open_client(backend):
+                    self.assertTrue(all(c.closed and c.transport.joined for c in clients))
                     member = SimpleNamespace(commands=[], probe_results={}, fs=(0, b"7\n"))
                     client = _FakeClient(member)
                     clients.append(client)

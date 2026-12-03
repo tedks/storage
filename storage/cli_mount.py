@@ -47,30 +47,31 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
                 if on_host[(backend.host, backend.port)] < 2 or scope in failed_connections:
                     continue
                 if backend.shares_transport():
-                    client = clients.get(scope)
-                    if client is not None:
-                        transport = client.get_transport()
-                        if transport is None or not transport.is_active():
-                            # A previous root lost the authenticated connection.
-                            # Try this root on a fresh one and let the stack
-                            # close and join both transports before daemonizing.
-                            client = None
-                    if client is None:
+                    cached = clients.get(scope)
+                    if cached is not None and not backend.filesystem_probe_active(cached[0]):
+                        del clients[scope]
+                        # Finish teardown before opening a replacement for this identity.
+                        cached[1].close()
+                        cached = None
+                    if cached is None:
+                        connection = probes.enter_context(ExitStack())
                         try:
-                            client = probes.enter_context(backend.filesystem_probe_connection())
+                            client = connection.enter_context(backend.filesystem_probe_connection())
                         except SSHProbeCleanupError:
                             raise
                         except Exception:
                             failed_connections.add(scope)
                             continue
-                        clients[scope] = client
+                        clients[scope] = (client, connection)
+                    else:
+                        client, connection = cached
                     try:
                         identity = backend.filesystem_identity(client)
                     except SSHProbeOpenTimeout as exc:
                         backend.logger.debug("member %s: filesystem probe failed: %s", name, exc)
-                        # The reader can still report active after a silent peer.
-                        # ExitStack owns cleanup; only reuse needs to stop here.
+                        # The connection can still report active after a silent peer.
                         del clients[scope]
+                        connection.close()
                         continue
                 else:
                     identity = backend.filesystem_identity()
@@ -351,6 +352,7 @@ def mount(
     backends = create_storage_members(
         resolved.member_specs, resolved.key_file,
         display_names=resolved.member_display_names,
+        ssh_transport=resolved.ssh_transport,
         bulk_capacity_wait_timeout=resolved.bulk_capacity_wait_timeout,
     )
     if resolved.max_sync_workers is not None:
@@ -413,7 +415,7 @@ def mount(
         f"{max(fresh_window, resolved.listing_max_stale)}s"
     )
     if resolved.enable_watchers:
-        non_watchable = [n for n, b in backends.items() if not b.supports_push_invalidation()]
+        non_watchable = [n for n, b in backends.items() if b.requires_pull_revalidation()]
         if non_watchable:
             click.echo(
                 f"  Invalidation: push (watch-capable members) + pull, {pull} "

@@ -64,6 +64,14 @@ class CommandChannelClosed(EOFError):
     """A command channel closed without EOF or an exit status."""
 
 
+class SSHTransportError(ConnectionError):
+    """A known failure to establish or retain the SSH transport."""
+
+
+class SessionClosed(ConnectionError):
+    """An SSH session ended without a remote status or confirmed transport loss."""
+
+
 class MemberUnavailable(ConnectionError):
     """The pool could not serve a request: the member is down, closed, its
     reconnect is in progress, or no channel came free in time.
@@ -131,9 +139,9 @@ class _Verdict(enum.IntEnum):
 def _verdict(exc: Optional[BaseException]) -> _Verdict:
     if exc is None or isinstance(exc, MemberUnavailable):
         return _Verdict.HEALTHY
-    if isinstance(exc, (socket.timeout, CommandChannelClosed)):
+    if isinstance(exc, (socket.timeout, CommandChannelClosed, SessionClosed)):
         return _Verdict.PROBE
-    if isinstance(exc, EOFError):
+    if isinstance(exc, (EOFError, SSHTransportError)):
         return _Verdict.TRANSPORT
     if isinstance(exc, paramiko.SSHException):
         # paramiko's SFTP client reports a lost connection this way too
@@ -404,6 +412,8 @@ class SFTPLease:
 # Command output above this is refused: the commands run here print a digest
 # or an attribute value.
 MAX_COMMAND_OUTPUT = 1024 * 1024
+DEFAULT_SFTP_CHANNELS = 4
+DEFAULT_EXEC_CHANNELS = 2
 
 
 class RootAvailability:
@@ -477,9 +487,9 @@ class MemberConnection:
         retry_interval: float,
         bulk_wait: Optional[float] = None,
         bulk_capacity_wait_timeout: Optional[float] = None,
-        sftp_channels: int = 4,
+        sftp_channels: int = DEFAULT_SFTP_CHANNELS,
         interactive_reserve: int = 1,
-        exec_channels: int = 2,
+        exec_channels: int = DEFAULT_EXEC_CHANNELS,
         stall_limit: int = 2,
         on_availability: Optional[Callable[[bool], None]] = None,
         sftp_client_factory: Optional[Callable] = None,

@@ -382,14 +382,12 @@ again. The member's size and mtime are recorded when the file is fetched or
 synced, and each check compares against them; they are also kept in a
 read-only `user.storage.member_stat` xattr on the cached file. Check times
 are kept in memory, so after a restart each cached file is checked at its
-first open. Each check is a remote round trip on the single FUSE thread:
-the first open after a member silently drops off can wait for the SSH
-connect timeout (10 s by default) three times over (the request, a probe
-of the connection, and a reconnect) before the member is marked
-unavailable. A member whose connection still answers while its requests
-time out (a hung remote disk) costs the request and a probe each time,
-and is marked unavailable after two such timeouts in a row. Walking a large cached tree after the age costs one
-round trip per file.
+first open. With the default Paramiko transport, the first open after a
+member silently drops off can spend the SSH connect timeout (10 s by
+default) on each of the request, a connection probe and a reconnect.
+When the connection answers but the member repeatedly times out, Paramiko
+backs off that root after two consecutive stalls. Walking a large cached
+tree after the age costs one round trip per file.
 
 Directory listings follow the same policy. With watchers off, a listing
 is fresh for `readdir_ttl` seconds (default: `revalidate_after`, so 60):
@@ -536,11 +534,37 @@ SSH member no longer shows as the directory or file it names on that host.
 A name that was cached before this changed keeps its cached view until it
 is evicted.
 
+#### OpenSSH transport
+
+Set `ssh_transport = "openssh"` in a mount profile to carry SFTP, remote
+commands, rsync uploads and inotify watches over one authenticated SSH
+connection per compatible identity. Storage groups roots by the configured
+SSH host token, user, port, key and connection settings. An alias can carry
+its own routing or trust settings in your OpenSSH config. OpenSSH
+authenticates in batch mode using keys or an agent. The server's host key
+must already be trusted in the configured known-hosts files. Storage
+refuses unknown or changed keys and leaves existing host keys intact.
+
+On connection, Storage checks up to six simultaneous sessions, the total
+default Paramiko session budget. At two
+or more sessions it keeps a slot available for foreground operations.
+A host must allow at least three sessions for Storage to run its watcher
+alongside foreground operations and transfers. With a single session,
+foreground and bulk operations take turns. Pull revalidation bounds the
+listing age even when the watch is unavailable. The same-filesystem check
+can briefly authenticate before the mount starts serving and closes its
+probe before that serving connection opens.
+
+OpenSSH uses the configured operation timeouts and the owned master's
+failure signal. Automatic per-root backoff after confirmed remote stalls
+is currently a Paramiko feature.
+
+Profiles that omit the selector use `ssh_transport = "paramiko"`.
+
 #### SSH host keys
 
 There is no host-key setting yet: host-key verification is not configurable,
-and the three SSH code paths behave as follows. Which ones a mount uses
-depends on its members:
+and the default `paramiko` transport uses the following SSH paths:
 
 - **`ssh://` members** use paramiko (`SSHBackend`) for everything: reads,
   metadata and writes. It uses `AutoAddPolicy` without loading any
@@ -867,6 +891,7 @@ has been run against a real host since the field use above.
 Implemented:
 
 - Local, SSH/SFTP and rsync storage members (SFTP for reads, rsync for writes); one Paramiko connection per compatible SSH identity within the mount, with a shared pool of SFTP channels
+- Opt-in mount-owned OpenSSH transport shares the authenticated connection across compatible roots for SFTP, commands, rsync, and remote watches
 - Directory listings fresh for `revalidate_after` and refreshed in the background after it, answering `stat` and missing names without a member round trip
 - Local cache with LRU eviction, revalidated against the member on open (`revalidate_after`); streaming cold reads with background prefetch that stops when readers close early (`streaming_keep_after_close`)
 - Member timestamps and stat attributes preserved on regular-file cache fills, including streaming reads. Legacy CLEAN cache entries report recovered source mtime when their recorded evidence agrees.
