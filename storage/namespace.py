@@ -289,15 +289,17 @@ class NamespaceService:
         except sqlite3.Error as exc:
             self.logger.debug("Could not load directory observations: %r", exc)
             return
-        for path, payload in rows:
+        for path, payload, invalidated in rows:
             try:
                 identities, raw_names, raw_attrs, unknown = json.loads(payload)
                 members = {name for name, identity in identities.items()
                            if self._observation_identity.get(name) == identity}
-                member_names = {name: set(raw_names[name]) for name in members if name in raw_names}
+                member_names = {name: set(raw_names[name]) - invalidated for name in members if name in raw_names}
                 if not member_names:
                     continue
-                attrs = {name: raw_attrs[name] for name in member_names if name in raw_attrs}
+                attrs = {name: {child: attr for child, attr in raw_attrs[name].items()
+                                if child not in invalidated}
+                         for name in member_names if name in raw_attrs}
                 local = self._local_listing(path)
                 for names in member_names.values():
                     local.update(names)
@@ -309,7 +311,7 @@ class NamespaceService:
             self.dir_cache[path] = member_names
             self._view_inputs[path] = (local, member_names, splits, 0.0)
             self.readdir_snapshot[path] = (float("-inf"), entries)
-            self.entry_attrs[path] = (float("-inf"), attrs, set(unknown))
+            self.entry_attrs[path] = (float("-inf"), attrs, set(unknown) | invalidated)
             self._fresh_members[path] = set()
 
     def _persist_observation(self, path, snapshot, names):
@@ -419,10 +421,10 @@ class NamespaceService:
         # canonical name (foo).
         canonical = self.resolve_path(path).canonical_path
         parent = canonicalize_virtual_path(str(Path(canonical).parent))
-        parent_observation = None
-        with self.dir_cache_lock:
-            self.dir_cache.pop(path, None)
-            with self.listing_lock:
+        names = {Path(path).name, Path(canonical).name}
+        with self._observation_lock:
+            with self.dir_cache_lock, self.listing_lock:
+                self.dir_cache.pop(path, None)
                 self._drop_stat_memo_locked({path, canonical})
                 self._listing_as_of.pop(path, None)
                 if path in self._listings_in_flight:
@@ -433,14 +435,7 @@ class NamespaceService:
                 self._fresh_members.pop(path, None)
                 if parent != path:
                     self._forget_listed_name_locked(path, canonical, parent)
-                    snapshot = self.readdir_snapshot.get(parent)
-                    if snapshot is not None:
-                        parent_observation = (snapshot, self.dir_cache.get(parent, {}))
-        if parent_observation is None:
-            self._drop_observations(path, parent)
-        else:
-            self._drop_observations(path)
-            self._persist_observation(parent, *parent_observation)
+            self._persist_child_invalidation(path, parent, names)
 
     def record_local_child(self, resolved: ResolvedPath):
         """Keep observed siblings while replacing a locally changed child's contribution."""
@@ -448,49 +443,60 @@ class NamespaceService:
         canonical = Path(resolved.canonical_path).name
         name = Path(resolved.requested_path).name
         present = not self.is_hidden_entry(name) and os.path.lexists(resolved.cache_path)
-        with self.dir_cache_lock, self.listing_lock:
-            if parent in self._listings_in_flight:
-                self._listing_generation[parent] += 1
-            snapshot = self.readdir_snapshot.get(parent)
-            inputs = self._view_inputs.get(parent)
-            if snapshot is None or inputs is None:
-                return
-            previous, member_names, splits, wall = inputs
-            changed_names = {name, canonical}
-            members = {
-                member: children - {canonical, name}
-                if resolved.backend_name in (None, member) else children
-                for member, children in member_names.items()
-            }
-            # Drop generated conflict aliases, keeping literal children
-            # with the same spelling that were part of the raw listing.
-            aliases = {f"{canonical}.{member}" for member in self.backends}
-            synthetic = aliases - previous
-            if resolved.backend_name is not None:
-                synthetic.intersection_update({name})
-            retained = {child for child in changed_names if any(child in names for names in members.values())}
-            entries = (previous - changed_names) | retained
-            visible = (set(snapshot[1]) - changed_names - synthetic) | retained
-            if present:
-                entries.add(name)
-                visible.add(name)
-            self.dir_cache[parent] = members
-            self._view_inputs[parent] = (
-                entries, members, {key: value for key, value in splits.items() if key != canonical},
-                wall,
-            )
-            snapshot = (float("-inf"), sorted(visible))
-            self.readdir_snapshot[parent] = snapshot
-            if parent in self.entry_attrs:
-                _, attrs, unknown = self.entry_attrs[parent]
-                for member_attrs in attrs.values():
-                    for changed in changed_names:
-                        member_attrs.pop(changed, None)
-                self.entry_attrs[parent] = (float("-inf"), attrs, unknown | changed_names)
-            self._fresh_members[parent] = set()
-            if self.desktop_additions is not None:
-                self.desktop_additions.published(parent, self.listing_limit)
-        self._persist_observation(parent, snapshot, members)
+        with self._observation_lock:
+            with self.dir_cache_lock, self.listing_lock:
+                self._record_local_child_locked(resolved, parent, canonical, name, present)
+            self._persist_child_invalidation(resolved.requested_path, parent, {name, canonical})
+
+    def _persist_child_invalidation(self, path, parent, names):
+        """Persist a small child delta with the observation lock held."""
+        try:
+            self.state_manager.delete_directory_observations((path,), parent=parent, names=names)
+        except (OSError, sqlite3.Error) as exc:
+            self.logger.debug("Could not discard a child observation: %r", exc)
+
+    def _record_local_child_locked(self, resolved, parent, canonical, name, present):
+        if parent in self._listings_in_flight:
+            self._listing_generation[parent] += 1
+        snapshot = self.readdir_snapshot.get(parent)
+        inputs = self._view_inputs.get(parent)
+        if snapshot is None or inputs is None:
+            return
+        previous, member_names, splits, wall = inputs
+        changed_names = {name, canonical}
+        members = {
+            member: children - {canonical, name}
+            if resolved.backend_name in (None, member) else children
+            for member, children in member_names.items()
+        }
+        # Drop generated conflict aliases, keeping literal children
+        # with the same spelling that were part of the raw listing.
+        aliases = {f"{canonical}.{member}" for member in self.backends}
+        synthetic = aliases - previous
+        if resolved.backend_name is not None:
+            synthetic.intersection_update({name})
+        retained = {child for child in changed_names if any(child in names for names in members.values())}
+        entries = (previous - changed_names) | retained
+        visible = (set(snapshot[1]) - changed_names - synthetic) | retained
+        if present:
+            entries.add(name)
+            visible.add(name)
+        self.dir_cache[parent] = members
+        self._view_inputs[parent] = (
+            entries, members, {key: value for key, value in splits.items() if key != canonical},
+            wall,
+        )
+        snapshot = (float("-inf"), sorted(visible))
+        self.readdir_snapshot[parent] = snapshot
+        if parent in self.entry_attrs:
+            _, attrs, unknown = self.entry_attrs[parent]
+            for member_attrs in attrs.values():
+                for changed in changed_names:
+                    member_attrs.pop(changed, None)
+            self.entry_attrs[parent] = (float("-inf"), attrs, unknown | changed_names)
+        self._fresh_members[parent] = set()
+        if self.desktop_additions is not None:
+            self.desktop_additions.published(parent, self.listing_limit)
 
     def invalidate_listing_subtree(self, path: str):
         """Drop every listing at or below a directory (rename, rmdir).
@@ -1573,6 +1579,7 @@ class NamespaceService:
         )
 
     def _run_refresh(self, path: str, ticket: _ListingTicket):
+        began = time.monotonic()
         try:
             if not self._listing_shut_down:
                 self._list_members(path, ticket, background=True)
@@ -1583,10 +1590,12 @@ class NamespaceService:
             self.logger.debug("background refresh of %s failed: %s", path, exc)
         finally:
             with self.listing_lock:
-                if self._listing_generation[path] != ticket.generation:
+                if self._listing_generation.get(path) != ticket.generation:
                     # Give sustained local mutations a chance to finish
                     # before trying another full member listing.
-                    self._background_retry_at[path] = time.monotonic() + _SUPERSEDED_REFRESH_DELAY
+                    now = time.monotonic()
+                    delay = max(_SUPERSEDED_REFRESH_DELAY, now - began)
+                    self._background_retry_at[path] = now + delay
                     if len(self._background_retry_at) > self.listing_limit:
                         del self._background_retry_at[next(iter(self._background_retry_at))]
             self._end_listing(path, background=True)

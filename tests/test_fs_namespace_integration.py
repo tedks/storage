@@ -220,6 +220,30 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
                 self.assertEqual(errno.EACCES, failure.exception.errno)
                 self.assertFalse((self.cache / "here/denied.txt").exists())
 
+    def test_whole_file_conflict_alias_preserves_access_denial(self):
+        (self.members[0] / "here/conflict").write_bytes(b"one")
+        (self.members[1] / "here/conflict").write_bytes(b"four")
+        self.assertIn("conflict.second", self.fs.readdir("/here", 0))
+        self.assertEqual(4, self.fs.getattr("/here/conflict.second")["st_size"])
+        denied = PermissionError(errno.EACCES, "the conflict copy cannot be read")
+        with patch.object(self.backends["second"], "copy_to_local", side_effect=denied):
+            with self.assertRaises(FuseOSError) as failure:
+                self.fs.open("/here/conflict.second", os.O_RDONLY)
+            self.assertEqual(errno.EACCES, failure.exception.errno)
+            self.assertFalse((self.cache / "here/conflict.second").exists())
+
+    def test_whole_file_open_does_not_treat_partial_outage_as_absence(self):
+        (self.members[1] / "here/retained").write_bytes(b"prior observation")
+        self.assertIn("retained", self.fs.readdir("/here", 0))
+        self.assertEqual(17, self.fs.getattr("/here/retained")["st_size"])
+        unavailable = self.backends["second"]
+        unavailable.set_available(False)
+        with patch.object(unavailable, "listdir_attrs", side_effect=TimeoutError):
+            self.assertEqual("partial", self.finish(self.start()))
+            with self.assertRaises(FuseOSError) as failure:
+                self.fs.open("/here/retained", os.O_RDONLY)
+            self.assertEqual(errno.EHOSTUNREACH, failure.exception.errno)
+
     def test_cold_scan_and_control_scope_validation(self):
         (self.members[0] / "here/cold.txt").touch()
         self.assertNotIn("/here", self.fs.namespace.readdir_snapshot)
@@ -2524,7 +2548,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         reader = self.fs.open("/before.txt", os.O_RDONLY)
         self.fs.release("/before.txt", reader)
         self.assertIn("before.txt", self.fs.readdir("/", None))
-        self.fs.rename("/before.txt", "/after.txt")
+        with patch.object(self.fs.state_manager, "store_directory_observation",
+                          wraps=self.fs.state_manager.store_directory_observation) as saved:
+            self.fs.rename("/before.txt", "/after.txt")
+            saved.assert_not_called()
         self.fs.destroy("/")
         self.fs = StorageFS(self.cache_dir, self.db_path, self.backends,
                             cache_size=10 * 1024 * 1024, start_sync=False,

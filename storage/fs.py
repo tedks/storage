@@ -36,7 +36,7 @@ from .backends.base import (
 from .backends.rsync import RsyncBackend
 from .backends.ssh_mux import close_shared_control_sockets
 from .backends.ssh_pool import (
-    BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error,
+    BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error, member_failure_errno,
 )
 from .cache import PARTIAL_SUFFIX, CacheFetch, CacheManager
 from .foreground_admission import AdmissionClosed, ForegroundAdmission, validate_cap
@@ -1444,15 +1444,7 @@ class StorageFS(Operations):
                     del self._recheck[canonical_path]
 
     def _select_unpinned_backend_for_read(self, canonical_path: str) -> Optional[Backend]:
-        denial = None
-        try:
-            backend = self.replication_manager.get_backend_for_read(canonical_path)
-        except PermissionError as exc:
-            denial = exc
-            backend = None
-        if backend:
-            return backend
-
+        holders = self.state_manager.get_location_backends(canonical_path)
         available = [b for b in self.backends.values() if b.is_available()]
         if available:
             candidates = available
@@ -1461,17 +1453,21 @@ class StorageFS(Operations):
             # Member cooldown logic prevents tight reconnect loops.
             candidates = [b for b in self.backends.values() if b.supports_reconnect_probe()]
 
-        candidates.sort(key=lambda b: b.speed_priority)
+        candidates.sort(key=lambda b: (b.name not in holders, b.speed_priority))
+        failures = []
         for candidate in candidates:
             try:
-                if candidate.exists(canonical_path):
+                if candidate.exists_or_raise(canonical_path):
                     return candidate
-            except PermissionError as exc:
-                denial = denial or exc
-            except Exception:
+            except FileNotFoundError:
                 continue
-        if denial is not None:
-            raise denial
+            except (BulkCapacityCancelled, BulkCapacityTimeout):
+                raise
+            except Exception as exc:
+                failures.append(member_failure_errno(exc))
+        if failures:
+            error = next((code for code in failures if code != errno.EHOSTUNREACH), failures[0])
+            raise FuseOSError(error)
         return None
 
     # ------------------------------------------------------------------ #
@@ -2352,16 +2348,18 @@ class StorageFS(Operations):
 
             # The probe stays outside the try: its errors propagate, as
             # they always have; only a failed transfer falls back below.
-            if backend and backend.exists(canonical_path):
+            if backend:
                 try:
-                    if self.cache_manager.cache_file(
+                    outcome = self.cache_manager.cache_file_result(
                         resolved.requested_path, backend, source_virtual_path=canonical_path,
-                    ):
+                        strict_source=True,
+                    )
+                    if outcome is not CacheFetch.FAILED:
                         return True
                 except (BulkCapacityCancelled, BulkCapacityTimeout):
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    raise FuseOSError(member_failure_errno(exc)) from exc
 
             # Graceful fallback when a cached copy already exists locally.
             if regular_file_stat(cache_path) is not None:
@@ -2392,14 +2390,14 @@ class StorageFS(Operations):
             # Download to cache
             outcome = self.cache_manager.cache_file_result(
                 resolved.requested_path, backend, canonical_path, member_stat=member_stat,
-                raise_permission_error=True,
+                strict_source=True,
             )
             if outcome == CacheFetch.ALREADY_CACHED and self._drop_unindexed_prefix(canonical_path, cache_path):
                 # A failed stream's prefix was installed before this copy
                 # (whose link then found it): once more, for the whole file.
                 outcome = self.cache_manager.cache_file_result(
                     resolved.requested_path, backend, canonical_path, member_stat=member_stat,
-                    raise_permission_error=True,
+                    strict_source=True,
                 )
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
@@ -2498,9 +2496,12 @@ class StorageFS(Operations):
         if self._try_recompute(resolved):
             return True
 
-        available_backends, _ = self._backend_availability()
-        if not available_backends and self.backends:
-            raise FuseOSError(errno.EHOSTUNREACH)
+        _, unavailable = self._backend_availability()
+        if unavailable:
+            _, known_missing = self.namespace.read_source_hints(resolved)
+            known_holders = self.state_manager.get_location_backends(canonical_path)
+            if any(member in known_holders or member not in known_missing for member in unavailable):
+                raise FuseOSError(errno.EHOSTUNREACH)
 
         # File not available
         return False
@@ -2758,8 +2759,10 @@ class StorageFS(Operations):
                 raise FuseOSError(errno.EINTR) from exc
             except BulkCapacityTimeout as exc:
                 raise FuseOSError(errno.EAGAIN) from exc
-            except PermissionError as exc:
-                raise FuseOSError(exc.errno or errno.EACCES) from exc
+            except Exception as exc:
+                if isinstance(exc, (PermissionError, ConnectionError)) or is_connection_error(exc):
+                    raise FuseOSError(member_failure_errno(exc)) from exc
+                raise
             finally:
                 # The pin belongs to this open (_select_backend_for_read):
                 # one no fetch used (the open attached to a running stream,

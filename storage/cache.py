@@ -18,7 +18,7 @@ from enum import Enum
 from typing import Callable, ContextManager, Optional, List, Set
 
 from .backends.base import Backend, bulk_request
-from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
+from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error
 from .cache_metadata import (
     PARTIAL_SUFFIX, PREFIX_XATTR, copy_member_attributes, regular_file_stat, write_cache_metadata,
 )
@@ -519,7 +519,7 @@ class CacheManager:
 
     def cache_file_result(
         self, virtual_path: str, backend: Backend, source_virtual_path: str = None,
-        *, member_stat=_STAT_NOT_PROBED, raise_permission_error: bool = False,
+        *, member_stat=_STAT_NOT_PROBED, strict_source: bool = False,
     ) -> CacheFetch:
         """
         Download a file from backend into cache
@@ -535,14 +535,15 @@ class CacheManager:
             backend: Backend to download from
             source_virtual_path: Virtual path to read from backend (defaults to virtual_path)
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
-            raise_permission_error: Preserve an access denial as an open error.
+            strict_source: Preserve permission and connection errors for an open.
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
         """
         source_virtual_path = source_virtual_path or virtual_path
         # Member probes: no lock, and their errors propagate as before.
-        if not backend.exists(source_virtual_path):
+        exists = backend.exists_or_raise if strict_source else backend.exists
+        if not exists(source_virtual_path):
             return CacheFetch.FAILED
         if member_stat is _STAT_NOT_PROBED:
             try:
@@ -562,7 +563,7 @@ class CacheManager:
         except (BulkCapacityCancelled, BulkCapacityTimeout):
             raise
         except Exception as e:
-            if raise_permission_error and isinstance(e, PermissionError):
+            if strict_source and (isinstance(e, (PermissionError, ConnectionError)) or is_connection_error(e)):
                 raise
             print(f"Error caching {virtual_path} from {backend.name}: {e}")
             return CacheFetch.FAILED
