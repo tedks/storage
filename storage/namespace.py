@@ -6,6 +6,7 @@ import functools
 import os
 import stat
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -761,6 +762,8 @@ class NamespaceService:
         base_entries: Set[str],
         backend_entries: Optional[Dict[str, Set[str]]] = None,
         size_splits: Optional[Dict[str, Dict[str, int]]] = None,
+        *,
+        locked_records=None,
     ) -> Set[str]:
         """
         Convert raw directory entries into conflict-aware view.
@@ -776,6 +779,8 @@ class NamespaceService:
             with self.dir_cache_lock:
                 backend_entries = dict(self.dir_cache.get(dir_path, {}))
         size_splits = size_splits or {}
+        records = self.checksum_records if locked_records is None else locked_records
+        record_guard = self.checksum_lock if locked_records is None else nullcontext()
 
         aggregated: Dict[str, Set[str]] = {}
         for backend_name, names in backend_entries.items():
@@ -794,9 +799,9 @@ class NamespaceService:
                 continue
 
             canonical = str(Path(dir_path) / name)
-            with self.checksum_lock:
+            with record_guard:
                 checks = [
-                    self.checksum_records.get((canonical, backend))
+                    records.get((canonical, backend))
                     for backend in backend_names
                 ]
             if (
@@ -1313,7 +1318,9 @@ class NamespaceService:
         return first.result()
 
     def poll_desktop_additions(self, arguments):
-        with self.listing_lock:
+        # Keep checksums stable through replay and follow the existing
+        # checksum-to-index-to-listing lock order.
+        with self.checksum_lock, self.listing_lock:
             return self.desktop_additions.poll(arguments, self._current_desktop_addition)
 
     def _current_desktop_addition(self, path, revision, name):
@@ -1327,7 +1334,29 @@ class NamespaceService:
             return False
         names = snapshot[1]
         index = bisect.bisect_left(names, name)
-        return index < len(names) and names[index] == name
+        if index == len(names) or names[index] != name:
+            return False
+        inputs = self._view_inputs.get(path)
+        if inputs is None:
+            return True
+
+        # Hashes can settle within the same scan. Recompute only the raw
+        # names that can present this row, including a possible member alias.
+        entries, member_entries, size_splits, _ = inputs
+        source_names = {name}
+        for backend in self.backends:
+            suffix = f".{backend}"
+            if name.endswith(suffix):
+                source_names.add(name[:-len(suffix)])
+        matching_members = {
+            backend: source_names.intersection(member_names)
+            for backend, member_names in member_entries.items()
+        }
+        visible = self._apply_conflict_view(
+            path, {name} if name in entries else set(), matching_members, size_splits,
+            locked_records=self.checksum_records,
+        )
+        return name in visible
 
     def _finish_progressive(self, path, first):
         with self.listing_lock:
