@@ -62,8 +62,8 @@ class StateManager:
     # dirty_generation: when the stored generation is newer than the one in
     # the incoming row, a write() landed after that row was read, and those
     # columns keep the stored values. Policy columns take the new values;
-    # an older access stamp never replaces a newer one. Access capture
-    # advances past persisted stamps even when wall time is earlier.
+    # an older access stamp never replaces a newer one. These stamps
+    # order accesses and can stay ahead of wall time after a correction.
     # Parameters are a _metadata_row tuple.
     _UPSERT_FILES_SQL = '''
         INSERT INTO files

@@ -716,7 +716,7 @@ Configuration is hierarchical - child directories inherit from parents, with the
 7. Limits of a missed-rename repair: a file that was not cached when its rename was missed can be readable on that member only under the old name; every rename with a member target first writes an intent record, so one fails, with nothing changed, if the cache refuses it (full, no `user.*` xattrs, or a record over 1 MiB, far beyond two PATH_MAX paths, ENAMETOOLONG); a rename interrupted before it settles leaves its intent fencing every target member until resolved
 
 **Cache Management:**
-1. Track file access times for LRU
+1. Track file access order for LRU. The index's access stamp keeps advancing through wall-clock corrections and is used only for ordering.
 2. Evict clean files when space needed
 3. Evict the least recently accessed non-recomputable files first. Reclaim recomputable files in the same access order by truncating them in place to preserve their xattrs.
 4. Never evict dirty (unsynced) files
