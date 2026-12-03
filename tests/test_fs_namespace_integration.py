@@ -194,11 +194,17 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
         (second / "here/known.txt").write_bytes(b"previous")
         self.assertIn("known.txt", self.fs.readdir("/here", 0))
         denied = PermissionError(errno.EACCES, "member denied the request")
-        with patch.object(self.backends["second"], "listdir_attrs", side_effect=denied), \
-             patch.object(self.backends["second"], "lstat", side_effect=denied):
+        unavailable = self.backends["second"]
+        with patch.object(unavailable, "listdir_attrs", side_effect=denied), \
+             patch.object(unavailable, "lstat", side_effect=denied), \
+             patch.object(unavailable, "stat", side_effect=denied), \
+             patch.object(self.fs, "_streaming_reads", True):
             self.assertEqual("partial", self.finish(self.start()))
             self.assertIn("healthy.txt", self.fs.readdir("/here", 0))
             self.assertEqual(8, self.fs.getattr("/here/known.txt")["st_size"])
+            with self.assertRaises(FuseOSError) as lookup_failure:
+                self.fs.namespace.getattr("/here/unknown.txt", read_lookup=True)
+            self.assertEqual(errno.EACCES, lookup_failure.exception.errno)
             with self.assertRaises(FuseOSError) as failure:
                 self.fs.open("/here/unknown.txt", os.O_RDONLY)
             self.assertEqual(errno.EACCES, failure.exception.errno)
