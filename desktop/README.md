@@ -37,9 +37,11 @@ The mount and virtual directory paths each support up to 768 native
 bytes. The UID-checked socket uses a mount generation and a bounded
 journal of up to 128 additions. A monitor polls at roughly 500 ms
 intervals, with at most one query outstanding and a maximum of 16
-monitors in the process. Linux path checks require `openat2` and
-`statx` mount IDs and exclude symlinks and nested mounts. Capture the mount
-ID from cached path resolution before constructing the native monitor.
+monitors in the process. The native tracer requires Linux 6.8 or newer
+for `STATX_MNT_ID_UNIQUE`. Path checks use `openat2` and exclude symlinks
+and nested mounts. The adapter captures the unique mount ID from cached
+path resolution before constructing the GIO monitor. When the unique
+ID is unavailable, GIO monitoring continues without Storage additions.
 The worker matches the socket's generation to a read-only virtual
 attribute of the current FUSE root and verifies the peer's mount
 namespace. A socket left running after a remount cannot establish

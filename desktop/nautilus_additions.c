@@ -183,9 +183,9 @@ static int open_root(const char *mount, gboolean cached_only)
 static guint64 root_mount_id(int root)
 {
     struct statx info;
-    unsigned mask = STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
-    if (statx(root, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, mask, &info) != 0 ||
-        !(info.stx_mask & mask))
+    // Legacy mount IDs can be recycled before the first worker poll.
+    if (statx(root, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_MNT_ID_UNIQUE, &info) != 0 ||
+        !(info.stx_mask & STATX_MNT_ID_UNIQUE))
         return 0;
     return info.stx_mnt_id;
 }
@@ -494,7 +494,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
         } else {
             id = baseline_mount_id(mount);
             if (id == 0)
-                g_warning("Storage desktop additions stopped: could not identify the baseline mount");
+                g_warning("Storage desktop additions stopped: could not capture a unique baseline mount ID");
         }
     }
 

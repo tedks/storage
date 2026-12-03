@@ -11,7 +11,8 @@ static guint nonce_reads;
 static guint baseline_opens;
 static guint root_opens;
 static guint64 replacement_on_root_open;
-static gboolean recycle_identity_on_root_open;
+static gboolean change_generation_on_root_open;
+static gboolean legacy_mount_ids;
 
 long __real_syscall(long number, ...);
 
@@ -32,7 +33,7 @@ long __wrap_syscall(long number, ...)
         else if (++root_opens == 2) {
             if (replacement_on_root_open != 0)
                 resolved_mount = replacement_on_root_open;
-            if (recycle_identity_on_root_open)
+            if (change_generation_on_root_open)
                 resolved_generation = old_generation;
         }
     }
@@ -44,8 +45,11 @@ int __wrap_statx(int fd, const char *path, int flags, unsigned int mask, struct 
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpstr(path, ==, "");
     g_assert_cmpint(flags, ==, AT_EMPTY_PATH | AT_STATX_DONT_SYNC);
-    g_assert_cmpuint(mask, ==, STATX_MNT_ID | STATX_MNT_ID_UNIQUE);
-    *info = (struct statx) { .stx_mnt_id = resolved_mount, .stx_mask = STATX_MNT_ID };
+    g_assert_cmpuint(mask, ==, STATX_MNT_ID_UNIQUE);
+    *info = (struct statx) {
+        .stx_mnt_id = resolved_mount,
+        .stx_mask = legacy_mount_ids ? STATX_MNT_ID : STATX_MNT_ID_UNIQUE,
+    };
     return 0;
 }
 
@@ -126,11 +130,15 @@ int main(void)
     g_assert_no_error(error);
     g_autofree char *endpoint = g_build_filename(mount, "control", NULL);
     g_autofree char *mount_hex = hex_encode(mount);
+
+    legacy_mount_ids = TRUE;
+    g_assert_cmpuint(baseline_mount_id(mount), ==, 0);
+    legacy_mount_ids = FALSE;
     Subscription sub = {
         .mount = mount, .mount_hex = mount_hex, .relative = ".", .directory_hex = "2f",
         .endpoint = endpoint, .attached = 42, .mount_id = baseline_mount_id(mount),
     };
-    g_assert_cmpuint(baseline_opens, ==, 1);
+    g_assert_cmpuint(baseline_opens, ==, 2);
     g_assert_cmpuint(sub.mount_id, ==, 17);
 
     // Replaced before the first worker got any mount or cursor from the socket.
@@ -150,12 +158,12 @@ int main(void)
     resolved_mount = 17;
     replacement_on_root_open = 0;
 
-    // A recycled legacy ID can agree even when the generation changed.
+    // A reply also needs the same root generation at the final check.
     root_opens = 0;
-    recycle_identity_on_root_open = TRUE;
+    change_generation_on_root_open = TRUE;
     g_assert_null(poll_with_reply(&sub, live_generation));
     resolved_generation = live_generation;
-    recycle_identity_on_root_open = FALSE;
+    change_generation_on_root_open = FALSE;
 
     Additions *valid = poll_with_reply(&sub, live_generation);
     g_assert_nonnull(valid);
