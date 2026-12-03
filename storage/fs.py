@@ -50,6 +50,7 @@ from .cache_metadata import (
     PREFIX_XATTR, XATTR_CACHE_METADATA_NAME,
     cache_identity, forget_cached_member_fields, imported_mode_denies_write,
     read_member_baselines, record_native_attributes, regular_file_stat, scan_cache_entries,
+    streaming_prefix_source,
 )
 from .file_config import FileConfig, get_inherited_config
 from .models import FileLocation, FileMetadata, StreamingKeepAfterClose, SyncStatus
@@ -2038,14 +2039,40 @@ class StorageFS(Operations):
     def _release_prefetch_session(self, session: PrefetchSession):
         self._streaming_manager._release_prefetch_session(session)
 
-    def _is_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
-        """Whether the cached file is a failed stream's prefix the index does not describe."""
+    def _unindexed_prefix_marker(self, canonical_path: str, cache_path: Path) -> Optional[bytes]:
         # The usual cached open only needs the local marker check.
         try:
-            os.getxattr(str(cache_path), PREFIX_XATTR)
+            marker = os.getxattr(cache_path, PREFIX_XATTR, follow_symlinks=False)
         except OSError:
+            return None
+        return marker if self.state_manager.get_file_metadata(canonical_path) is None else None
+
+    def _is_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
+        """Whether the cached file is a failed stream's prefix the index does not describe."""
+        return self._unindexed_prefix_marker(canonical_path, cache_path) is not None
+
+    @staticmethod
+    def _prefix_source(cache_path: Path, marker: bytes) -> Optional[str]:
+        local = regular_file_stat(cache_path)
+        return streaming_prefix_source(marker, local) if local is not None else None
+
+    def _check_prefix_refetchable(self, canonical_path: str, cache_path: Path, marker: bytes):
+        if self._prefix_source(cache_path, marker) is None:
+            self.logger.warning("kept streaming prefix with unknown provenance: %s", canonical_path)
+            raise FuseOSError(errno.EIO)
+
+    def _prefix_needs_refetch(self, resolved: ResolvedPath) -> bool:
+        marker = self._unindexed_prefix_marker(resolved.canonical_path, resolved.cache_path)
+        if marker is None:
             return False
-        return self.state_manager.get_file_metadata(canonical_path) is None
+        source = self._prefix_source(resolved.cache_path, marker)
+        backend = self.backends.get(source) if source is not None else None
+        if backend is not None:
+            return backend.is_available()
+        if not self._backend_availability()[0]:
+            return False
+        self.logger.warning("kept streaming prefix without a known source: %s", resolved.canonical_path)
+        raise FuseOSError(errno.EIO)
 
     def _drop_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
         """Remove a promoted prefix from the cache path; True if one was removed.
@@ -2059,8 +2086,10 @@ class StorageFS(Operations):
         """
         removed = False
         with self.state_manager.metadata_lock:
-            if not self._is_unindexed_prefix(canonical_path, cache_path):
+            marker = self._unindexed_prefix_marker(canonical_path, cache_path)
+            if marker is None:
                 return False
+            self._check_prefix_refetchable(canonical_path, cache_path, marker)
             with self._descriptor_guard(canonical_path) as is_open:
                 if not is_open:
                     try:
@@ -2092,19 +2121,25 @@ class StorageFS(Operations):
         """
         aside = cache_path.parent / f".storage-prefix-{secrets.token_hex(8)}{self._PARTIAL_SUFFIX}"
         with self.state_manager.metadata_lock:
-            if not self._is_unindexed_prefix(canonical_path, cache_path):
+            marker = self._unindexed_prefix_marker(canonical_path, cache_path)
+            if marker is None:
                 return None
+            self._check_prefix_refetchable(canonical_path, cache_path, marker)
             with self._descriptor_guard(canonical_path) as is_open:
                 if is_open:
                     return None
                 try:
+                    self._forget_cached_copy_attrs(canonical_path)
                     os.rename(cache_path, aside)
                 except OSError:
                     return None
         return aside
 
-    def _restore_set_aside_prefix(self, canonical_path: str, aside: Path, cache_path: Path, restore: bool):
-        """Put a set-aside prefix back (restore) or discard it after a recompute.
+    def _restore_set_aside_prefix(
+        self, canonical_path: str, aside: Path, cache_path: Path, restore: bool, *,
+        replace_failed_output: bool = True,
+    ):
+        """Put a set-aside prefix back or discard it after a replacement.
 
         The saved copy is removed only once it is back at the cache path or
         a recompute replaced it. Whatever a failed command left at the path
@@ -2127,17 +2162,17 @@ class StorageFS(Operations):
             if self.state_manager.get_file_metadata(canonical_path) is None:
                 with self._descriptor_guard(canonical_path) as is_open:
                     if not is_open:
-                        restored = self._put_back_prefix(aside, cache_path)
+                        restored = self._put_back_prefix(aside, cache_path, replace_failed_output)
         if not restored:
             self.logger.warning(
-                "a cached prefix could not be restored after a failed recompute; kept beside its path",
+                "a cached prefix could not be restored after a failed replacement; kept beside its path",
             )
         self.cache_manager.mark_cache_size_dirty()
 
-    def _put_back_prefix(self, aside: Path, cache_path: Path) -> bool:
+    def _put_back_prefix(self, aside: Path, cache_path: Path, replace_failed_output: bool) -> bool:
         """Move aside back onto cache_path without replacing; caller holds the guards."""
         try:
-            if os.path.lexists(cache_path):
+            if replace_failed_output and os.path.lexists(cache_path):
                 os.unlink(cache_path)  # a failed command's output
         except OSError:
             return False
@@ -2157,6 +2192,34 @@ class StorageFS(Operations):
         except OSError:
             pass  # a second name for the restored prefix; the restart sweep removes it
         return True
+
+    def _fetch_canonical_file(
+        self, resolved: ResolvedPath, backend: Backend, member_stat, confirmed: list, *,
+        preserve_prefix: bool,
+    ) -> CacheFetch:
+        """Use the ordinary confirmed copy, keeping a known-clean prefix through failure."""
+        canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
+        aside = None
+        if preserve_prefix and self._is_unindexed_prefix(canonical_path, cache_path):
+            self._record_streaming_stat("streaming_prefix_refetches", 1)
+            aside = self._set_aside_unindexed_prefix(canonical_path, cache_path)
+            if aside is None and self._is_unindexed_prefix(canonical_path, cache_path):
+                raise FuseOSError(errno.EAGAIN)
+        replaced = False
+        try:
+            outcome = self.cache_manager.cache_file_result(
+                resolved.requested_path, backend, canonical_path, member_stat=member_stat,
+                confirmed=confirmed,
+            )
+            replaced = outcome == CacheFetch.INSTALLED or (
+                outcome == CacheFetch.ALREADY_CACHED and self._whole_file_cached(resolved)
+            )
+            return outcome
+        finally:
+            if aside is not None:
+                self._restore_set_aside_prefix(
+                    canonical_path, aside, cache_path, restore=not replaced, replace_failed_output=False,
+                )
 
     def _ensure_file_in_cache(self, resolved: ResolvedPath, *, require_whole: bool = False) -> bool:
         """
@@ -2222,20 +2285,16 @@ class StorageFS(Operations):
                     member_stat = backend.stat(canonical_path)
                 except Exception:
                     member_stat = None
-            if require_whole and self._is_unindexed_prefix(canonical_path, cache_path):
-                self._discard_prefix_for_refetch(resolved)
             # Download to cache
             confirmed: list = []
-            outcome = self.cache_manager.cache_file_result(
-                resolved.requested_path, backend, canonical_path, member_stat=member_stat,
-                confirmed=confirmed,
+            outcome = self._fetch_canonical_file(
+                resolved, backend, member_stat, confirmed, preserve_prefix=require_whole,
             )
-            if outcome == CacheFetch.ALREADY_CACHED and self._drop_unindexed_prefix(canonical_path, cache_path):
+            if outcome == CacheFetch.ALREADY_CACHED and self._is_unindexed_prefix(canonical_path, cache_path):
                 # A failed stream's prefix was installed before this copy
                 # (whose link then found it): once more, for the whole file.
-                outcome = self.cache_manager.cache_file_result(
-                    resolved.requested_path, backend, canonical_path, member_stat=member_stat,
-                    confirmed=confirmed,
+                outcome = self._fetch_canonical_file(
+                    resolved, backend, member_stat, confirmed, preserve_prefix=True,
                 )
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
@@ -2379,11 +2438,6 @@ class StorageFS(Operations):
             except Exception as exc:
                 self.logger.exception("streaming open failed unexpectedly")
                 raise FuseOSError(errno.EIO) from exc
-            if stream == StreamingOpen.RANGE_UNSUPPORTED and self._is_unindexed_prefix(canonical_path, cache_path):
-                # The open found the file uncached, so this prefix was
-                # promoted during it; the whole-file path would take it for
-                # the file (it serves whatever is cached).
-                stream = StreamingOpen.PREFIX_CACHED
             if stream != StreamingOpen.PREFIX_CACHED:
                 return stream
             self._discard_prefix_for_refetch(resolved)
@@ -2653,6 +2707,11 @@ class StorageFS(Operations):
         """Record a modification of a cached file (see CacheManager.mark_file_dirty)."""
         self.cache_manager.mark_file_dirty(canonical_path, cache_path)
 
+    def _refuse_prefix_write(self, resolved: ResolvedPath):
+        if (resolved.backend_name is None
+                and self._is_unindexed_prefix(resolved.canonical_path, resolved.cache_path)):
+            raise FuseOSError(errno.EROFS)
+
     def truncate(self, path, length, fh=None):
         """Truncate a file"""
         with self._path_locked(self._resolve_path(path).canonical_path):
@@ -2673,13 +2732,16 @@ class StorageFS(Operations):
             raise FuseOSError(errno.EBUSY)
 
         try:
-            self._require_imported_write_permission(cache_path)
-            with open(cache_path, 'r+b') as f:
-                truncated = os.fstat(f.fileno())
-                resized = truncated.st_size != length
-                # A no-op truncate of a view changes no content.
-                if resized or not resolved.backend_name:
-                    f.truncate(length)
+            # Promotion uses the index lock to install the prefix.
+            with self.state_manager.metadata_lock:
+                self._refuse_prefix_write(resolved)
+                self._require_imported_write_permission(cache_path)
+                with open(cache_path, 'r+b') as f:
+                    truncated = os.fstat(f.fileno())
+                    resized = truncated.st_size != length
+                    # A no-op truncate of a view changes no content.
+                    if resized or not resolved.backend_name:
+                        f.truncate(length)
             self.cache_manager.mark_cache_size_dirty()
 
             # Mark as dirty
@@ -2734,6 +2796,7 @@ class StorageFS(Operations):
         read_only = self._is_read_only_open(flags)
         if not read_only:
             self._refuse_fenced_view_write(resolved)
+            self._refuse_prefix_write(resolved)
         cache_path = resolved.cache_path
         prefetch_session: Optional[PrefetchSession] = None
 
@@ -2747,19 +2810,14 @@ class StorageFS(Operations):
         ):
             self._revalidate_cached_file(resolved)
 
-        # A prefix is usable as a best-effort read while every member
-        # reports unavailable. Online, refill it through the normal path.
+        # A known-clean prefix is a best-effort read while its source is
+        # offline. Online, refill it through the normal path.
         canonical_reader = read_only and resolved.backend_name is None
         cached_read = canonical_reader and self.cache_manager.is_cached(resolved.requested_path)
-        refetch_prefix = (
-            cached_read
-            and self._is_unindexed_prefix(resolved.canonical_path, cache_path)
-            and bool(self._backend_availability()[0])
-        )
+        require_whole = canonical_reader and (not cached_read or self._prefix_needs_refetch(resolved))
         if (
             self._streaming_reads
-            and canonical_reader
-            and (not cached_read or refetch_prefix)
+            and require_whole
         ):
             stream = self._open_stream(resolved)
             if stream is None:
@@ -2780,7 +2838,7 @@ class StorageFS(Operations):
                 if not self._ensure_file_in_cache(resolved, require_whole=True):
                     raise FuseOSError(errno.ENOENT)
         else:
-            if not self._ensure_file_in_cache(resolved, require_whole=refetch_prefix):
+            if not self._ensure_file_in_cache(resolved, require_whole=require_whole):
                 raise FuseOSError(errno.ENOENT)
             if not read_only:
                 self._require_imported_write_permission(cache_path)
@@ -2799,8 +2857,13 @@ class StorageFS(Operations):
             # Hold _fd_lock across a by-name os.open AND _fd_map registration
             # so that _invalidate_file_cache (which also holds _fd_lock)
             # cannot unlink the cache file between os.open and registration.
-            with self._fd_lock:
+            # Couple the write check with descriptor acquisition against
+            # a promotion that won after the first check.
+            index_guard = contextlib.nullcontext() if read_only else self.state_manager.metadata_lock
+            with index_guard, self._fd_lock:
                 if real_fd < 0:
+                    if not read_only:
+                        self._refuse_prefix_write(resolved)
                     real_fd = os.open(str(cache_path), flags)
 
                 vfd = self._fd_counter
@@ -2852,12 +2915,14 @@ class StorageFS(Operations):
         """Create a file"""
         resolved = self._resolve_path(path)
         self._refuse_fenced_view_write(resolved)
+        self._refuse_prefix_write(resolved)
         # O_CREAT on an existing read-only member file is refused natively.
         self._require_imported_write_permission(resolved.cache_path)
         cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
 
         try:
-            with self._fd_lock:
+            with self.state_manager.metadata_lock, self._fd_lock:
+                self._refuse_prefix_write(resolved)
                 real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
                 vfd = self._fd_counter
                 self._fd_counter += 1
@@ -3316,7 +3381,7 @@ class StorageFS(Operations):
     def setxattr(self, path, name, value, options, position=0):
         """Set extended attribute"""
         if name in {self.CHECKSUM_XATTR, self.CACHE_STATE_XATTR, self.CACHE_METADATA_XATTR,
-                    self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR}:
+                    self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, PREFIX_XATTR}:
             # Ignore manual writes for derived attrs.
             return
         if name == self.VERIFY_XATTR:
@@ -3358,7 +3423,7 @@ class StorageFS(Operations):
     def removexattr(self, path, name):
         """Remove extended attribute"""
         if name in {self.CHECKSUM_XATTR, self.CACHE_STATE_XATTR, self.CACHE_METADATA_XATTR,
-                    self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR}:
+                    self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, PREFIX_XATTR}:
             # Derived; ignore removals.
             return
         resolved = self._resolve_path(path)

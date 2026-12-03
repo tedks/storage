@@ -21,7 +21,9 @@ from .backends.base import (
 from .backends.local import NOREPLACE_UNSUPPORTED
 from .backends.local import rename_noreplace as _rename_noreplace
 from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error
-from .cache_metadata import PREFIX_XATTR, confirm_member_stat, copy_member_attributes
+from .cache_metadata import (
+    PREFIX_XATTR, confirm_member_stat, copy_member_attributes, streaming_prefix_marker,
+)
 from .control import STAGE_PREFIX, STOPPING_MESSAGE, ControlError, ControlServer, canonical_mountpoint
 from .models import FileLocation, FileMetadata, StreamingKeepAfterClose, SyncStatus
 from .streaming_settings import (
@@ -1720,10 +1722,12 @@ class StreamingReadManager:
                     # A full fetch that loses the install race to this
                     # prefix must not index it (StorageFS._ensure_file_in_cache);
                     # an unmarked prefix is not kept.
-                    os.setxattr(io_fd, PREFIX_XATTR, b"1")
+                    marker = streaming_prefix_marker(session.backend.name, os.fstat(io_fd))
+                    os.setxattr(io_fd, PREFIX_XATTR, marker)
                     os.fsync(io_fd)
             else:
-                os.setxattr(str(session.partial_cache_path), PREFIX_XATTR, b"1")
+                marker = streaming_prefix_marker(session.backend.name, session.partial_cache_path.stat())
+                os.setxattr(str(session.partial_cache_path), PREFIX_XATTR, marker)
 
             final_path.parent.mkdir(parents=True, exist_ok=True)
             # A prefix is kept only for a file the index does not describe
@@ -2632,6 +2636,9 @@ class StreamingReadManager:
             raise exc
 
         final_cache_path = self.cache_manager.get_cache_path(virtual_path)
+        cached = self._cached_outcome(virtual_path, canonical_path)
+        if cached is not None:
+            return cached
         partial_cache_path = self._partial_cache_path(final_cache_path)
         # Prepared under a name of its own and renamed onto the partial path
         # at registration, inside prefetch_sessions_lock: another open that

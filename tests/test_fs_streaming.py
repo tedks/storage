@@ -20,7 +20,9 @@ from storage.backends.base import (
 )
 from storage.backends.local import LocalBackend
 from storage.backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
-from storage.cache_metadata import MEMBER_ATTRS_XATTR, PREFIX_XATTR
+from storage.cache_metadata import (
+    MEMBER_ATTRS_XATTR, PREFIX_XATTR, streaming_prefix_marker, streaming_prefix_source,
+)
 from storage.control import CONTROL_SOCKET_NAME, STAGE_PREFIX, ControlError, request_control_payload
 from storage.fs import StorageFS
 from storage.models import SyncStatus
@@ -2509,7 +2511,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
     def test_unindexed_prefix_is_dropped_only_when_unopened_and_unindexed(self):
         cache_path = self.cache_dir / "p.bin"
         cache_path.write_bytes(b"prefix")
-        os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
+        self._mark_clean_prefix(cache_path)
         with patch.object(self.backend, "is_available", return_value=False):
             vfd = self.fs.open('/p.bin', os.O_RDONLY)
         try:
@@ -2524,7 +2526,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         fh = self.fs.create('/q.bin', 0o644)
         self.fs.release('/q.bin', fh)
         q_path = self.cache_dir / "q.bin"
-        os.setxattr(str(q_path), PREFIX_XATTR, b"1")
+        self._mark_clean_prefix(q_path)
         self.assertFalse(self.fs._drop_unindexed_prefix('/q.bin', q_path))
         self.assertTrue(q_path.exists())
 
@@ -4420,7 +4422,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
                 cache_path = self.cache_dir / name
                 self.assertEqual(cache_path.read_bytes(), payload[:4096])
-                self.assertEqual(os.getxattr(cache_path, PREFIX_XATTR), b"1")
+                marker = os.getxattr(cache_path, PREFIX_XATTR)
+                self.assertEqual(streaming_prefix_source(marker, cache_path.stat()), self.backend.name)
                 self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
                 if mode == "streaming-disabled":
                     self.fs.destroy("/")
@@ -4502,7 +4505,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         from types import SimpleNamespace
         cache_path = self.cache_dir / "derived-prefix.bin"
         cache_path.write_bytes(b"prefix")
-        os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
+        self._mark_clean_prefix(cache_path)
         resolved = self.fs._resolve_path('/derived-prefix.bin')
         engine = self.fs.recompute_engine
         seen = []
@@ -4535,11 +4538,14 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(cache_path.read_bytes(), b"whole recomputed file")
         self.assertEqual(list(self.cache_dir.glob(".storage-prefix-*")), [])
 
+    def _mark_clean_prefix(self, cache_path):
+        marker = streaming_prefix_marker(self.backend.name, cache_path.stat())
+        os.setxattr(cache_path, PREFIX_XATTR, marker)
+
     def _prefix_and_resolved(self, name):
-        from storage.cache_metadata import PREFIX_XATTR
         cache_path = self.cache_dir / name
         cache_path.write_bytes(b"prefix")
-        os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
+        self._mark_clean_prefix(cache_path)
         return cache_path, self.fs._resolve_path('/' + name)
 
     def _assert_prefix_restored(self, cache_path):
@@ -4893,7 +4899,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
             if not planted:
                 planted.append(True)
                 cache_path.write_bytes(payload[:4096])
-                os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
+                self._mark_clean_prefix(cache_path)
             return source
 
         with patch.object(manager, "select_stream_source", side_effect=plant_prefix):
@@ -4905,7 +4911,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         other = self.cache_dir / "held.bin"
         other.write_bytes(b"p" * 100)
-        os.setxattr(str(other), PREFIX_XATTR, b"1")
+        self._mark_clean_prefix(other)
         (self.backend_dir / "held.bin").write_bytes(b"p" * 1024)
         self.backend.set_available(False)
         try:
@@ -4932,6 +4938,88 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     self.fs.open(resolved.requested_path, os.O_RDONLY)
                 self.assertEqual(missing.exception.errno, errno.ENOENT)
                 self._assert_prefix_restored(cache_path)
+
+    def test_unknown_prefix_provenance_preserves_modified_bytes(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                name = f"uncertain-{legacy}.bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                (self.backend_dir / name).write_bytes(b"prefix" + b"more bytes")
+                old_stat = cache_path.stat()
+                cache_path.write_bytes(b"edited")
+                os.utime(cache_path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000))
+                if legacy:
+                    os.setxattr(cache_path, PREFIX_XATTR, b"1")
+                with self.assertRaises(FuseOSError) as refused:
+                    self.fs.open(resolved.requested_path, os.O_RDONLY)
+                self.assertEqual(refused.exception.errno, errno.EIO)
+                self.assertEqual(cache_path.read_bytes(), b"edited")
+                self.backend.set_available(False)
+                try:
+                    self.assertEqual(self._read_whole(resolved.requested_path, 64), b"edited")
+                finally:
+                    self.backend.set_available(True)
+
+    def test_writes_cannot_modify_a_disposable_prefix(self):
+        cache_path, resolved = self._prefix_and_resolved("readonly-prefix.bin")
+        path = resolved.requested_path
+        payload = b"prefix" + b"whole file" * 1024
+        (self.backend_dir / "readonly-prefix.bin").write_bytes(payload)
+        for operation in (
+            lambda: self.fs.open(path, os.O_RDWR),
+            lambda: self.fs.open(path, os.O_RDONLY | os.O_TRUNC),
+            lambda: self.fs.truncate(path, 0),
+            lambda: self.fs.create(path, 0o644),
+        ):
+            with self.assertRaises(FuseOSError) as refused:
+                operation()
+            self.assertEqual(refused.exception.errno, errno.EROFS)
+            self._assert_prefix_restored(cache_path)
+        with patch.object(self.fs, "_streaming_reads", False):
+            self.assertEqual(self._read_whole(path, len(payload)), payload)
+        writable = self.fs.open(path, os.O_RDWR)
+        try:
+            self.assertEqual(self.fs.write(path, b"edited", 0, writable), 6)
+        finally:
+            self.fs.release(path, writable)
+        self.assertEqual(self._read_whole(path, len(payload)), b"edited" + payload[6:])
+
+    def test_failed_whole_file_refetch_preserves_prefix_after_member_selection(self):
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                name = f"copy-failure-{streaming}.bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                (self.backend_dir / name).write_bytes(b"prefix" + b"whole file")
+                with patch.object(self.fs, "_streaming_reads", streaming), \
+                        patch.object(self.backend, "supports_range_reads", return_value=False), \
+                        patch.object(self.backend, "copy_to_local", side_effect=OSError(errno.EIO, "copy failed")) as copy, \
+                        patch.object(self.fs.recompute_engine, "can_recompute", return_value=True), \
+                        patch.object(self.fs.recompute_engine, "recompute_file",
+                                     return_value=SimpleNamespace(success=False)):
+                    with self.assertRaises(FuseOSError):
+                        self.fs.open(resolved.requested_path, os.O_RDONLY)
+                    copy.assert_called_once()
+                self._assert_prefix_restored(cache_path)
+                self.backend.set_available(False)
+                try:
+                    self.assertEqual(self._read_whole(resolved.requested_path, 64), b"prefix")
+                finally:
+                    self.backend.set_available(True)
+
+    def test_prefix_source_offline_with_other_member_online(self):
+        cache_path, resolved = self._prefix_and_resolved("one-source.bin")
+        other_dir = self.temp_dir / "other"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        self.backend.set_available(False)
+        try:
+            for streaming in (True, False):
+                with self.subTest(streaming=streaming), patch.object(self.fs, "_streaming_reads", streaming):
+                    self.assertEqual(self._read_whole(resolved.requested_path, 64), b"prefix")
+        finally:
+            self.backend.set_available(True)
+        self._assert_prefix_restored(cache_path)
 
     def test_failed_probe_does_not_serve_a_prefix_cached_meanwhile(self):
         manager = self.fs._streaming_manager

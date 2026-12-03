@@ -299,17 +299,21 @@ the failed download keep its bytes and its error; its partial, unlinked,
 stays charged against `cache_size` and counted among streaming
 descriptors until they close. A failed download keeps the contiguous
 prefix it fetched in the cache for files that were never cached whole.
-A canonical read-only open can read an already cached prefix while all
-members report unavailable. When a member is available, the open refills
-the file through streaming or a whole-file copy. An open that needs to
-replace a prefix returns `EAGAIN` while another descriptor holds it.
+A canonical read-only open can read an already cached prefix while its
+source member reports unavailable. When that member is available, the
+open refills the file through streaming or a whole-file copy. An open
+that needs to replace a prefix returns `EAGAIN` while another descriptor
+holds it. Write opens and truncation return `EROFS` until a read-only
+open refills the file. Storage preserves prefixes whose marker predates
+write protection or whose recorded stat has changed. They remain
+readable while all members report unavailable. With an available member,
+opening one returns `EIO` and leaves the local bytes in place.
 A missing or failing source goes through the usual recompute and open
 error handling. Recomputing a file moves such a prefix
 aside while the command runs and puts it back if the command produces no
 file. A prefix that cannot be put back stays beside its path, counts
 toward the cache size, and is removed by the restart sweep. Losing it
-loses no writes: a prefix is never dirty or user-written, only bytes
-fetched from a member.
+loses no writes because only known-clean prefixes can be set aside.
 A recomputable file whose members cannot be reached is recomputed. A selected member without
 range support uses the whole-file cache path, as do write opens and opens
 with streaming disabled.
