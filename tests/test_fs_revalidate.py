@@ -1798,26 +1798,9 @@ class TestRevalidateFromListing(RevalidateTestBase):
             self.read_through("/f.txt")
         self.assertEqual(1, stat.call_count)
 
-class TestRecomputeRecordsStat(unittest.TestCase):
-    """A cache-miss recompute over a CLEAN size-0 row leaves its bytes evictable."""
 
-    def setUp(self):
-        self.temp_dir = Path(tempfile.mkdtemp())
-        self.cache_dir = self.temp_dir / "cache"
-        self.cache_dir.mkdir()
-        self.member_dir = self.temp_dir / "member"
-        self.member_dir.mkdir()
-        self.member = LocalBackend("member", str(self.member_dir))
-        self.fs = StorageFS(
-            cache_root=self.cache_dir, state_db=self.temp_dir / "state.db",
-            backends={"member": self.member}, cache_size=10 * 1024 * 1024,
-            start_sync=False,
-        )
-
-    def tearDown(self):
-        self.fs.sync_manager.stop()
-        self.fs.state_manager.close()
-        shutil.rmtree(self.temp_dir)
+class TestRecomputeRecordsStat(RevalidateTestBase):
+    """Observe sync admission when a read-only open recomputes missing bytes."""
 
     def _recompute(self, output, *, mtime=None):
         cache_path = self.cache_dir / "derived.bin"
@@ -1831,7 +1814,7 @@ class TestRecomputeRecordsStat(unittest.TestCase):
         engine = self.fs.recompute_engine
         with patch.object(engine, "can_recompute", return_value=True), \
                 patch.object(engine, "recompute_file", side_effect=run):
-            self.assertTrue(self.fs._ensure_file_in_cache(self.fs._resolve_path("/derived.bin")))
+            self.assertEqual(self.read_through("/derived.bin"), output)
         return cache_path
 
     def _row(self, **changes):
@@ -1841,15 +1824,31 @@ class TestRecomputeRecordsStat(unittest.TestCase):
             recomputable=True, recompute_cmd="make", encrypted=False, encryption_key_id=None,
         ), **changes))
 
-    def test_cache_miss_recompute_over_a_clean_row_is_recorded_dirty(self):
+    def test_recompute_heals_and_queues_sync_on_subsequent_cached_open(self):
         self._row()
-        before = self.fs.state_manager.get_file_metadata("/derived.bin")
-        cache_path = self._recompute(b"recomputed bytes")
+        state = self.fs.state_manager
+        queue = self.fs.sync_manager
+        before = state.get_file_metadata("/derived.bin")
+        output = b"recomputed bytes"
+        cache_path = self._recompute(output)
+        first = state.get_file_metadata("/derived.bin")
+        self.assertEqual(
+            (first.sync_status, first.size, first.last_modified, first.dirty_generation),
+            (SyncStatus.CLEAN, before.size, before.last_modified, before.dirty_generation),
+        )
+        self.assertEqual(queue.get_queue_size(), 0)
+        # The size-0 row stays outside the eviction index until the
+        # cached open heals it and a sync publishes the new bytes as CLEAN.
+        self.assertEqual(list(state.iter_lru_paths(recomputable=True)), [])
+
+        self.assertEqual(self.read_through("/derived.bin"), output)
+        self.assertEqual(queue.get_queue_size(), 1)
+        task = queue.task_queue.get_nowait()
+        self.assertEqual((task.virtual_path, task.priority), ("/derived.bin", 100))
+        queue.task_queue.task_done()
+
         st = cache_path.stat()
         row = self.fs.state_manager.get_file_metadata("/derived.bin")
-        # Nothing says the command reproduced the members' bytes: no row
-        # stays CLEAN over different bytes, as the next open's heal would
-        # also decide.
         self.assertEqual((row.sync_status, row.size, row.last_modified),
                          (SyncStatus.DIRTY, st.st_size, st.st_mtime))
         self.assertEqual(row.dirty_generation, before.dirty_generation + 1)
@@ -1872,6 +1871,8 @@ class TestRecomputeRecordsStat(unittest.TestCase):
         self.assertEqual((row.sync_status, row.dirty_generation, row.size, row.checksum),
                          (SyncStatus.CLEAN, before.dirty_generation, len(output), "synced"))
         self.assertEqual(cache_path.stat().st_mtime, row.last_modified)
+        self.assertEqual(self.read_through("/derived.bin"), output)
+        self.assertEqual(self.fs.sync_manager.get_queue_size(), 0)
         self.assertEqual(list(self.fs.state_manager.iter_lru_paths(recomputable=True)), ["/derived.bin"])
 
     def test_recompute_leaves_a_dirty_row_alone(self):
@@ -1881,6 +1882,61 @@ class TestRecomputeRecordsStat(unittest.TestCase):
         row = self.fs.state_manager.get_file_metadata("/derived.bin")
         self.assertEqual((row.size, row.last_modified, row.sync_status, row.dirty_generation),
                          (5, 2.0, SyncStatus.DIRTY, before.dirty_generation))
+        self.assertEqual(self.fs.sync_manager.get_queue_size(), 1)
+
+
+class TestEvictionAccessAfterRename(RevalidateTestBase):
+    def _read_at(self, path, timestamp, contents):
+        with patch("storage.fs.time.time", return_value=timestamp):
+            self.assertEqual(self.read_through(path), contents)
+
+    def _assert_rename_keeps_the_source_access(self, *, directory):
+        source = "/a/child" if directory else "/a"
+        destination = "/z/child" if directory else "/z"
+        (self.member_dir / source[1:]).parent.mkdir(parents=True, exist_ok=True)
+        self.rewrite_member(source[1:], b"hot")
+        self.rewrite_member("cold", b"cold")
+        if not directory:
+            self.rewrite_member("z", b"replaced")
+        state = self.fs.state_manager
+        self._read_at(source, 10.0, b"hot")
+        self._read_at("/cold", 20.0, b"cold")
+        state.flush_access_times()
+        with patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")):
+            self._read_at(source, 30.0, b"hot")
+            if not directory:
+                self._read_at("/z", 40.0, b"replaced")
+            self.assertEqual(state.get_file_metadata(source).last_access, 10.0)
+            self.fs.rename("/a", "/z")
+
+        with patch("storage.fs.time.time", return_value=50.0):
+            self.assertTrue(self.fs.cache_manager.evict_lru_files(1))
+        self.assertEqual(state.get_file_metadata(destination).last_access, 30.0)
+        self.assertEqual((self.cache_dir / destination[1:]).read_bytes(), b"hot")
+        self.assertFalse((self.cache_dir / "cold").exists())
+
+    def test_completed_read_follows_file_rename_over_a_recent_destination(self):
+        self._assert_rename_keeps_the_source_access(directory=False)
+
+    def test_completed_read_follows_directory_rename(self):
+        self._assert_rename_keeps_the_source_access(directory=True)
+
+    def test_refused_rename_keeps_accesses_at_each_original_name(self):
+        for name in ("a/child", "z/other"):
+            (self.member_dir / name).parent.mkdir()
+            self.rewrite_member(name, b"member bytes")
+        state = self.fs.state_manager
+        with patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")):
+            self._read_at("/a/child", 30.0, b"member bytes")
+            self._read_at("/z/other", 40.0, b"member bytes")
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.rename("/a", "/z")
+        self.assertEqual(raised.exception.errno, errno.ENOTEMPTY)
+
+        state.flush_access_times()
+        self.assertEqual(state.get_file_metadata("/a/child").last_access, 30.0)
+        self.assertEqual(state.get_file_metadata("/z/other").last_access, 40.0)
+        self.assertIsNone(state.get_file_metadata("/z/child"))
 
 
 class TestEvictionAccessRace(RevalidateTestBase):

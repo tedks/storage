@@ -258,12 +258,12 @@ class StateManager:
         # CONFLICT DO UPDATE (which leaves the column alone), mark_dirty,
         # publish_sync_status, record_cached_stat, a rename's rewrite of
         # virtual_path and the access batch's UPDATE of last_access. An
-        # INSERT OR REPLACE re-inserts at the default 0. Every path that
-        # places bytes in the cache writes the row after the bytes are in
-        # place: a fetch, a streaming finalize, a create, a write, a
-        # recompute over an existing CLEAN row (mark_file_dirty). The
-        # access batch's UPDATE that follows an open counts as a row write
-        # too, so any path that writes no row itself is re-admitted by it.
+        # INSERT OR REPLACE re-inserts at the default 0. A fetch, a
+        # streaming finalize, a create, or a write updates the row after
+        # placing bytes in the cache.
+        # For a recompute, the access batch's UPDATE after a successful
+        # open clears the mark on any existing row. A mismatching CLEAN
+        # row's contents are healed on a subsequent open.
         # The clear terminates whether or not recursive_triggers is on: its
         # own 1-to-0 update fails the WHEN.
         self.conn.execute('''
@@ -794,6 +794,10 @@ class StateManager:
             raise ValueError("root is not a rename endpoint")
         with self._db_lock:
             return self._has_rows_below(path, excluding)
+
+    def flush_access_times(self) -> None:
+        """Persist queued access times against the rows at their current names."""
+        self._flush_access_updates(force=True)
 
     def rename_path(self, old_virtual_path: str, new_virtual_path: str) -> List[Tuple[str, str]]:
         """Rename metadata entries from old path (and descendants) to new path.

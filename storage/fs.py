@@ -2201,17 +2201,10 @@ class StorageFS(Operations):
             )
 
             if result.success:
-                # As master's next open would: a file that matches the
-                # row's stat (a recipe that restores a preserved copy with
-                # its mtime) stays CLEAN, and one that does not is marked
-                # DIRTY now rather than at that open. heal_stale_clean
-                # rechecks under the index lock and skips a row that is not
-                # CLEAN, so a write recorded meanwhile keeps its own DIRTY.
-                # A DIRTY row is not evictable; once the sync publishes
-                # CLEAN, the new size makes it a candidate. Whether recompute
-                # output should be uploaded at all is open (ditz
-                # recompute-output-sync-semantics).
-                self.cache_manager.heal_stale_clean(canonical_path, cache_path)
+                # A recipe can produce different bytes from the members'
+                # copies. Leave the existing content record alone on the
+                # first open. A later cached open heals a mismatching CLEAN
+                # row. A member fetch records its new cached stat immediately.
                 return True
 
         available_backends, _ = self._backend_availability()
@@ -2338,6 +2331,11 @@ class StorageFS(Operations):
         target_cache = self.cache_manager.get_cache_path(new)
         target_before = regular_file_stat(target_cache)
         try:
+            # The caller holds the paths or the namespace lock. Persist
+            # completed accesses while the source and destination still
+            # have their own rows, before NamespaceService takes the index
+            # lock (the access batch takes the access lock first).
+            self.state_manager.flush_access_times()
             self.namespace.rename(old, new, on_local_moved=lambda: self._repoint_descriptors(old, new))
         except BaseException:
             # If the cached copy moved but the rename failed after (or
