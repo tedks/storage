@@ -472,6 +472,56 @@ class TestCacheFirstReadOnly(RevalidateTestBase):
             time.sleep(0.01)
         self.assertFalse((self.cache_dir / "gone.txt").exists())
 
+    def test_deferred_removal_does_not_fetch_a_recreated_file(self):
+        self._check_deferred_removal(demand_at=None)
+
+    def test_content_demand_upgrades_removal_only_work(self):
+        for phase in ("pending", "deferred"):
+            with self.subTest(phase=phase):
+                self._check_deferred_removal(demand_at=phase)
+
+    def _check_deferred_removal(self, *, demand_at):
+        name = f"{demand_at or 'no-demand'}.txt"
+        path = f"/{name}"
+        old, new = b"held generation", b"recreated member file"
+        remote = self.rewrite_member(name, old)
+        reader = self.fs.open(path, os.O_RDONLY)
+        checking_absence, release = threading.Event(), threading.Event()
+        real_lstat = self.member.lstat
+
+        def hold_absence_check(requested):
+            checking_absence.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release the absence check")
+            return real_lstat(requested)
+
+        with self.count_fetches() as copies, \
+             patch.object(self.member, "lstat", side_effect=hold_absence_check):
+            try:
+                remote.unlink()
+                self.fs._on_remote_change(path)
+                self.assertTrue(checking_absence.wait(5))
+                if demand_at == "pending":
+                    self.assertEqual(self.read_through(path), old)
+                release.set()
+                self.wait_validation(path)
+                self.assertIn(path, self.fs._deferred_validations)
+                if demand_at == "deferred":
+                    self.assertEqual(self.read_through(path), old)
+                remote.write_bytes(new)
+                self.assertEqual(self.fs.read(path, 1024, 0, reader), old)
+            finally:
+                release.set()
+                self.fs.release(path, reader)
+            self.wait_validation(path)
+            cached = (self.cache_dir / name).read_bytes()
+            if demand_at is None:
+                self.assertEqual(cached, old)
+                copies.assert_not_called()
+            else:
+                self.assertEqual(cached, new)
+                copies.assert_called_once()
+
     def test_open_racing_a_staged_copy_keeps_it_unpublished_until_release(self):
         path = "/f.txt"
         self.rewrite_member("f.txt", b"old bytes", mtime=1_700_000_000)
@@ -909,7 +959,8 @@ class TestRevalidateOnOpen(RevalidateTestBase):
         finally:
             self.fs.release("/f.txt", writer)
 
-    def test_open_reader_keeps_reading_old_copy_after_refetch(self):
+    def test_direct_open_reader_keeps_reading_old_copy_after_refetch(self):
+        self.fs._experimental_reader_direct_io = True
         reader = self.fs.open("/f.txt", os.O_RDONLY)
         try:
             self.rewrite_member("f.txt", b"changed-and-longer")

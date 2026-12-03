@@ -16,15 +16,18 @@ from pathlib import Path
 from visible_rows import child, child_launches, start_case, until, verify_child_launches
 
 
-class RefreshOnlyControl(socketserver.StreamRequestHandler):
-    """Forward refresh traffic without delivering directory monitor changes."""
+class RefreshControlProbe(socketserver.StreamRequestHandler):
+    """Forward monitor polls until the test isolates the completion reload."""
 
     def handle(self):
         self.request.settimeout(2)
         request = self.rfile.readline(4096)
-        if not request or json.loads(request).get("command") != "desktop.refresh.v1":
+        if not request:
             return
-        endpoint = Path(self.server.server_address).parent / "cache/.storage.control.sock"
+        root = Path(self.server.server_address).parent
+        if json.loads(request).get("command") != "desktop.refresh.v1" and (root / "hold-refresh").exists():
+            return
+        endpoint = root / "cache/.storage.control.sock"
         with socket.socket(socket.AF_UNIX) as upstream:
             upstream.settimeout(2)
             upstream.connect(str(endpoint))
@@ -286,7 +289,7 @@ def main():
         mount = root / "mount"
         with (
             child([args.fixture, str(root), "--refresh"]),
-            socketserver.UnixStreamServer(str(root / "refresh.sock"), RefreshOnlyControl) as control,
+            socketserver.UnixStreamServer(str(root / "refresh.sock"), RefreshControlProbe) as control,
         ):
             thread = threading.Thread(target=control.serve_forever)
             thread.start()

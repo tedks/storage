@@ -519,7 +519,7 @@ class CacheManager:
 
     def cache_file_result(
         self, virtual_path: str, backend: Backend, source_virtual_path: str = None,
-        *, member_stat=_STAT_NOT_PROBED,
+        *, member_stat=_STAT_NOT_PROBED, raise_permission_error: bool = False,
     ) -> CacheFetch:
         """
         Download a file from backend into cache
@@ -535,6 +535,7 @@ class CacheManager:
             backend: Backend to download from
             source_virtual_path: Virtual path to read from backend (defaults to virtual_path)
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
+            raise_permission_error: Preserve an access denial as an open error.
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
@@ -561,6 +562,8 @@ class CacheManager:
         except (BulkCapacityCancelled, BulkCapacityTimeout):
             raise
         except Exception as e:
+            if raise_permission_error and isinstance(e, PermissionError):
+                raise
             print(f"Error caching {virtual_path} from {backend.name}: {e}")
             return CacheFetch.FAILED
 
@@ -599,6 +602,7 @@ class CacheManager:
                         raise
                     return False
                 self._current_size_bytes += size
+                self._drop_whole_temp(temp_path)
                 return True
 
     @contextmanager
@@ -637,7 +641,8 @@ class CacheManager:
             yield temp_path
         finally:
             with self._lock:
-                self._drop_whole_temp(temp_path)
+                if temp_path in self._whole_file_temps:
+                    self._drop_whole_temp(temp_path)
 
     def _drop_whole_temp(self, path: Path):
         """Release the temp reservation under the cache lock."""

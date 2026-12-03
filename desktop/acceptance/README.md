@@ -7,8 +7,9 @@ and a disposable two-member FUSE mount. It sends actual Ctrl+R keystrokes
 and reads the current window through AT-SPI. With both freshness windows
 set to a day, it verifies that ordinary directory reads and Reloads
 spread across tabs never request a server scan. Three Reloads in one tab
-cause one list per member. The test holds each scan reply and filters
-out monitor updates so only the completion reload can show the addition,
+cause one list per member. The test forwards monitor polls during normal
+browsing, then holds each scan reply and filters out monitor updates so
+the completion reload must show the addition,
 removal and changed size. A held reader keeps the old bytes. After
 release, new opens see both the larger replacement and the same-size
 replacement with a different mtime. Two further keys check that the

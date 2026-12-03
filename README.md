@@ -293,7 +293,9 @@ generation until the file is free of readers. After the last release,
 Storage rechecks the member in the background and a later open can see the
 replacement without a directory visit. The cache needs enough space to stage
 the replacement while retaining its usable copy. Write-capable opens keep their
-existing synchronous freshness checks.
+existing synchronous freshness checks. A write-capable open that detects a
+changed member copy returns `EAGAIN` while a buffered reader still holds
+the old generation. The caller can retry after release.
 
 Size and mtime baselines persist in the cache file's read-only
 `user.storage.member_stat` xattr. SFTP v3 reports second-resolution mtime
@@ -315,11 +317,12 @@ coverage. An explicit zero TTL requests a foreground scan. Watcher
 reconnects expire observations for refresh and preserve usable entries in
 the meantime. Local namespace changes invalidate older scans.
 
-A cold mount serves useful cache-directory entries immediately. When it
-needs a member, the first successful response can publish even when it is
-empty. Later replies update the union for the next enumeration. The existing progressive-listing setting is still required
-when enabling the experimental desktop bridge. A failed member supplies
-no evidence of absence. Foreground scans for independent
+With `progressive_listings` enabled, a cold mount serves useful
+cache-directory entries immediately. When it needs a member, the first
+successful response can publish even when it is empty. Later replies
+update the union for the next enumeration. The experimental desktop bridge
+requires this setting. A failed member supplies no evidence of absence.
+Foreground scans for independent
 directories can use separate SFTP channels, and background refreshes use
 bounded queues. The opted-in [Nautilus bridge](desktop/README.md) can
 reconcile an already-open directory after later publications.

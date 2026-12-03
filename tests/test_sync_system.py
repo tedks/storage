@@ -525,6 +525,22 @@ class TestKernelCacheRefetch(_MountedCase):
             reply = read_reply()
             return bytes.fromhex(reply) if isinstance(reply, str) else reply
 
+        def expect_writer_blocked():
+            with self.assertRaises(OSError) as caught:
+                with target.open("r+b", buffering=0):
+                    pass
+            self.assertEqual(caught.exception.errno, errno.EAGAIN)
+
+        def read_with_writer():
+            try:
+                with target.open("r+b", buffering=0) as writer:
+                    self.assertEqual(writer.read(), new)
+            except OSError as exc:
+                if exc.errno != errno.EAGAIN:
+                    raise
+                return False
+            return True
+
         def verify():
             error = read_reply()
             if error:
@@ -536,6 +552,7 @@ class TestKernelCacheRefetch(_MountedCase):
             self._change_on_member(name, new)
             if explicit:
                 self._force_root_refresh()
+                expect_writer_blocked()
             else:
                 with self.fs._member_checks_lock:
                     check = self.fs._member_checks["/" + name]
@@ -574,6 +591,8 @@ class TestKernelCacheRefetch(_MountedCase):
                     self.assertEqual(mapped_sample, old[2 * page:2 * page + 32])
             request("close")
             if not error:
+                if explicit:
+                    expect_writer_blocked()
                 if not direct:
                     with target.open("rb", buffering=0) as overlapping:
                         self.assertEqual(os.pread(overlapping.fileno(), 32, 3 * page),
@@ -582,6 +601,8 @@ class TestKernelCacheRefetch(_MountedCase):
                     self.assertEqual((self.cache_dir / name).read_bytes(), old)
                 self.assertEqual(request("mapped", page), old[page:page + 32])
                 request("unmap")
+            if explicit:
+                self.assertTrue(self._wait_for(read_with_writer))
             self.assertTrue(self._wait_for(lambda: (self.cache_dir / name).read_bytes() == new))
             with target.open("rb", buffering=0) as final:
                 self.assertEqual(final.read(), new)

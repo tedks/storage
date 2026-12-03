@@ -343,7 +343,7 @@ class StorageFS(Operations):
         self._member_checks: Dict[str, MemberCheck] = {}
         self._member_checks_lock = threading.Lock()
         self._pending_validations: Dict[str, PendingValidation] = {}
-        self._deferred_validations: Set[str] = set()
+        self._deferred_validations: Dict[str, bool] = {}  # path -> removal_only
         self._validation_commit_lock = threading.Lock()
         self._experimental_reader_direct_io = False
         self._validation_executor = concurrent.futures.ThreadPoolExecutor(
@@ -1444,7 +1444,12 @@ class StorageFS(Operations):
                     del self._recheck[canonical_path]
 
     def _select_unpinned_backend_for_read(self, canonical_path: str) -> Optional[Backend]:
-        backend = self.replication_manager.get_backend_for_read(canonical_path)
+        denial = None
+        try:
+            backend = self.replication_manager.get_backend_for_read(canonical_path)
+        except PermissionError as exc:
+            denial = exc
+            backend = None
         if backend:
             return backend
 
@@ -1461,8 +1466,12 @@ class StorageFS(Operations):
             try:
                 if candidate.exists(canonical_path):
                     return candidate
+            except PermissionError as exc:
+                denial = denial or exc
             except Exception:
                 continue
+        if denial is not None:
+            raise denial
         return None
 
     # ------------------------------------------------------------------ #
@@ -1484,10 +1493,9 @@ class StorageFS(Operations):
         if path_gone:
             tables += [self._refetch_pins, self._pinned_stats, self._recheck]
         with self._member_checks_lock:
-            self._deferred_validations.difference_update(
-                path for path in tuple(self._deferred_validations)
-                if path == virtual_path or (subtree and path.startswith(prefix))
-            )
+            for path in list(self._deferred_validations):
+                if path == virtual_path or (subtree and path.startswith(prefix)):
+                    del self._deferred_validations[path]
             for path, pending in self._pending_validations.items():
                 if path == virtual_path or (subtree and path.startswith(prefix)):
                     pending.cancelled.set()
@@ -1532,7 +1540,8 @@ class StorageFS(Operations):
                 return path in (old, new) or path.startswith((old_prefix, new_prefix))
 
             self._deferred_validations = {
-                path for path in self._deferred_validations if not affected(path)
+                path: removal_only for path, removal_only in self._deferred_validations.items()
+                if not affected(path)
             }
             for path, pending in self._pending_validations.items():
                 if affected(path):
@@ -1853,7 +1862,7 @@ class StorageFS(Operations):
             check = self._member_checks.get(path)
             if self._member_check_is_fresh(check, refresh):
                 if resume:
-                    self._deferred_validations.discard(path)
+                    self._deferred_validations.pop(path, None)
                 return
             pending = self._pending_validations.get(path)
             if pending is not None:
@@ -1862,9 +1871,12 @@ class StorageFS(Operations):
                         or (refresh_at is not None and pending.refresh_at != refresh_at)):
                     pending.follow_up = removal_only and pending.follow_up is not False
                 return
+            if path in self._deferred_validations and not resume:
+                self._deferred_validations[path] &= removal_only
+                return
             if len(self._pending_validations) >= 64 or (path in self._deferred_validations) != resume:
                 return
-            self._deferred_validations.discard(path)
+            removal_only = self._deferred_validations.pop(path, removal_only)
             pending = PendingValidation(removal_only, refresh_at)
             self._pending_validations[path] = pending
 
@@ -1872,6 +1884,11 @@ class StorageFS(Operations):
             with self._member_checks_lock:
                 del self._pending_validations[path]
                 follow_up = pending.follow_up
+                if follow_up is not None and path in self._deferred_validations:
+                    # A demand open can join a pending absence check before
+                    # that check discovers it has to wait for old readers.
+                    self._deferred_validations[path] &= follow_up
+                    follow_up = None
             if future is not None and not future.cancelled() and not self._destroying.is_set():
                 self._resume_cached_validation(path)
                 if follow_up is not None:
@@ -1894,20 +1911,22 @@ class StorageFS(Operations):
             if not self._deferred_validations or len(self._pending_validations) >= 64:
                 return
             readers = {entry.canonical_path for entry in self._fd_map.values()}
-            eligible = self._deferred_validations - readers - self._pending_validations.keys()
+            eligible = self._deferred_validations.keys() - readers - self._pending_validations.keys()
             if path not in eligible:
                 path = next(iter(eligible), None)
         if path is not None:
             self._schedule_cached_validation(self._resolve_path(path), resume=True)
 
-    def _defer_for_buffered_reader_locked(self, path):
+    def _defer_for_buffered_reader_locked(self, path, *, removal_only=False, read_only=False):
         if self._experimental_reader_direct_io:
             return False
-        if not any(entry.canonical_path == path for entry in self._fd_map.values()):
+        if not any(entry.canonical_path == path and
+                   (not read_only or self._is_read_only_open(entry.flags))
+                   for entry in self._fd_map.values()):
             return False
         with self._member_checks_lock:
             # There can only be one deferred name per open path here.
-            self._deferred_validations.add(path)
+            self._deferred_validations[path] = removal_only and self._deferred_validations.get(path, True)
         return True
 
     def _validate_complete_copy(self, resolved: ResolvedPath, cancelled: threading.Event,
@@ -1951,7 +1970,8 @@ class StorageFS(Operations):
             except FileNotFoundError:
                 if forced and self._absent_on_every_member(path):
                     self._finish_cached_validation(resolved, old, row, cancelled,
-                                                   {}, checked_at, remove=True)
+                                                   {}, checked_at, remove=True,
+                                                   removal_only=removal_only)
                 return
             if removal_only:
                 return
@@ -1986,7 +2006,7 @@ class StorageFS(Operations):
 
     def _finish_cached_validation(self, resolved, old, row, cancelled, baselines, checked_at,
                                   staged=None, backend=None, observed=None, *, remove=False,
-                                  verified_refresh_at=None):
+                                  removal_only=False, verified_refresh_at=None):
         path, cache_path = resolved.canonical_path, resolved.cache_path
         with self._path_locked(path), self._validation_commit_lock:
             if cancelled.is_set() or self._destroying.is_set():
@@ -2011,7 +2031,7 @@ class StorageFS(Operations):
                                for entry in self._fd_map.values())):
                     return
                 if remove:
-                    if self._defer_for_buffered_reader_locked(path):
+                    if self._defer_for_buffered_reader_locked(path, removal_only=removal_only):
                         return
                     cache_path.unlink()
                     self.state_manager.delete_file(path)
@@ -2077,8 +2097,11 @@ class StorageFS(Operations):
         for a forced refetch at its next check (_recheck), so the change is
         never adopted as a baseline unseen. An unavailable member,
         a failed stat or a member that no longer has the file keeps the
-        cached copy and its baselines: the open never fails here. Failures
-        are logged once per member until it answers again.
+        cached copy and its baselines. Failures are logged once per member
+        until it answers again.
+
+        If we confirm a change while a buffered handle still pins the old
+        inode, the write open must retry after that generation is released.
         """
         canonical_path = resolved.canonical_path
         cache_path = resolved.cache_path
@@ -2166,6 +2189,12 @@ class StorageFS(Operations):
             self._store_member_check(canonical_path, cache_path, identity,
                                      {backend.name: observed}, verified_at=checked_at)
             return
+
+        with self._fd_lock:
+            if self._defer_for_buffered_reader_locked(canonical_path, read_only=True):
+                # A writer must not edit the known-stale copy, and a
+                # replacement would expose its pages to the old mapping.
+                raise FuseOSError(errno.EAGAIN)
 
         self.logger.info("revalidate: %s changed on %s; refetching", canonical_path, backend.label)
         with self._member_checks_lock:
@@ -2363,12 +2392,14 @@ class StorageFS(Operations):
             # Download to cache
             outcome = self.cache_manager.cache_file_result(
                 resolved.requested_path, backend, canonical_path, member_stat=member_stat,
+                raise_permission_error=True,
             )
             if outcome == CacheFetch.ALREADY_CACHED and self._drop_unindexed_prefix(canonical_path, cache_path):
                 # A failed stream's prefix was installed before this copy
                 # (whose link then found it): once more, for the whole file.
                 outcome = self.cache_manager.cache_file_result(
                     resolved.requested_path, backend, canonical_path, member_stat=member_stat,
+                    raise_permission_error=True,
                 )
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
@@ -2727,6 +2758,8 @@ class StorageFS(Operations):
                 raise FuseOSError(errno.EINTR) from exc
             except BulkCapacityTimeout as exc:
                 raise FuseOSError(errno.EAGAIN) from exc
+            except PermissionError as exc:
+                raise FuseOSError(exc.errno or errno.EACCES) from exc
             finally:
                 # The pin belongs to this open (_select_backend_for_read):
                 # one no fetch used (the open attached to a running stream,
@@ -4064,7 +4097,7 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
         streaming_read_ahead_window=streaming_read_ahead_window,
         revalidate_after=revalidate_after,
         listing_max_stale=listing_max_stale,
-        progressive_listings=True,
+        progressive_listings=progressive_listings,
         desktop_mountpoint=desktop_mountpoint,
         checksum_reverify_interval=checksum_reverify_interval,
         bulk_cold_copies=fuse_threads,
