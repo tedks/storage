@@ -1,0 +1,22 @@
+id: control-stage-partial-cleanup-scope
+title: Constrain control-stage exclusions in partial cleanup
+desc: Fresh Opus review of https://github.com/tedks/storage/pull/186 at cf43785 found
+  that cleanup_stale_partials skips stage-prefixed directories at all depths, even
+  though the control server creates stages at the cache root. An ordinary nested backing
+  directory under that prefix can retain stale partials. Clarify the root stage prefix
+  contract, preserve any retained recovery entries when narrowing the sweep, and cover
+  both a real stage and a nested ordinary directory with synthetic tests. Update the
+  comment in storage/control.py to name the partial cleanup walker.
+type: bugfix
+component: streaming
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:28:01-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:28:01-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
