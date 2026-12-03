@@ -2163,6 +2163,30 @@ class TestRevalidateStreamedFetch(RevalidateTestBase):
         self.age_checks()
         self.assertEqual(changed, self.read_through("/s.bin"))
 
+    def test_failed_cache_unlink_leaves_last_good_readable_but_not_writable(self):
+        path = "/s.bin"
+        cached = self.cache_dir / "s.bin"
+        self.rewrite_member("s.bin", b"version 1", mtime=1_700_000_000)
+        self.fs.release(path, self.fs.open(path, os.O_RDWR))
+        self.rewrite_member("s.bin", b"version 2!", mtime=1_700_000_100)
+        self.age_checks()
+        unlink = Path.unlink
+
+        def fail_cache_unlink(target, *args, **kwargs):
+            if target == cached:
+                raise OSError(errno.EIO, "cache unlink failed")
+            return unlink(target, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_cache_unlink):
+            self.assertEqual(self.read_through(path), b"version 1")
+
+        self.member.set_available(False)
+        self.assertEqual(self.read_through(path), b"version 1")
+        with self.assertRaises(OSError) as raised:
+            self.fs.open(path, os.O_RDWR)
+        self.assertEqual(raised.exception.errno, errno.EAGAIN)
+        self.assertEqual(cached.read_bytes(), b"version 1")
+
     def _wait_for_baseline(self, path):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -2569,6 +2593,35 @@ class TestRefreshRound5(RevalidateTestBase):
             self.assert_errno(errno.EACCES, self.read_through, "/live.log")
         sync.assert_not_called()
         self.assertFalse((self.cache_dir / "live.log").exists())
+        self.assertEqual(self.partials(), [])
+
+    def test_descriptor_denial_survives_confirm_cancellation(self):
+        from storage.backends import local
+        from storage.backends.ssh_pool import BulkCapacityCancelled
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.changed_v1()
+        source = self.member_dir / "live.log"
+        new_stat = self.member.stat(path)
+        real_stream = local.copy_bounded_stream
+
+        def revoke_after_read(read, write, bound):
+            real_stream(read, write, bound)
+            source.chmod(0o200)
+
+        with patch.object(local, "copy_bounded_stream", side_effect=revoke_after_read), \
+                patch.object(self.member, "stat", side_effect=[
+                    new_stat, BulkCapacityCancelled("confirmation cancelled")]), \
+                patch.object(self.fs, "_invalidate_file_cache",
+                             side_effect=OSError(errno.EIO, "invalidation failed")):
+            self.assert_errno(errno.EINTR, self.fs.open, path, os.O_RDONLY)
+
+        self.member.set_available(False)
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        cached = self.cache_dir / "live.log"
+        self.assertEqual(cached.read_bytes(), b"version 1")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
         self.assertEqual(self.partials(), [])
 
     def test_readable_source_metadata_copy_error_keeps_eio(self):
