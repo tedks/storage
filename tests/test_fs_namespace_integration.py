@@ -323,15 +323,19 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 self.assertTrue(peer_done.wait(2))
                 # Drain the second member's background executor before expiry.
                 namespace._listing_executor("backend2").submit(lambda: None).result(2)
-                (self.backend2_dir / "fresh").touch()
-                with namespace.listing_lock:
-                    namespace.readdir_snapshot["/"] = (at - 30, entries)
-                self.assertIn("fresh", self.fs.readdir("/", 0))
-                self.assertEqual(held.call_count, 1)
+                (self.backend1_dir / "late").touch()
+                for name in ("fresh", "fresher"):
+                    (self.backend2_dir / name).touch()
+                    with namespace.listing_lock:
+                        namespace.readdir_snapshot["/"] = (at - 30, entries)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", name})
+                    self.assertEqual(held.call_count, 1)
+                    (self.backend2_dir / name).unlink()
             finally:
                 release.set()
             self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
             self.assertEqual(held.call_count, 1)
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "fresher", "late"})
 
     def test_progressive_late_member_publishes_across_expiry(self):
         namespace = self.fs.namespace
