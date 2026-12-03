@@ -16,9 +16,24 @@ static gboolean change_generation_on_root_open;
 static gboolean legacy_mount_ids;
 static gboolean nested_directory_at_baseline;
 static gboolean offset_time_namespace;
+static const char *proc_status;
 
 long __real_syscall(long number, ...);
 int __real_stat(const char *path, struct stat *info);
+gboolean __real_g_file_get_contents(const char *path, char **contents,
+                                    gsize *length, GError **error);
+
+gboolean __wrap_g_file_get_contents(const char *path, char **contents,
+                                    gsize *length, GError **error)
+{
+    if (proc_status != NULL && strcmp(path, "/proc/self/status") == 0) {
+        *contents = g_strdup(proc_status);
+        if (length != NULL)
+            *length = strlen(proc_status);
+        return TRUE;
+    }
+    return __real_g_file_get_contents(path, contents, length, error);
+}
 
 int __wrap_stat(const char *path, struct stat *info)
 {
@@ -157,6 +172,11 @@ int main(void)
     offset_time_namespace = TRUE;
     g_assert_false(peer_in_namespaces(peer));
     offset_time_namespace = FALSE;
+    g_autofree char *ancestor_proc_status = g_strdup_printf(
+        "Name:\tnative-probe\nNSpid:\t%ld\t%ld\n", (long)getpid(), (long)getpid());
+    proc_status = ancestor_proc_status;
+    g_assert_false(peer_in_namespaces(peer));
+    proc_status = NULL;
 
     legacy_mount_ids = TRUE;
     g_assert_cmpuint(baseline_mount_id(mount, "."), ==, 0);

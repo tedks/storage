@@ -255,11 +255,34 @@ static gboolean same_namespace(pid_t pid, const char *name)
            ours.st_dev == theirs.st_dev && ours.st_ino == theirs.st_ino;
 }
 
+static gboolean procfs_uses_local_pids(void)
+{
+    g_autofree char *status = NULL;
+    if (!g_file_get_contents("/proc/self/status", &status, NULL, NULL))
+        return FALSE;
+    const char *label = "\nNSpid:";
+    const char *values = strstr(status, label);
+    if (values == NULL)
+        return FALSE;
+    values += strlen(label);
+    const char *end = strchr(values, '\n');
+    if (end == NULL)
+        return FALSE;
+    g_autofree char *line = g_strndup(values, end - values);
+    char *tail;
+    gint64 local = g_ascii_strtoll(line, &tail, 10);
+    // Multiple IDs mean that procfs sees an ancestor PID namespace.
+    return tail != line && local == getpid() && g_strstrip(tail)[0] == '\0';
+}
+
 static gboolean peer_in_namespaces(GCredentials *peer)
 {
     pid_t pid = g_credentials_get_unix_pid(peer, NULL);
+    // SO_PEERCRED reports a PID relative to the calling process.
+    if (pid <= 0 || !procfs_uses_local_pids())
+        return FALSE;
     // A shared mount namespace does not make monotonic times comparable.
-    return pid > 0 && same_namespace(pid, "mnt") && same_namespace(pid, "time");
+    return same_namespace(pid, "mnt") && same_namespace(pid, "time");
 }
 
 static Additions *request_additions(const Subscription *sub, const char *generation)

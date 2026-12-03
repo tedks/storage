@@ -48,6 +48,8 @@ attribute of the current FUSE root and verifies the peer's mount and time
 namespaces. A socket left running after a remount cannot establish
 interest for a different mounted instance. The time namespace check
 keeps the attachment marker comparable with the server's publication times.
+The bridge needs a procfs mount that reports PIDs in the client's active PID
+namespace so it can resolve the socket peer.
 
 A delivery gap, invalidated or superseding snapshot, socket failure, or
 mount identity change stops the affected subscription and logs a
