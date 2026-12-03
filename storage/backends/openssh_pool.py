@@ -1,12 +1,14 @@
 """Mount-scoped session admission for an owned OpenSSH connection."""
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 import logging
 import os
 import select
+import signal
+import subprocess
 import threading
 import time
 
@@ -54,6 +56,13 @@ class _Reservation:
     channel_waited: float = 0.0
 
 
+@dataclass(eq=False)
+class _RsyncTransfer:
+    root: object
+    process: object = None
+    cancelled: bool = False
+
+
 class OpenSSHSessionPool:
     """Count every session against the same generation's proven capacity."""
 
@@ -72,6 +81,7 @@ class OpenSSHSessionPool:
         self._retry_at = 0.0
         self._budget = None
         self._held = {}
+        self._rsync_transfers = set()
         self._watching = False
         self._waiters = {kind: deque() for kind in ("interactive", "bulk", "watcher")}
 
@@ -379,6 +389,9 @@ class OpenSSHSessionPool:
     def close_root(self, root):
         with self._cond:
             root.closed = True
+            for transfer in self._rsync_transfers:
+                if transfer.root is root:
+                    self._cancel_rsync_locked(transfer)
             self._cond.notify_all()
 
     def set_watching(self, watching):
@@ -390,6 +403,8 @@ class OpenSSHSessionPool:
         with self._cond:
             self._closed = True
             budget, self._budget = self._budget, None
+            for transfer in self._rsync_transfers:
+                self._cancel_rsync_locked(transfer)
             self._cond.notify_all()
         try:
             if budget is not None and budget.idle is not None:
@@ -441,18 +456,46 @@ class OpenSSHSessionPool:
                 raise
             raise CommandTimeout(f"OpenSSH command on {self.name} timed out") from exc
 
+    def _cancel_rsync_locked(self, transfer):
+        if transfer.process is not None and not transfer.cancelled:
+            self._signal_rsync_locked(transfer.process)
+            transfer.cancelled = True
+
+    @staticmethod
+    def _signal_rsync_locked(process):
+        # The transfer owner still holds the unreaped child here. Its PID
+        # pins the private PGID until signalling has completed.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
     @contextmanager
     def rsync_options(self, *, root=None):
         with self._permit("bulk", root=root, cancel=current_capacity_cancel_probe()) as reservation:
             generation = reservation.generation
 
             @contextmanager
-            def launch():
-                # Root close and budget replacement use this condition. Only
-                # subprocess creation runs inside it, never the transfer.
-                with self._cond:
-                    self._check_grant_locked(root, generation)
-                    yield
+            def launch(cmd, out, err):
+                transfer = _RsyncTransfer(root)
+                try:
+                    with self._cond:
+                        self._check_grant_locked(root, generation)
+                        self._rsync_transfers.add(transfer)
+                        transfer.process = subprocess.Popen(
+                            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                            start_new_session=True,
+                        )
+                    yield transfer.process
+                finally:
+                    with self._cond:
+                        # Deregister before reaping so close cannot signal a
+                        # group whose leader PID has already been returned.
+                        self._rsync_transfers.discard(transfer)
+                        if transfer.process is not None and not transfer.cancelled:
+                            self._signal_rsync_locked(transfer.process)
+                    if transfer.process is not None:
+                        transfer.process.wait()
+                if transfer.cancelled:
+                    raise MemberUnavailable(f"OpenSSH rsync on {self.name} was closed")
 
             yield generation.attach_options(), launch
 

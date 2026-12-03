@@ -14,12 +14,10 @@ Rsync advantages over pure SFTP:
   so the destination is never corrupted on failure
 """
 
-from contextlib import suppress
 import logging
 import os
 import re
 import shlex
-import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -330,27 +328,15 @@ class RsyncBackend(SSHBackend):
 
     @staticmethod
     def _run_openssh_rsync(cmd, out, err, timeout, launch):
-        process = None
-        try:
-            with launch():
-                process = subprocess.Popen(
-                    cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                    start_new_session=True,
-                )
-            # Observe exit without reaping. Popen created a private group
-            # with PGID == pid, and the unreaped child pins that number until
-            # cleanup has signalled any remaining passengers in the group.
+        with launch(cmd, out, err) as process:
+            # Observing exit without reaping keeps the private group ID
+            # pinned until the pool has signalled any remaining passengers.
             pidfd = open_pidfd(process.pid)
             try:
                 if not _pid_exited(pidfd, timeout):
                     raise subprocess.TimeoutExpired(cmd, timeout)
             finally:
                 os.close(pidfd)
-        finally:
-            if process is not None:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
         return process.returncode
 
     # ------------------------------------------------------------------ #

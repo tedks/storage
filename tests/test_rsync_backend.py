@@ -13,13 +13,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from storage.backends.rsync import RsyncBackend, RsyncUploadContractError
 from storage.backends.base import BackendType
-from storage.backends.openssh import MasterLost
+from storage.backends.openssh import MasterLost, _pid_exited
 from storage.backends.openssh_pool import _Budget
 from storage.backends.ssh import SSHTransportRegistry
 from storage.backends.ssh_pool import MemberUnavailable
@@ -492,3 +494,82 @@ time.sleep(10)
             self.assertEqual(peer.recv(1), b"")
             self.assertEqual(signalled, [(group, 1)])
             self.assertEqual(self.budget.bulk, 0)
+
+
+    def test_close_root_cancels_only_its_admitted_transfer(self):
+        self._assert_close_cancels_transfers(self.upload.close, close_sibling=False)
+
+    def test_close_pool_cancels_all_admitted_transfers(self):
+        self._assert_close_cancels_transfers(self.pool.close, close_sibling=True)
+
+    def _assert_close_cancels_transfers(self, close, *, close_sibling):
+        self.budget.limit = 3
+        with socket.socket() as first, socket.socket() as second:
+            for listener in (first, second):
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(5)
+
+            def command(listener):
+                endpoint = listener.getsockname()
+                return [sys.executable, "-c", f"""
+import os, socket
+child = os.fork()
+if child == 0:
+    with socket.create_connection({endpoint!r}, timeout=5) as passenger:
+        passenger.recv(1)
+    os._exit(0)
+os.waitpid(child, 0)
+"""]
+
+            with mock.patch.object(self.upload, "_rsync_argv", return_value=command(first)), \
+                    mock.patch.object(self.sibling, "_rsync_argv", return_value=command(second)), \
+                    ThreadPoolExecutor(max_workers=2) as workers:
+                upload = workers.submit(self.upload._run_rsync, "local", "remote")
+                sibling = workers.submit(self.sibling._run_rsync, "local", "remote")
+                first_peer, _ = first.accept()
+                with first_peer:
+                    second_peer, _ = second.accept()
+                    with second_peer:
+                        self.assertEqual(self.budget.bulk, 2)
+                        close()
+                        first_peer.settimeout(1)
+                        self.assertEqual(first_peer.recv(1), b"")
+                        with self.assertRaises(MemberUnavailable):
+                            upload.result(timeout=5)
+                        if close_sibling:
+                            second_peer.settimeout(1)
+                            self.assertEqual(second_peer.recv(1), b"")
+                            with self.assertRaises(MemberUnavailable):
+                                sibling.result(timeout=5)
+                        else:
+                            self.assertTrue(self.sibling.is_available())
+                            self.assertFalse(sibling.done())
+                            second_peer.shutdown(socket.SHUT_WR)
+                            self.assertEqual(sibling.result(timeout=5).returncode, 0)
+        self.assertEqual(self.budget.bulk, 0)
+
+
+    def test_close_wins_before_admitted_transfer_reports_success(self):
+        exited = Event()
+        resume = Event()
+
+        def observe_exit(pidfd, _timeout):
+            self.assertTrue(_pid_exited(pidfd, 5))
+            exited.set()
+            self.assertTrue(resume.wait(5))
+            return True
+
+        argv = [sys.executable, "-c", "pass"]
+        with mock.patch.object(self.upload, "_rsync_argv", return_value=argv), \
+                mock.patch("storage.backends.rsync._pid_exited", side_effect=observe_exit), \
+                ThreadPoolExecutor(max_workers=1) as worker:
+            transfer = worker.submit(self.upload._run_rsync, "local", "remote")
+            try:
+                self.assertTrue(exited.wait(5))
+                self.upload.close()
+            finally:
+                resume.set()
+            with self.assertRaises(MemberUnavailable):
+                transfer.result(timeout=5)
+        self.assertEqual(self.budget.bulk, 0)
