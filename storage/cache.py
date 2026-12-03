@@ -593,7 +593,7 @@ class CacheManager:
     def cache_file_result(
         self, virtual_path: str, backend: Backend, source_virtual_path: str = None,
         *, member_stat=_STAT_NOT_PROBED, confirmed: Optional[list] = None,
-        replace_identity: Optional[tuple] = None, reads_bytes: bool = False,
+        replace_identity: Optional[tuple] = None, reads_bytes: bool = True,
     ) -> CacheFetch:
         """
         Download a file from backend into cache
@@ -611,13 +611,15 @@ class CacheManager:
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
             confirmed: A list that gets the member stat an installed copy was
                 confirmed against (see fetch_into_cache), for the caller's baseline.
-            reads_bytes: Enforce a known read denial before reserving space
-                for an open that would expose bytes.
+            reads_bytes: Enforce a known read denial for an open that would
+                expose bytes. A refresh also enforces read denials because a
+                failed replacement can leave the older inode available.
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
         """
         source_virtual_path = source_virtual_path or virtual_path
+        enforce_read_denial = reads_bytes or replace_identity is not None
         # Member probes: no lock, and their errors propagate as before.
         with self.fill_member_probe():
             if not backend.exists_or_raise(source_virtual_path):
@@ -633,7 +635,7 @@ class CacheManager:
                     member_stat = None
                 except NotImplementedError:
                     member_stat = None
-            if reads_bytes and _denies_read(member_stat):
+            if enforce_read_denial and _denies_read(member_stat):
                 self.note_fill_read_denial(errno.EACCES)
                 return CacheFetch.FAILED
             file_size = getattr(member_stat, "st_size", None)
@@ -656,7 +658,7 @@ class CacheManager:
             installed = self.fetch_into_cache(
                 backend, source_virtual_path, self.get_cache_path(virtual_path), member_stat,
                 confirmed=confirmed, reserved=file_size,
-                replace_identity=replace_identity, reads_bytes=reads_bytes,
+                replace_identity=replace_identity, reads_bytes=enforce_read_denial,
             )
             self.state_manager.update_access_time(virtual_path)
             return CacheFetch.INSTALLED if installed else CacheFetch.ALREADY_CACHED
