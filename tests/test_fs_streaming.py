@@ -2250,16 +2250,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.assertEqual(cache.get_total_cache_size(), original_size)
             self.assertEqual((scans.call_count, extents.call_count), (0, 0))
 
-    def test_cancelled_untracked_partial_releases_the_scan_fallback_charge(self):
+    @contextmanager
+    def _simulate_partial_extent_fallback(self, session):
         cache = self.fs.cache_manager
         block = cache.block_size
-        cache.max_size_bytes = block
-        payload = os.urandom(block)
-        (self.backend_dir / "no-extents.bin").write_bytes(payload)
-        fd = self.fs.open("/no-extents.bin", os.O_RDONLY)
-        session = self._session_for(fd)
-        held = self.fs.open("/no-extents.bin", os.O_RDONLY)
-        self.assertIs(self._session_for(held), session)
         partial = session.partial_cache_path
         st = os.fstat(session.io_fd)
         # Model external xattr sectors on filesystems where st_blocks
@@ -2268,10 +2262,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         allocated = SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_size=st.st_size,
                                     st_nlink=st.st_nlink, st_blocks=block // 512)
         extent_ranges = cache._extent_ranges
+        extents_available = threading.Event()
 
         def unsupported_for_partial(real_fd, start, end):
             inode = os.fstat(real_fd)
-            if (inode.st_dev, inode.st_ino) == (st.st_dev, st.st_ino):
+            if not extents_available.is_set() and (inode.st_dev, inode.st_ino) == (st.st_dev, st.st_ino):
                 raise OSError(errno.ENOTSUP, "injected unsupported extent probe")
             return extent_ranges(real_fd, start, end)
 
@@ -2283,23 +2278,80 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         with patch("storage.cache.regular_file_stat", side_effect=scan_stat), \
                 patch.object(cache, "_extent_ranges", side_effect=unsupported_for_partial):
+            yield extents_available
+
+    def test_cancelled_untracked_partial_releases_the_scan_fallback_charge(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+        payload = os.urandom(block)
+        path = "/no-extents.bin"
+        next_path = "/fits-after-close.bin"
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        (self.backend_dir / next_path[1:]).write_bytes(payload)
+        fd = self.fs.open(path, os.O_RDONLY)
+        session = self._session_for(fd)
+        held = self.fs.open(path, os.O_RDONLY)
+        self.assertIs(self._session_for(held), session)
+        partial = session.partial_cache_path
+        io_fd = session.io_fd
+        closing, resume = threading.Event(), threading.Event()
+        close = cache.close_streaming_fd
+
+        def held_close(real_fd):
+            if real_fd == io_fd:
+                closing.set()
+                self.assertTrue(resume.wait(timeout=5))
+            close(real_fd)
+
+        with self._simulate_partial_extent_fallback(session):
             cache.mark_cache_size_dirty()
             self.assertEqual(cache.get_total_cache_size(), block)
-            self.assertEqual(self.fs.read("/no-extents.bin", block, 0, fd), payload)
+            self.assertEqual(self.fs.read(path, block, 0, fd), payload)
             self.assertTrue(session.cache_full)
-            self.assertNotIn(session.io_fd, cache._streaming_fds)
-            self.fs.release("/no-extents.bin", fd)
+            self.assertNotIn(io_fd, cache._streaming_fds)
+            self.fs.release(path, fd)
             self.assertTrue(partial.exists())
             self.assertEqual(cache.get_total_cache_size(), block)
-            self.assertFalse(cache.ensure_space(block))
-            self.fs.release("/no-extents.bin", held)
-            self.assertFalse(partial.exists())
+            with patch.object(cache, "close_streaming_fd", side_effect=held_close), \
+                    patch.object(self.fs, "_streaming_reads", False), ThreadPoolExecutor(max_workers=1) as calls:
+                release = calls.submit(self.fs.release, path, held)
+                try:
+                    self.assertTrue(closing.wait(timeout=3))
+                    self.assertFalse(partial.exists())
+                    self.assertEqual(os.fstat(io_fd).st_nlink, 0)
+                    for _ in range(2):
+                        cache.mark_cache_size_dirty()
+                        self.assertEqual(cache.get_total_cache_size(), block)
+                    with self.assertRaises(FuseOSError) as full:
+                        self.fs.open(next_path, os.O_RDONLY)
+                    self.assertEqual(full.exception.errno, errno.ENOSPC)
+                finally:
+                    resume.set()
+                release.result(timeout=5)
+                self.assertEqual(self._read_whole(next_path, block), payload)
             self.assertEqual(session.io_fd, -1)
-
-        (self.backend_dir / "fits-after-close.bin").write_bytes(payload)
-        with patch.object(self.fs, "_streaming_reads", False):
-            self.assertEqual(self._read_whole("/fits-after-close.bin", block), payload)
         self.assertEqual(cache.get_total_cache_size(), block)
+
+    def test_first_extent_grant_replaces_the_scan_fallback_charge(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+        payload = os.urandom(block)
+        path = "/extents-return.bin"
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        fd = self.fs.open(path, os.O_RDONLY)
+        session = self._session_for(fd)
+        try:
+            with self._simulate_partial_extent_fallback(session) as extents_available:
+                cache.mark_cache_size_dirty()
+                self.assertEqual(cache.get_total_cache_size(), block)
+                extents_available.set()
+                self.assertEqual(self.fs.read(path, block, 0, fd), payload)
+                self.assertEqual(session.available_ranges, [(0, block)])
+                self.assertEqual(cache.get_total_cache_size(), block)
+        finally:
+            self.fs.release(path, fd)
 
     def test_cancelled_partial_keeps_its_charge_until_the_worker_releases_its_fd(self):
         block = self.fs.cache_manager.block_size

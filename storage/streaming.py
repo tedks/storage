@@ -1553,14 +1553,15 @@ class StreamingReadManager:
             pass
 
     def _discard_unregistered_prefetch_session(self, session: PrefetchSession):
-        self._close_streaming_session_resources(session)
-        with session.lock:
-            if session.detached:
-                return
         try:
+            with session.lock:
+                if session.detached:
+                    return
             session.partial_cache_path.unlink(missing_ok=True)
         except OSError:
             pass
+        finally:
+            self._close_streaming_session_resources(session)
 
     @staticmethod
     def _claim_detach(session: PrefetchSession) -> bool:
@@ -2617,6 +2618,7 @@ class StreamingReadManager:
                 refcount=1,
                 member_stat=member_stat,
             )
+            self.cache_manager.register_ungranted_streaming_fd(io_fd)
         except BaseException as exc:
             self._discard_staging_file(io_fd, staging_path)
             if isinstance(exc, MemoryError):

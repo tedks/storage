@@ -243,7 +243,8 @@ class CacheManager:
         self._whole_file_temps: dict[Path, int] = {}
         self._streaming_fds: dict[int, _PartialCharge] = {}
         self._cached_streaming_descriptors: dict[int, _PartialCharge] = {}
-        self._scanned_untracked_partials: Set[Tuple[int, int]] = set()
+        self._ungranted_streaming_fds: dict[int, Tuple[int, int]] = {}
+        self._scanned_untracked_partials: dict[Tuple[int, int], int] = {}
         # Serialize opening an ordinary handle with settling its session's
         # charge. Allocation itself does not wait for this lock.
         self.descriptor_accounting_lock = threading.Lock()
@@ -423,7 +424,13 @@ class CacheManager:
         that overlaps writes does not make each of them rescan again."""
         total = sum(charge.bytes for charge in self._streaming_fds.values())
         seen = self._held_identities()
-        scanned_untracked_partials: Set[Tuple[int, int]] = set()
+        # Ungranted descriptors can hold a positive fallback measurement.
+        # If a name disappears during a scan, keep that last measurement
+        # until the descriptor closes or takes a tracked grant.
+        ungranted = {
+            identity: self._scanned_untracked_partials.get(identity, 0)
+            for identity in self._ungranted_streaming_fds.values()
+        }
         keyed = {}
         for record in self._in_flight.values():
             record.scan_base = None
@@ -443,19 +450,19 @@ class CacheManager:
                 if st.st_nlink > 1:
                     seen.add(identity)
                 record = keyed.get(identity)
-                if record is None:
-                    measured = self._path_data_bytes(path, st)
+                if record is None and identity not in ungranted:
+                    total += self._path_data_bytes(path, st)
+                    continue
+                measured, exact = self._path_measure(path, st)
+                if record is not None and exact and st.st_nlink == 1:
+                    record.scan_base = measured
+                if identity in ungranted:
+                    if exact or measured:
+                        ungranted[identity] = measured
                 else:
-                    measured, exact = self._path_measure(path, st)
-                    if exact and st.st_nlink == 1:
-                        record.scan_base = measured
-                total += measured
-                # A conservative extent fallback can count attribute
-                # sectors on a sparse partial before its first grant.
-                if measured and name.endswith(PARTIAL_SUFFIX):
-                    scanned_untracked_partials.add(identity)
-        self._scanned_untracked_partials = scanned_untracked_partials
-        return total
+                    total += measured
+        self._scanned_untracked_partials = {identity: charge for identity, charge in ungranted.items() if charge}
+        return total + sum(self._scanned_untracked_partials.values())
 
     def _ensure_size_current_locked(self):
         """Refresh tracked size if it has been marked dirty by direct writes.
@@ -1312,6 +1319,12 @@ class CacheManager:
             )
         return False
 
+    def register_ungranted_streaming_fd(self, fd: int):
+        """Remember a session inode before its first tracked grant."""
+        with self._lock:
+            st = os.fstat(fd)
+            self._ungranted_streaming_fds[fd] = (st.st_dev, st.st_ino)
+
     def write_streaming_chunk(self, fd: int, offset: int, data: bytes) -> bool:
         """Keep a chunk when its new data blocks fit, else leave the inode alone.
 
@@ -1362,6 +1375,7 @@ class CacheManager:
                 # is counted through the descriptor. A prior conservative
                 # count of an untracked partial may include other sectors.
                 self._streaming_fds[fd] = charge
+                self._ungranted_streaming_fds.pop(fd, None)
                 if charge.identity in self._scanned_untracked_partials:
                     self._size_dirty = True
             if charge.direct:
@@ -1434,13 +1448,13 @@ class CacheManager:
         """
         with self.descriptor_accounting_lock, self._lock:
             self._cached_streaming_descriptors.pop(fd, None)
+            ungranted = self._ungranted_streaming_fds.pop(fd, None)
             charge = self._streaming_fds.pop(fd, None)
             try:
                 if charge is None:
-                    if self._scanned_untracked_partials:
-                        st = os.fstat(fd)
-                        if not st.st_nlink and (st.st_dev, st.st_ino) in self._scanned_untracked_partials:
-                            self._size_dirty = True
+                    measured = self._scanned_untracked_partials.pop(ungranted, 0)
+                    if measured and os.fstat(fd).st_nlink == 0:
+                        self._current_size_bytes = max(0, self._current_size_bytes - measured)
                     return
                 successor = next((other for other, held in self._cached_streaming_descriptors.items()
                                   if held is charge), None)
