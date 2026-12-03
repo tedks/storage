@@ -200,6 +200,8 @@ class PrefetchSession:
     stop_requested: bool = False
     cache_full: bool = False
     error: Optional[Exception] = None
+    # A denial rules out publication even if a racing reader failed first.
+    member_read_denied: bool = False
     background_cursor: int = 0
     background_wrapped: bool = False
     has_foreground_read: bool = False
@@ -1229,7 +1231,19 @@ class StreamingReadManager:
             if session.stop_requested:
                 return None
             remaining = target_end - cursor
-            chunk = session.backend.read_file(session.canonical_path, cursor, remaining)
+            try:
+                chunk = session.backend.read_file(session.canonical_path, cursor, remaining)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    # Record this before the claim is released. A local
+                    # staging error may use the same errno but never comes
+                    # through this member-read boundary.
+                    with session.lock:
+                        session.member_read_denied = True
+                        if session.error is None:
+                            session.error = exc
+                        session.condition.notify_all()
+                raise
             if not chunk:
                 break
             chunk = chunk[:remaining]
@@ -1739,7 +1753,7 @@ class StreamingReadManager:
 
     def _promote_failed_session_cache_prefix(self, session: PrefetchSession) -> bool:
         with session.lock:
-            if session.detached:
+            if session.detached or session.member_read_denied:
                 return False
             ranges = list(session.available_ranges)
             contiguous_bytes = self._contiguous_available_prefix(ranges, session.file_size)
@@ -2423,8 +2437,8 @@ class StreamingReadManager:
         the worker's tail, closes its descriptor (see _stop_and_detach_session).
         Without this, one transient member failure seen by a reader that
         stays open would fail every later open of the file until it closed.
-        A failed session that has every byte is still joined: only its
-        finalize failed.
+        A failed session that has every byte can still be joined if only
+        its finalize failed. A member read denial rules out joining.
 
         Raises _CleanupPending once the failed cleanup is claimed: the
         claimer is promoting the prefix by the partial's path, so the
@@ -2434,7 +2448,7 @@ class StreamingReadManager:
         with session.lock:
             if session.failed_cleanup_claimed:
                 raise _CleanupPending(session)
-            if session.error is not None and not session.prefetch_complete:
+            if session.error is not None and (session.member_read_denied or not session.prefetch_complete):
                 if self._claim_detach(session):
                     # Its readers keep the partial's blocks once it is
                     # unlinked. They stay charged through the session's
