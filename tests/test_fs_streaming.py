@@ -2507,14 +2507,16 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertIsNotNone(self.fs.state_manager.get_file_metadata('/plain-ro.bin'))
 
     def test_unindexed_prefix_is_dropped_only_when_unopened_and_unindexed(self):
-        from storage.cache_metadata import PREFIX_XATTR
         cache_path = self.cache_dir / "p.bin"
         cache_path.write_bytes(b"prefix")
         os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
-        vfd = self.fs.open('/p.bin', os.O_RDONLY)
-        self.assertFalse(self.fs._drop_unindexed_prefix('/p.bin', cache_path))
-        self.assertTrue(cache_path.exists())
-        self.fs.release('/p.bin', vfd)
+        with patch.object(self.backend, "is_available", return_value=False):
+            vfd = self.fs.open('/p.bin', os.O_RDONLY)
+        try:
+            self.assertFalse(self.fs._drop_unindexed_prefix('/p.bin', cache_path))
+            self.assertTrue(cache_path.exists())
+        finally:
+            self.fs.release('/p.bin', vfd)
         self.assertTrue(self.fs._drop_unindexed_prefix('/p.bin', cache_path))
         self.assertFalse(cache_path.exists())
 
