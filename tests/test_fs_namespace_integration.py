@@ -18,6 +18,8 @@ from fuse import FuseOSError
 from storage.backends.base import ChecksumUnavailable
 from storage.backends.local import LocalBackend
 from storage.checksums import ChecksumRecord, fast_checksum_bytes
+from storage.control import request_control_payload
+from storage.desktop_additions import DESKTOP_GENERATION_XATTR, DesktopAdditions
 from storage.fs import StorageFS
 from storage.member_repairs import MemberRepairs
 from storage.links import link_checksum
@@ -108,6 +110,155 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 release.set()
             self.assertTrue(self._wait_for(lambda: "late" in self.fs.readdir("/", 0)))
             self.assertEqual((early.call_count, later.call_count), (1, 1))
+
+    def test_desktop_subscription_replays_only_committed_late_names(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        mount = self.temp_dir / "mount"
+        namespace.desktop_additions = DesktopAdditions(mount)
+        streaming = self.fs._streaming_manager
+        streaming._poll_desktop_additions = namespace.poll_desktop_additions
+        late_member = self.backends["backend1"]
+        original = late_member.listdir_attrs
+        release = threading.Event()
+        (self.backend1_dir / "late").write_text("new")
+        (self.backend1_dir / "duplicate").write_text("same")
+        (self.backend2_dir / "duplicate").write_text("same")
+        (self.backend2_dir / "early").write_text("old")
+        since = time.monotonic_ns() // 1000
+
+        def late(path):
+            if not release.wait(4):
+                raise AssertionError("first listing waited for the slow member")
+            return original(path)
+
+        def poll(directory=b"/", **cursor):
+            request = {
+                "command": "desktop.additions.v1",
+                "mount_hex": os.fsencode(mount).hex(),
+                "directory_hex": directory.hex(),
+                **cursor,
+            }
+            return request_control_payload(self.cache_dir, json.dumps(request).encode(), 2)
+
+        streaming.init()
+        try:
+            with patch.object(late_member, "listdir_attrs", side_effect=late):
+                try:
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "duplicate", "early"})
+                    self.assertEqual(poll(since_us=since)["added"], [])
+                finally:
+                    release.set()
+                result = {}
+
+                def delivered():
+                    result.update(poll(since_us=since))
+                    return bool(result["added"])
+
+                self.assertTrue(self._wait_for(delivered))
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["generation"].encode("ascii"),
+                                 self.fs.getxattr("/", DESKTOP_GENERATION_XATTR))
+                self.assertEqual(result["added"], [b"late".hex()])
+                self.assertIn("late", self.fs.readdir("/", 0))
+                self.assertEqual(self.fs.getattr("/late")["st_size"], 3)
+                self.assertEqual(poll(b"/different", since_us=since)["added"], [])
+                self.assertEqual(poll(generation=result["generation"],
+                                      after=result["through"])["added"], [])
+                self.assertEqual(poll(generation="0" * 32, after=0)["status"],
+                                 "generation-changed")
+
+                namespace.invalidate_dir_cache_entry("/")
+                invalidated = poll(since_us=since)
+                self.assertEqual((invalidated["status"], invalidated["added"]), ("gap", []))
+        finally:
+            streaming.destroy()
+
+    def test_desktop_replay_rejects_a_plain_name_after_hash_conflict(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        mount = self.temp_dir / "mount"
+        namespace.desktop_additions = DesktopAdditions(mount)
+        since = time.monotonic_ns() // 1000
+        request = {
+            "mount_hex": os.fsencode(mount).hex(),
+            "directory_hex": b"/".hex(),
+            "since_us": since,
+        }
+        third = self.temp_dir / "third"
+        third.mkdir()
+        self.backends["backend3"] = LocalBackend("backend3", str(third))
+        (self.backend2_dir / "late").write_bytes(b"one")
+        (third / "late").write_bytes(b"two")
+        release_second = threading.Event()
+        release_third = threading.Event()
+
+        def held(gate, operation):
+            def listdir(path):
+                self.assertTrue(gate.wait(4), "directory member was not released")
+                return operation(path)
+            return listdir
+
+        with patch.object(namespace, "_schedule_directory_checksums", return_value={}), \
+                patch.object(self.backends["backend2"], "listdir_attrs",
+                             side_effect=held(release_second, self.backends["backend2"].listdir_attrs)), \
+                patch.object(self.backends["backend3"], "listdir_attrs",
+                             side_effect=held(release_third, self.backends["backend3"].listdir_attrs)):
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", ".."})
+                release_second.set()
+                self.assertTrue(self._wait_for(lambda: namespace.poll_desktop_additions(request)["added"]))
+            finally:
+                release_second.set()
+                release_third.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._first_publications))
+
+        initial = namespace.poll_desktop_additions(request)
+        self.assertEqual((initial["status"], initial["added"]), ("ok", [b"late".hex()]))
+        with self.fs._checksum_lock:
+            for member, digest in (("backend2", "aa"), ("backend3", "bb")):
+                self.fs._checksum_records[("/late", member)] = ChecksumRecord(
+                    checksum=digest, timestamp=time.time(),
+                )
+
+        self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "late.backend2", "late.backend3"})
+        replay = namespace.poll_desktop_additions(request)
+        self.assertEqual((replay["status"], replay["added"]), ("gap", []))
+
+    def test_desktop_generation_is_virtual_at_the_enabled_mount_root(self):
+        key = DESKTOP_GENERATION_XATTR
+        namespace = self.fs.namespace
+        os.setxattr(self.cache_dir, key, b"untrusted backing attribute")
+        self.assertNotIn(key, self.fs.listxattr("/"))
+        with self.assertRaises(FuseOSError) as disabled:
+            self.fs.getxattr("/", key)
+        self.assertEqual(errno.ENODATA, disabled.exception.errno)
+
+        desktop = namespace.desktop_additions = DesktopAdditions(self.temp_dir / "mount")
+        generation = desktop.generation.encode("ascii")
+        self.assertIn(key, self.fs.listxattr("/"))
+        self.assertEqual(generation, self.fs.getxattr("/", key))
+        with self.assertRaises(FuseOSError) as child:
+            self.fs.getxattr("/child", key)
+        self.assertEqual(errno.ENODATA, child.exception.errno)
+        with self.assertRaises(FuseOSError) as write:
+            self.fs.setxattr("/", key, b"replaced", 0)
+        self.assertEqual(errno.EPERM, write.exception.errno)
+        with self.assertRaises(FuseOSError) as remove:
+            self.fs.removexattr("/", key)
+        self.assertEqual(errno.EPERM, remove.exception.errno)
+        self.assertEqual(generation, self.fs.getxattr("/", key))
+
+    def test_desktop_journal_explicitly_degrades_on_overflow(self):
+        journal = DesktopAdditions("/mount")
+        request = {"mount_hex": b"/mount".hex(), "directory_hex": b"/".hex()}
+        since = time.monotonic_ns() // 1000
+        journal.record("/", 1, {str(i) for i in range(129)})
+        current = lambda path, revision, name: True
+        result = journal.poll({**request, "since_us": since}, current)
+        self.assertEqual((result["status"], result["added"]), ("gap", []))
+        result = journal.poll({**request, "generation": journal.generation, "after": 0}, current)
+        self.assertEqual((result["status"], result["added"]), ("gap", []))
 
     def test_progressive_concurrent_readers_share_each_member_observation(self):
         namespace = self.fs.namespace

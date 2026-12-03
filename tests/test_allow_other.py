@@ -51,6 +51,35 @@ class TestAllowOther(unittest.TestCase):
                 self.assertEqual(mounted, str(self.mount_point))
                 self.assertEqual(fs._streaming_manager.mountpoint, expected)
 
+    @patch.dict('os.environ', {"STORAGE_EXPERIMENTAL_DESKTOP_ADDITIONS": "1"})
+    @patch('storage.fs.FUSE')
+    def test_desktop_feed_uses_the_control_mountpoint_identity(self, mock_fuse):
+        # The CLI's Path can drop a trailing '/.' while retaining the
+        # original spelling for control identity. Reject it before mounting.
+        with self.assertRaisesRegex(ValueError, "ends in"):
+            mount_storage(str(self.mount_point), self.cache_root, self.state_db,
+                          self.backends, 1024 * 1024, foreground=True,
+                          progressive_listings=True, negative_timeout=0,
+                          reported_mountpoint=f"{self.mount_point}/.")
+        mock_fuse.assert_not_called()
+        self.assertFalse(self.state_db.exists())
+
+        target = Path(self.temp_dir) / "target"
+        child = target / "child"
+        child.mkdir(parents=True)
+        (Path(self.temp_dir) / "alias").symlink_to(child, target_is_directory=True)
+        reported = f"{self.temp_dir}/alias/../mount"
+        expected = target / "mount"
+        expected.mkdir()
+        mount_storage(str(expected), self.cache_root, self.state_db,
+                      self.backends, 1024 * 1024, foreground=True,
+                      progressive_listings=True, negative_timeout=0,
+                      reported_mountpoint=reported)
+        fs, mounted = mock_fuse.call_args.args[:2]
+        self.assertEqual(mounted, str(expected))
+        self.assertEqual(fs._streaming_manager.mountpoint, str(expected))
+        self.assertEqual(fs.namespace.desktop_additions.mount, os.fsencode(expected))
+
     @patch('storage.fs.FUSE')
     @patch('os.geteuid')
     def test_allow_other_auto_detect_root(self, mock_geteuid, mock_fuse):
