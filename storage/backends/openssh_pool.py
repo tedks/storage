@@ -19,7 +19,7 @@ from .openssh import MasterLost, OpenSSHMaster, SessionRefused
 from .ssh_pool import (
     BulkCapacityCancelled, BulkCapacityTimeout, CommandTimeout,
     DEFAULT_EXEC_CHANNELS, DEFAULT_SFTP_CHANNELS, MAX_COMMAND_OUTPUT,
-    MemberUnavailable, SFTPLease, is_connection_error,
+    MemberUnavailable, SFTPLease, _close_quietly, is_connection_error,
 )
 
 
@@ -83,6 +83,12 @@ class OpenSSHSessionPool:
             raise MemberUnavailable(f"SSH member on {self.name} is unavailable")
         if cancel is not None and cancel():
             raise BulkCapacityCancelled(f"SSH capacity wait cancelled on {self.name}")
+
+    def _check_grant_locked(self, root, generation):
+        """Revalidate a permit after the unlocked physical session open."""
+        self._check_locked(root, None)
+        if not self.is_current(generation):
+            raise MasterLost(f"OpenSSH {self.name} lost its generation during session open")
 
     def _prepare(self):
         generation = self._master.generation()
@@ -170,8 +176,17 @@ class OpenSSHSessionPool:
         return True
 
     @contextmanager
-    def _permit(self, kind, *, root=None, cancel=None, sftp=False, wait_probe=None):
-        wait = self.connect_timeout if kind != "bulk" else self.capacity_wait
+    def _permit(self, kind, *, root=None, cancel=None, sftp=False, exec_session=False,
+                wait_probe=None):
+        bulk_transfer = kind == "bulk" and not exec_session
+        if bulk_transfer:
+            wait = self.capacity_wait
+        elif kind == "bulk":
+            # Use the Paramiko exec admission span. The configurable bulk
+            # transfer queue may have no deadline.
+            wait = max(60.0, self.connect_timeout * 6.0)
+        else:
+            wait = self.connect_timeout
         ticket = object()
         idle = None
         channel_waited = 0.0
@@ -193,7 +208,7 @@ class OpenSSHSessionPool:
                     remaining = _POLL_INTERVAL if deadline is None else deadline - time.monotonic()
                     if remaining <= 0:
                         message = f"No OpenSSH session available on {self.name}"
-                        if kind == "bulk":
+                        if bulk_transfer:
                             raise BulkCapacityTimeout(message)
                         # Give an interactive probe its full budget at the
                         # capacity deadline, even when less was spent asleep.
@@ -295,14 +310,15 @@ class OpenSSHSessionPool:
                 lease = SFTPLease(client, generation, interactive, owner)
                 lease._set_timeout(timeout)
                 lease.depth = 1
+                with self._cond:
+                    self._check_grant_locked(root, generation)
+                    self._held[owner] = lease, permit, reservation
             except BaseException:
-                client.close()
+                _close_quietly(client)
                 raise
         except BaseException as exc:
             permit.__exit__(type(exc), exc, exc.__traceback__)
             raise
-        with self._cond:
-            self._held[owner] = lease, permit, reservation
         # The lease is now usable. Record its last waiting interval without
         # letting a diagnostic result or exception change admission.
         if wait_probe is not None and reservation.channel_waited > 0:
@@ -390,13 +406,18 @@ class OpenSSHSessionPool:
         kind = ("watcher" if watcher_stop is not None else
                 "interactive" if is_interactive_request() else "bulk")
         cancel = current_capacity_cancel_probe() if kind == "bulk" else watcher_stop
-        with self._permit(kind, root=root, cancel=cancel) as reservation:
+        with self._permit(kind, root=root, cancel=cancel, exec_session=True) as reservation:
             generation = reservation.generation
             session = self._open(generation.open_command, generation, cmd,
                                  stdin_fd, stdout_fd, stderr_fd)
             try:
+                with self._cond:
+                    self._check_grant_locked(root, generation)
                 yield session
-            finally:
+            except BaseException:
+                _close_quietly(session)
+                raise
+            else:
                 session.close()
 
     def run_command(self, cmd, timeout, *, root=None):
