@@ -311,33 +311,44 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertEqual((self.cache_dir / "dirty").read_bytes(), b"local bytes")
 
     def test_a_newer_member_miss_displaces_an_older_stat_memo_while_its_peer_lists(self):
-        self.fs.namespace.progressive_listings = True
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
         old = self.backend1_dir / "memo.txt"
         old.write_bytes(b"old")
-        self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], 3)
-        old.unlink()
         (self.backend2_dir / "memo.txt").write_bytes(b"healthy peer")
-        entered, release = threading.Event(), threading.Event()
+        peer_entered, peer_release = threading.Event(), threading.Event()
+        queue_release = threading.Event()
         first = self.backends["backend1"]
         second = self.backends["backend2"]
         original = second.listdir_attrs
 
         def held_listing(path):
-            entered.set()
-            if not release.wait(4):
+            peer_entered.set()
+            if not peer_release.wait(10):
                 raise TimeoutError("test did not release the second listing")
             return original(path)
 
-        with patch.object(second, "listdir_attrs", side_effect=held_listing):
+        # Occupy the first member's only listing worker. The directory scan
+        # starts before getattr, while this member call runs after unlink.
+        with patch.object(first, "listing_concurrency", return_value=1):
+            worker = namespace._listing_executor("backend1", foreground=True)
+        worker.submit(queue_release.wait, 10)
+        with patch.object(second, "listdir_attrs", side_effect=held_listing), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            scan = caller.submit(self.fs.readdir, "/", 0)
             try:
-                self.assertCountEqual(self.fs.readdir("/", 0), [".", ".."])
-                self.assertTrue(entered.wait(2))
+                self.assertTrue(peer_entered.wait(2))
+                self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], 3)
+                old.unlink()
+                queue_release.set()
+                self.assertCountEqual(scan.result(timeout=2), [".", ".."])
                 with patch.object(first, "lstat", wraps=first.lstat) as stale_source:
                     self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], len(b"healthy peer"))
                     stale_source.assert_not_called()
             finally:
-                release.set()
-            self.assertTrue(self._wait_for(lambda: not self.fs.namespace._listings_in_flight))
+                queue_release.set()
+                peer_release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
 
     def test_readdir_falls_back_to_last_known_on_error(self):
         # Prime cache with successful listing
@@ -1074,7 +1085,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
 
         self.assertIn("child.txt", entries)
         namespace = self.fs.namespace
-        _, attrs, unknown = namespace.entry_attrs['/']
+        _, attrs, unknown, _ = namespace.entry_attrs['/']
         self.assertEqual(unknown, {"child.txt"})
         self.assertNotIn("child.txt", attrs["backend1"])
         self.assertIn("kept.txt", attrs["backend1"])
@@ -1123,7 +1134,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 self.assertIn('/', namespace.entry_attrs)
                 self.assertIn('/', self.fs._readdir_snapshot)
                 self.assertIsNot(self.fs._dir_cache['/'], previous)
-                _, attrs, unknown = namespace.entry_attrs['/']
+                _, attrs, unknown, _ = namespace.entry_attrs['/']
                 # A write changes no member's bytes yet, so its name keeps
                 # the listed attributes; an eviction does not.
                 self.assertEqual("kept.txt" in unknown, removing)
@@ -1201,9 +1212,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         list(self.fs.readdir('/', None))
         with namespace.listing_lock:  # a very old listing
             at, snapshot = namespace.readdir_snapshot['/']
-            _, attrs, unknown = namespace.entry_attrs['/']
+            listing = namespace.entry_attrs['/']
             namespace.readdir_snapshot['/'] = (at - 10 ** 7, snapshot)
-            namespace.entry_attrs['/'] = (at - 10 ** 7, attrs, unknown)
+            namespace.entry_attrs['/'] = listing._replace(started_at=at - 10 ** 7)
         (self.backend1_dir / "kept.txt").write_text("newer bytes")
         (self.backend1_dir / "appeared.txt").write_text("new")
 
@@ -1244,10 +1255,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         list(self.fs.readdir(path, None))
         with namespace.listing_lock:
             at, snapshot = namespace.readdir_snapshot[path]
-            _, attrs, unknown = namespace.entry_attrs[path]
+            listing = namespace.entry_attrs[path]
             aged = at - 61.0
             namespace.readdir_snapshot[path] = (aged, snapshot)
-            namespace.entry_attrs[path] = (aged, attrs, unknown)
+            namespace.entry_attrs[path] = listing._replace(started_at=aged)
 
     def _wait_refreshed(self, path='/'):
         namespace = self.fs.namespace
@@ -1758,9 +1769,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             (self.backend2_dir / "new.txt").write_text("n")
             with namespace.listing_lock:  # expire the stale listing
                 at, snapshot = namespace.readdir_snapshot['/']
-                _, attrs, unknown = namespace.entry_attrs['/']
+                listing = namespace.entry_attrs['/']
                 namespace.readdir_snapshot['/'] = (at - 200.0, snapshot)
-                namespace.entry_attrs['/'] = (at - 200.0, attrs, unknown)
+                namespace.entry_attrs['/'] = listing._replace(started_at=at - 200.0)
             self.assertIn("new.txt", set(self.fs.readdir('/', None)))  # foreground
             release.set()
             self._wait_refreshed()
@@ -1866,8 +1877,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         with self.assertRaises(FuseOSError):
             self.fs.getattr('/late.txt')
         with namespace.listing_lock:
-            at, attrs, unknown = namespace.entry_attrs['/']
-            namespace.entry_attrs['/'] = (at - 61.0, attrs, unknown)
+            listing = namespace.entry_attrs['/']
+            namespace.entry_attrs['/'] = listing._replace(started_at=listing.started_at - 61.0)
         self.assertEqual(self.fs.getattr('/late.txt')['st_size'], len("late"))
 
     def test_stale_listing_reached_through_unknown_name_refreshes(self):
@@ -1939,9 +1950,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self._make_stale()
         with namespace.listing_lock:
             at, snapshot = namespace.readdir_snapshot['/']
-            _, attrs, unknown = namespace.entry_attrs['/']
+            listing = namespace.entry_attrs['/']
             namespace.readdir_snapshot['/'] = (at - 200.0, snapshot)
-            namespace.entry_attrs['/'] = (at - 200.0, attrs, unknown)
+            namespace.entry_attrs['/'] = listing._replace(started_at=at - 200.0)
         (self.backend2_dir / "new.txt").write_text("n")
 
         self.assertIn("new.txt", set(self.fs.readdir('/', None)))

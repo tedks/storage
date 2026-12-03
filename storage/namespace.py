@@ -78,6 +78,14 @@ class _ListingTicket(NamedTuple):
     child_seq: int
 
 
+class _EntryAttrs(NamedTuple):
+    """Directory snapshot age and the start of each annotated member read."""
+
+    started_at: float
+    by_member: Dict[str, Dict[str, dict]]
+    unknown_names: Set[str]
+    member_started_at: Dict[str, float]
+
 
 def _member_mutation(path_args: int):
     """Register the method's call as a member mutation at its first
@@ -166,7 +174,6 @@ class NamespaceService:
         # updates, never across I/O or while taking another lock.
         self.listing_lock = Lock()
         # Per-directory member attributes from the last listing:
-        # {dir: (monotonic time, {backend: {name: attrs}}, unknown names)}.
         # getattr answers from it while the listing is fresh or stale (see
         # listing_state), so `ls -l` and path walks cost no member round
         # trip per entry, and while it is fresh a name no available member
@@ -177,7 +184,7 @@ class NamespaceService:
         # the listing was taken is on a member the listing did not see.
         # With watchers, a change that reaches no invalidation (a dropped
         # watcher event) stays unseen until the directory is invalidated.
-        self.entry_attrs: Dict[str, Tuple[float, Dict[str, Dict[str, dict]], Set[str]]] = {}
+        self.entry_attrs: Dict[str, _EntryAttrs] = {}
         # Member stat answers for paths no listing answers (the parent was
         # never listed, or lists the name as a symlink): {canonical path:
         # {backend hint or None: (monotonic time, attributes)}}, kept while
@@ -1026,8 +1033,11 @@ class NamespaceService:
         missing = set()
         with self.listing_lock:
             listing = self.entry_attrs.get(resolved.parent_dir)
-            if listing and self._answers_missing(listing[0], now) and name not in listing[2]:
-                for member, attrs in listing[1].items():
+            if (
+                listing and self._answers_missing(listing.started_at, now)
+                and name not in listing.unknown_names
+            ):
+                for member, attrs in listing.by_member.items():
                     if name in attrs:
                         present[member] = attrs[name].get("st_mode")
                     else:
@@ -1044,7 +1054,9 @@ class NamespaceService:
             if memo and self._answers_missing(memo[0], now):
                 at, attrs, member = memo
                 observed = member in present or member in missing
-                if not observed or at >= listing[0]:
+                # Names without attributes can come from a previous listing.
+                # Keep the scan's timestamp for that evidence.
+                if not observed or at >= listing.member_started_at.get(member, listing.started_at):
                     present[member] = attrs.get("st_mode")
                     missing.discard(member)
         if resolved.backend_name is not None:
@@ -1057,8 +1069,8 @@ class NamespaceService:
                             newer_than: float) -> Optional[Tuple[float, dict]]:
         """What one member's listing of the parent says about a file, if recent enough.
 
-        (listing start, attributes) for backend_name's entry, when the
-        parent's listing began after newer_than (a time.monotonic()
+        (member listing start, attributes) for backend_name's entry, when
+        that member's listing began after newer_than (a time.monotonic()
         value), the name is not among the unknown names (see entry_attrs),
         and that member listed it. None otherwise: no listing, an older one, a name
         dropped from it since, or a member that did not list it. Never
@@ -1068,10 +1080,13 @@ class NamespaceService:
         name = Path(resolved.canonical_path).name
         with self.listing_lock:
             listing = self.entry_attrs.get(resolved.parent_dir)
-            if listing is None or listing[0] <= newer_than or name in listing[2]:
+            if listing is None or name in listing.unknown_names:
                 return None
-            attrs = listing[1].get(backend_name, {}).get(name)
-            return (listing[0], dict(attrs)) if attrs is not None else None
+            at = listing.member_started_at.get(backend_name)
+            if at is None or at <= newer_than:
+                return None
+            attrs = listing.by_member[backend_name].get(name)
+            return (at, dict(attrs)) if attrs is not None else None
 
     @staticmethod
     def _walk_listing_locked(listing, name: str, available: List[str]):
@@ -1344,8 +1359,9 @@ class NamespaceService:
             return executor
 
     def _list_member(self, backend: Backend, path: str):
-        """(names, attrs by name or None) for one member, or the exception it raised."""
+        """(names, attrs by name or None, member call start), or the exception."""
         try:
+            started_at = time.monotonic()
             attrs = backend.listdir_attrs(path)
             listed = None
             if attrs is None:
@@ -1356,7 +1372,7 @@ class NamespaceService:
                     if not self.is_hidden_entry(name)
                 }
                 names = set(listed)
-            return {e for e in names if not self.is_hidden_entry(e)}, listed
+            return {e for e in names if not self.is_hidden_entry(e)}, listed, started_at
         except Exception as exc:
             return exc
 
@@ -1530,6 +1546,7 @@ class NamespaceService:
                          *, complete=True, verify_out=None):
         entries = set(cache_names)
         backend_attrs: Dict[str, Dict[str, dict]] = {}
+        member_started_at: Dict[str, float] = {}
         member_entries: Dict[str, Set[str]] = {}
         failed: Set[str] = set()
         with self.dir_cache_lock:
@@ -1555,10 +1572,11 @@ class NamespaceService:
                         outcome,
                     )
                     continue
-                names, listed = outcome
+                names, listed, member_at = outcome
                 member_entries[backend_name] = names
                 if listed is not None:
                     backend_attrs[backend_name] = listed
+                    member_started_at[backend_name] = member_at
         for names in member_entries.values():
             entries.update(names)
 
@@ -1642,7 +1660,9 @@ class NamespaceService:
                     self._view_inputs[path] = (entries, member_entries, size_splits, listed_wall)
                     # Re-inserted, so it is the most recently used.
                     self.entry_attrs.pop(path, None)
-                    self.entry_attrs[path] = (started_at, backend_attrs, raced)
+                    self.entry_attrs[path] = _EntryAttrs(
+                        started_at, backend_attrs, raced, member_started_at,
+                    )
                 # A listing that began later was published while this one
                 # ran: answer with it, so a readdir never shows names older
                 # than what getattr now answers from.
@@ -1655,8 +1675,8 @@ class NamespaceService:
                 # listing.
                 now = time.monotonic()
                 expired = [
-                    dir_path for dir_path, (at, _, _) in self.entry_attrs.items()
-                    if self.listing_state(at, now) == "expired"
+                    dir_path for dir_path, listing in self.entry_attrs.items()
+                    if self.listing_state(listing.started_at, now) == "expired"
                 ]
                 for dir_path in expired:
                     at = self.entry_attrs.pop(dir_path)[0]

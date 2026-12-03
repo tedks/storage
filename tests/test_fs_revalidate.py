@@ -1729,16 +1729,18 @@ class TestRevalidateFromListing(RevalidateTestBase):
         # (not from now), so the next one is due a full age after that read.
         check = self.fs._member_checks["/f.txt"]
         self.assertEqual({"member": (8, 1_700_000_000.0)}, check.members)
-        self.assertEqual(self.fs.namespace.entry_attrs["/"][0], check.verified_at)
+        self.assertEqual(self.fs.namespace.entry_attrs["/"].member_started_at["member"], check.verified_at)
 
     def test_check_from_a_listing_expires_with_the_listing_not_with_now(self):
         self.age_checks()
         self.list_root()
         with self.fs.namespace.listing_lock:
-            at, attrs, unknown = self.fs.namespace.entry_attrs["/"]
+            listing = self.fs.namespace.entry_attrs["/"]
             # The read behind the listing began just inside the age.
-            self.fs.namespace.entry_attrs["/"] = (
-                time.monotonic() - self.revalidate_after + 5, attrs, unknown)
+            member_at = time.monotonic() - self.revalidate_after + 5
+            self.fs.namespace.entry_attrs["/"] = listing._replace(
+                member_started_at={"member": member_at},
+            )
         self.read_through("/f.txt")
         self.rewrite_member("f.txt", b"changed-and-longer")
         with self.count_stats() as stat:
@@ -1748,8 +1750,9 @@ class TestRevalidateFromListing(RevalidateTestBase):
             # so are this check and the listing, and the change is seen.
             self.age_checks(10)
             with self.fs.namespace.listing_lock:
-                at, attrs, unknown = self.fs.namespace.entry_attrs["/"]
-                self.fs.namespace.entry_attrs["/"] = (at - 10, attrs, unknown)
+                self.fs.namespace.entry_attrs["/"] = listing._replace(
+                    member_started_at={"member": member_at - 10},
+                )
             self.assertEqual(b"changed-and-longer", self.read_through("/f.txt"))
         # The check's stat, and one confirming the refetch's transfer.
         self.assertEqual(2, stat.call_count)
@@ -1766,8 +1769,11 @@ class TestRevalidateFromListing(RevalidateTestBase):
     def test_listing_older_than_the_age_is_ignored(self):
         self.list_root()
         with self.fs.namespace.listing_lock:
-            at, attrs, unknown = self.fs.namespace.entry_attrs["/"]
-            self.fs.namespace.entry_attrs["/"] = (at - self.revalidate_after - 5, attrs, unknown)
+            listing = self.fs.namespace.entry_attrs["/"]
+            member_at = listing.member_started_at["member"] - self.revalidate_after - 5
+            self.fs.namespace.entry_attrs["/"] = listing._replace(
+                member_started_at={"member": member_at},
+            )
         self.age_checks(self.revalidate_after + 100)
         with self.count_stats() as stat:
             self.read_through("/f.txt")
