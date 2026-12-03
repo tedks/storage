@@ -2429,9 +2429,9 @@ class TestEvictionSkipsStaleClean(unittest.TestCase):
     def test_a_file_stamped_ahead_of_the_clock_is_still_evicted_under_pressure(self):
         import time
         ahead = self._clean_cached("ahead.txt", b"ahead", last_access=time.time() + 86400.0)
-        self.cache_manager.mark_cache_size_dirty()
-        self.cache_manager.max_size_bytes = self.cache_manager.get_total_cache_size()
-        self.assertTrue(self.cache_manager.ensure_space(1))
+        self._record_member_copy("/ahead.txt")
+        self._fill_cache()
+        self.assertTrue(self.cache_manager.ensure_space(self.cache_manager.block_size))
         self.assertFalse(ahead.exists())
 
     def test_recomputable_pressure_preserves_pinned_and_dirty_bytes(self):
