@@ -611,7 +611,7 @@ class CacheManager:
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
             confirmed: A list that gets the member stat an installed copy was
                 confirmed against (see fetch_into_cache), for the caller's baseline.
-            reads_bytes: Prefer a known read denial if space cannot be reserved
+            reads_bytes: Enforce a known read denial before reserving space
                 for an open that would expose bytes.
 
         Returns:
@@ -633,6 +633,9 @@ class CacheManager:
                     member_stat = None
                 except NotImplementedError:
                     member_stat = None
+            if reads_bytes and _denies_read(member_stat):
+                self.note_fill_read_denial(errno.EACCES)
+                return CacheFetch.FAILED
             file_size = getattr(member_stat, "st_size", None)
             if file_size is None:
                 file_size = backend.get_size(source_virtual_path)
@@ -642,10 +645,6 @@ class CacheManager:
                 if self.ensure_space(file_size):
                     self._reserved_bytes += file_size
                     break
-            # A reader already known to lack access cannot use more space.
-            if reads_bytes and _denies_read(member_stat):
-                self.note_fill_read_denial(errno.EACCES)
-                return CacheFetch.FAILED
             # Outside self._lock (see reclaim_space), and once: what it
             # frees can be taken by another fill before the retry.
             reclaim = self.reclaim_space

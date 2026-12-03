@@ -2493,10 +2493,12 @@ class TestRefreshRound5(RevalidateTestBase):
 
     def test_cold_read_denial_wins_without_capacity(self):
         self.rewrite_member("f.txt", b"secret", mtime=1_000_000_000).chmod(0o200)
-        with patch.object(self.fs.cache_manager, "ensure_space", return_value=False), \
+        with patch.object(self.fs.cache_manager, "ensure_space", return_value=False) as space, \
                 self.count_fetches() as copies:
             self.assert_errno(errno.EACCES, self.fs.open, "/f.txt", os.O_RDONLY)
+            space.assert_not_called()
             self.assert_errno(errno.ENOSPC, self.fs.open, "/f.txt", os.O_WRONLY)
+            space.assert_called_once()
         copies.assert_not_called()
         self.assertFalse((self.cache_dir / "f.txt").exists())
 
