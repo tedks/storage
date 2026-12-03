@@ -1419,7 +1419,16 @@ class StorageFS(Operations):
                 self._recheck.setdefault(canonical_path, set()).add(pinned.name)
 
         known = {location.backend_name for location in self.state_manager.get_file_locations(canonical_path)}
-        present, missing = self.namespace.read_source_hints(self._resolve_path(canonical_path))
+        resolved = self._resolve_path(canonical_path)
+        present, missing = self.namespace.read_source_hints(resolved)
+        if missing:
+            marker = self._unindexed_prefix_marker(canonical_path, resolved.cache_path)
+            if marker is not None:
+                source = self._prefix_source(resolved.cache_path, marker)
+                if source in missing:
+                    # An online reopen must probe the actual prefix holder.
+                    # A saved directory miss can predate its return.
+                    missing.discard(source)
         # An indexed holder is more authoritative than a listing miss. A
         # unique observed holder is a hint for names absent from the index;
         # multiple published copies retain the original ordering.
