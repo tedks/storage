@@ -12,10 +12,10 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from storage.backends import ssh as ssh_module
-from storage.backends import openssh_pool, ssh_pool
+from storage.backends import openssh, openssh_pool, ssh_pool
 from storage.backends.base import (
     ChecksumUnavailable,
     MemberSourceMissing,
@@ -3251,6 +3251,90 @@ class TestSSHBackendHostResolverConnect(_BackendTestCase):
             backend.stat("/x")
         self.assertFalse(backend.is_available())
         self.assertEqual(len(self.server.ssh_clients[0].connect_kwargs), 1)
+
+
+class TestOpenSSHLifecycle(unittest.TestCase):
+    def _backend(self, name="member", registry=None):
+        backend = SSHBackend(
+            name, "synthetic.invalid", f"/{name}", "synthetic", ssh_transport="openssh",
+            transport_registry=registry,
+        )
+        self.addCleanup(backend.close)
+        return backend
+
+    def _warm_session(self, pool, **generation_ops):
+        server = _FakeServer()
+        server.connect()
+        client = server.sftp_factory(server.transport.open_session(timeout=1.0))
+        generation = SimpleNamespace(is_active=lambda: True, **generation_ops)
+        pool._budget = openssh_pool._Budget(generation, limit=2, idle=client)
+        return generation, client
+
+    def test_openssh_checksum_preserves_master_failures_without_downloading(self):
+        backend = self._backend()
+        with patch.object(backend, "copy_to_local", side_effect=AssertionError("downloaded")):
+            for failure in (openssh.MasterStartError("master failed to start"),
+                            openssh.MasterLost("master went away")):
+                with self.subTest(failure=type(failure).__name__), \
+                        patch.object(backend._pool, "run_command", side_effect=failure):
+                    with self.assertRaises(type(failure)) as caught:
+                        backend.get_fast_checksum("/file", allow_download=False)
+                    self.assertIs(caught.exception, failure)
+
+    def test_openssh_checksum_keeps_ambiguous_session_and_path_failures_distinct(self):
+        backend = self._backend()
+        for failure in (openssh.SessionClosed("no exit status"),
+                        openssh.MuxProtocolError("unsupported protocol reply"),
+                        FileNotFoundError(errno.ENOENT, "path is absent")):
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(backend._pool, "run_command", side_effect=failure):
+                with self.assertRaises(ChecksumUnavailable) as caught:
+                    backend.get_fast_checksum("/file", allow_download=False)
+                self.assertIs(caught.exception.__cause__, failure)
+
+    def test_openssh_master_loss_discards_leased_sftp_client(self):
+        backend = self._backend()
+        pool = backend._pool
+        generation, client = self._warm_session(pool)
+        lease = pool.acquire_sftp(1.0, root=backend._root_availability)
+        self.assertIs(lease.client, client)
+        failure = openssh.MasterLost("master lost while using SFTP")
+        with patch.object(pool._master, "reset") as reset:
+            pool.release(lease, failure, root=backend._root_availability)
+        self.assertTrue(client.closed)
+        self.assertIsNone(pool._budget.idle)
+        reset.assert_called_once_with(generation)
+
+    def test_openssh_last_root_retries_close_before_registry_can_replace_it(self):
+        registry = SSHTransportRegistry()
+        first = self._backend("first", registry)
+        final = self._backend("final", registry)
+        pool = final._pool
+        self.assertIs(first._pool, pool)
+        close_generation = Mock(side_effect=[openssh.MasterLost("bounded close failed"), None])
+        generation, client = self._warm_session(pool, close=close_generation)
+        pool._master._generation = generation
+
+        first.close()
+        self.assertTrue(final.is_available())
+        self.assertFalse(client.closed)
+        close_generation.assert_not_called()
+
+        with self.assertRaises(openssh.MasterLost):
+            final.close()
+        self.assertFalse(final.is_available())
+        self.assertTrue(client.closed)
+        self.assertIs(pool._master._generation, generation)
+        with self.assertRaises(MemberUnavailable):
+            self._backend("replacement", registry)
+        close_generation.assert_called_once_with()
+
+        final.close()
+        self.assertIsNone(pool._master._generation)
+        self.assertEqual(close_generation.call_count, 2)
+        replacement = self._backend("replacement", registry)
+        self.assertIsNot(replacement._pool, pool)
+        self.assertTrue(replacement.is_available())
 
 
 class TestOpenSSHCapacityWait(unittest.TestCase):
