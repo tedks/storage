@@ -2575,6 +2575,21 @@ class TestSSHBackendOnThePool(_BackendTestCase):
         with self.assertRaises(ConnectionError):
             backend.exists_or_raise("/movie.bin")
 
+    def test_paramiko_local_key_errors_have_no_remote_path_meaning(self):
+        for local_error in (
+            FileNotFoundError(errno.ENOENT, "local key missing"),
+            PermissionError(errno.EACCES, "local key unreadable"),
+        ):
+            for operation in ("exists_or_raise", "listdir", "stat"):
+                with self.subTest(local_error=type(local_error).__name__, operation=operation):
+                    self.server.connect_error = local_error
+                    backend = self._new_backend()
+                    with self.assertRaises(MemberUnavailable) as unavailable:
+                        getattr(backend, operation)("/movie.bin")
+                    self.assertIs(unavailable.exception.__cause__, local_error)
+                    self.assertFalse(backend.is_available())
+                    self.assertEqual(self.server.requests, [])
+
     def test_conflict_check_does_not_read_an_unreachable_member_as_absent(self):
         from storage.conflicts import ConflictDetector
 

@@ -243,6 +243,12 @@ class _SSHConnector:
             self.logger.error("SSH handshake failed for %s@%s:%s: %s",
                               self.config.username, self.config.host, self.config.port, e)
             raise
+        except (FileNotFoundError, PermissionError) as e:
+            # Connection setup happens before the member path is requested.
+            # A missing or unreadable local key cannot confirm remote absence
+            # or supply a remote permission denial.
+            raise MemberUnavailable(f"SSH credentials or connection setup unavailable for "
+                                    f"{self.config.host}:{self.config.port}") from e
         except Exception as e:
             self.logger.error("Failed to connect to %s@%s:%s: %s",
                               self.config.username, self.config.host, self.config.port, e)
