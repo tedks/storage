@@ -93,9 +93,14 @@ log_events:
 
     The PR remains draft for this design decision and the required Opus review. The
     independent lead and OpenAI council findings are recorded on #208.'
+- time: 2026-12-03T00:33:25-00:00
+  who: Ted Smith
+  what: blocked by gh-207-access-marker-admission
+  comment: ""
 blocked_by:
 - gh-207-stream-no-timestamp
 - gh-207-view-refusal
 - gh-207-read-bit
 - gh-207-stale-probe
 - gh-207-retry-budget
+- gh-207-access-marker-admission
