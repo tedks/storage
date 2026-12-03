@@ -169,9 +169,9 @@ class CacheManager:
         # predate its last write. It takes only a leaf lock and is safe
         # under every lock here. None (no StorageFS) means no listings.
         self.forget_listed_attrs: Optional[Callable[..., None]] = None
-        # After an eviction unlinks the name, release any access witness
+        # After eviction or replacement unlinks a name, release any access witness
         # whose inode no longer has a name. Standalone caches hold none.
-        self.evicted_inode: Optional[Callable[[os.stat_result], None]] = None
+        self.unlinked_inode: Optional[Callable[[os.stat_result], None]] = None
         # Keeps old checksum tasks and records from crossing an in-place
         # replacement or its recovery. The standalone cache has no such tasks.
         self.replace_checksum_guard: Optional[Callable[[str], ContextManager]] = None
@@ -892,6 +892,8 @@ class CacheManager:
                             self.state_manager.delete_member_checksums([source_virtual_path])
                         os.replace(temp_path, cache_path)
                     self._fill_errno.installed = cache_identity(staged)
+                    if self.unlinked_inode:
+                        self.unlinked_inode(current)
                     self._current_size_bytes += staged.st_size - current.st_size
                     if version == MemberVersion.AGREED and newest is not None and confirmed is not None:
                         confirmed.append(newest)
@@ -1014,8 +1016,8 @@ class CacheManager:
                     if self.forget_listed_attrs:
                         self.forget_listed_attrs(virtual_path)
                     cache_path.unlink()
-                    if self.evicted_inode:
-                        self.evicted_inode(st)
+                    if self.unlinked_inode:
+                        self.unlinked_inode(st)
             if local_change:
                 self.mark_file_dirty(virtual_path, cache_path)
                 return 0

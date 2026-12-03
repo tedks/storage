@@ -508,7 +508,7 @@ class StorageFS(Operations):
             negative_window=listing_fresh_window(readdir_ttl, revalidate_after),
         )
         self.cache_manager.forget_listed_attrs = self._forget_cached_copy_attrs
-        self.cache_manager.evicted_inode = self._reap_stale_inode
+        self.cache_manager.unlinked_inode = self._reap_stale_inode
         self.cache_manager.replace_checksum_guard = self._replace_checksum_guard
         self.cache_manager.path_guard = self._try_path_locked
 
@@ -2128,24 +2128,31 @@ class StorageFS(Operations):
         finally:
             with self._member_checks_lock:
                 witness.checks -= 1
-                self._release_stale_witness(key)
+                self._release_stale_witness(witness)
 
-    def _release_stale_witness(self, key: Tuple[int, int]) -> None:
-        """Under the member-check lock, close idle witnesses with no live mark."""
-        witness = self._stale_witnesses.get(key)
-        if (witness is not None and not witness.checks
-                and (witness.mark is None or os.fstat(witness.fd).st_nlink == 0)):
-            os.close(self._stale_witnesses.pop(key).fd)
+    def _release_stale_witness(self, witness: StaleWitness) -> None:
+        """Under the member-check lock, close references that protect no name."""
+        if self._stale_witnesses.get(witness.key) is not witness:
+            return  # publication may have already closed it
+        try:
+            if (not witness.checks and witness.mark is None) or os.fstat(witness.fd).st_nlink == 0:
+                del self._stale_witnesses[witness.key]
+                os.close(witness.fd)
+        except OSError as exc:
+            # A cleanup failure cannot undo an already committed replacement.
+            self.logger.warning("could not reap cache access witness %s: %s", witness.key, exc)
 
     def _reap_stale_witnesses(self) -> None:
         # Also covers eviction or replacement outside the foreground
         # open/rename/unlink paths. Keep aliases until the last link goes.
-        for key in list(self._stale_witnesses):
-            self._release_stale_witness(key)
+        for witness in list(self._stale_witnesses.values()):
+            self._release_stale_witness(witness)
 
     def _reap_stale_inode(self, st: os.stat_result) -> None:
         with self._member_checks_lock:
-            self._release_stale_witness((st.st_dev, st.st_ino))
+            witness = self._stale_witnesses.get((st.st_dev, st.st_ino))
+            if witness is not None:
+                self._release_stale_witness(witness)
 
     def _close_stale_witnesses(self) -> None:
         with self._member_checks_lock:
@@ -2157,6 +2164,8 @@ class StorageFS(Operations):
                               *, read_denied: bool = False) -> bool:
         """Remember this inode's admission restriction. Return whether it persisted."""
         with self._member_checks_lock:
+            if self._stale_witnesses.get(witness.key) is not witness:
+                raise FuseOSError(errno.EAGAIN)
             if read_denied or witness.mark == STALE_READ_DENIED:
                 witness.mark = STALE_READ_DENIED
             else:
@@ -2184,7 +2193,7 @@ class StorageFS(Operations):
 
     def _forget_stale_witness(self, witness: StaleWitness) -> None:
         witness.mark = None
-        self._release_stale_witness(witness.key)
+        self._release_stale_witness(witness)
 
     @staticmethod
     def _stale_inode_key(cache_path: Path) -> Optional[Tuple[int, int]]:

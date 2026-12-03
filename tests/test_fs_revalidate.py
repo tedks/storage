@@ -3265,6 +3265,31 @@ class TestRefreshRound5(RevalidateTestBase):
                 if evict:
                     self.assertEqual(self.read_through(path), b"original")
 
+    def test_verified_publication_closes_the_last_link_witness(self):
+        self.changed_v1()
+        cached = self.cache_dir / "live.log"
+        replace = os.replace
+        record = self.fs._record_fetched
+        displaced_fds = []
+
+        def observe_replacement(source, target, *args, **kwargs):
+            if Path(target) == cached:
+                witness, = self.fs._stale_witnesses.values()
+                self.assertEqual(os.fstat(witness.fd).st_ino, cached.stat().st_ino)
+                displaced_fds.append(witness.fd)
+            return replace(source, target, *args, **kwargs)
+
+        def record_install(*args, **kwargs):
+            fd, = displaced_fds
+            self.assertEqual(self.fs._stale_witnesses, {})
+            self.assert_errno(errno.EBADF, os.fstat, fd)
+            return record(*args, **kwargs)
+
+        with patch.object(os, "replace", side_effect=observe_replacement), patch.object(
+                self.fs, "_record_fetched", side_effect=record_install) as written:
+            self.assertEqual(self.read_through("/live.log"), b"version 2!")
+        written.assert_called_once()
+
     def test_unreadable_recovery_record_does_not_make_a_refresh_dirty(self):
         from storage.cache_metadata import XATTR_CACHE_METADATA_NAME
 
