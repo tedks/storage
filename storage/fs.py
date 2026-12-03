@@ -1428,7 +1428,8 @@ class StorageFS(Operations):
         available = [backend for backend in unchecked if backend.is_available()]
         candidates = available or [backend for backend in unchecked if backend.supports_reconnect_probe()]
         preferred = next(iter(present)) if len(present) == 1 else None
-        if present.get(preferred) is None:
+        mode = present.get(preferred)
+        if mode is None or not stat.S_ISREG(mode):
             preferred = None
         errors = []
         for backend in sorted(candidates, key=lambda b: (b.name not in known, b.name != preferred,
@@ -3480,7 +3481,7 @@ class StorageFS(Operations):
             # Ignore manual writes for derived attrs.
             return
         if name == self.VERIFY_XATTR:
-            if not stat.S_ISDIR(self.getattr(path)["st_mode"]):
+            if not stat.S_ISDIR(self.namespace.getattr(path)["st_mode"]):
                 raise FuseOSError(errno.ENOTDIR)
             self._force_verify(self._resolve_path(path).canonical_path)
             return

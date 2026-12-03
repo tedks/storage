@@ -1038,7 +1038,8 @@ class NamespaceService:
             memo = self._stat_memo.get(resolved.canonical_path, {}).get(resolved.backend_name)
             if memo and self._answers_missing(memo[0], now):
                 at, attrs, member = memo
-                if member not in missing or at >= listing[0]:
+                observed = member in present or member in missing
+                if not observed or at >= listing[0]:
                     present[member] = attrs.get("st_mode")
                     missing.discard(member)
         if resolved.backend_name is not None:
@@ -1093,24 +1094,39 @@ class NamespaceService:
         background refresh of the directory is scheduled; an expired one
         (or none) is replaced by listing every member now.
         """
+        progressive = self.progressive_listings and len(self.backends) > 1
         with self.listing_lock:
             snapshot = self.readdir_snapshot.get(path)
             listing = self.entry_attrs.get(path)
             self._touch_listing_locked(path)
+            now = time.monotonic()
+            state = self.listing_state(snapshot[0], now) if snapshot and listing else "expired"
+            if progressive and state == "expired":
+                # Choose the scan before releasing the snapshot lock. A scan
+                # cannot publish and disappear between the miss and this claim.
+                current = self._first_publications.get(path)
+                generation = self._listing_generation.get(path, 0)
+                if current is not None and current[0] == generation:
+                    first = current[1]
+                    ticket = None
+                else:
+                    ticket = self._begin_listing_locked(path)
+                    first = concurrent.futures.Future()
+                    self._first_publications[path] = (ticket.generation, first)
         # The snapshot and the attributes are published, dropped and pruned
         # together; a snapshot is served only with its attributes, so the
         # `ls -l` that follows a readdir never probes per entry.
-        if snapshot and listing:
-            state = self.listing_state(snapshot[0], time.monotonic())
+        if state != "expired":
             incomplete = self.progressive_listings and len(listing[1]) < len(self.backends)
-            retry_due = incomplete and time.monotonic() - snapshot[0] >= self.refresh_member_timeout
-            if state == "stale" or (retry_due and state == "fresh"):
+            retry_due = incomplete and now - snapshot[0] >= self.refresh_member_timeout
+            if state == "stale" or retry_due:
                 self._schedule_refresh(path)
-            if state != "expired":
-                return self._served_snapshot(path, snapshot)
+            return self._served_snapshot(path, snapshot)
 
-        if self.progressive_listings and len(self.backends) > 1:
-            return self._progressive_readdir(path)
+        if progressive:
+            if ticket is None:
+                return first.result()
+            return self._progressive_readdir(path, ticket, first)
 
         ticket = self._begin_listing(path)
         try:
@@ -1118,21 +1134,9 @@ class NamespaceService:
         finally:
             self._end_listing(path)
 
-    def _progressive_readdir(self, path: str):
+    def _progressive_readdir(self, path: str, ticket: _ListingTicket,
+                             first: concurrent.futures.Future):
         """Return after a successful member listing. Publish later unions on completion."""
-        with self.listing_lock:
-            current = self._first_publications.get(path)
-            generation = self._listing_generation.get(path, 0)
-            if current is not None and current[0] == generation:
-                first = current[1]
-                ticket = None
-            else:
-                ticket = self._begin_listing_locked(path)
-                first = concurrent.futures.Future()
-                self._first_publications[path] = (ticket.generation, first)
-        if ticket is None:
-            return first.result()
-
         started_at = time.monotonic()
         listed_wall = time.time()
         try:
