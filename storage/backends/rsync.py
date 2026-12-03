@@ -200,9 +200,9 @@ class RsyncBackend(SSHBackend):
             # they may contain private paths or credentials.
             label = ""
             if isinstance(arg, str) and arg.startswith("--"):
-                name = arg.partition("=")[0]
-                if re.fullmatch(r"--[a-z][a-z-]*", name):
-                    label = f" ({name})"
+                option_name = arg.partition("=")[0]
+                if re.fullmatch(r"--[a-z][a-z-]*", option_name):
+                    label = f" ({option_name})"
             raise RsyncUploadContractError(
                 f"rsync member {name}: argument {index}{label} cannot be "
                 "safely validated for selected uploads"

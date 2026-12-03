@@ -56,6 +56,17 @@ class TestRsyncBackendInit(TestCase):
         self.assertIn("--bwlimit=1000", argv)
         self.assertEqual(argv[argv.index("-e") + 1], "attach-only-shell")
 
+    def test_owned_openssh_redacts_unknown_option_tokens_in_errors(self):
+        unknown_arg = "--synthetic private path"
+        with self.assertRaises(RsyncUploadContractError) as failure:
+            RsyncBackend(
+                name="media", host="host.invalid", remote_path="/unused",
+                username="user", rsync_args=[unknown_arg], ssh_transport="openssh",
+            )
+        diagnostic = str(failure.exception)
+        self.assertIn("rsync member media: argument 1", diagnostic)
+        self.assertNotIn(unknown_arg, diagnostic)
+
     def test_backend_type_is_rsync(self):
         with tempfile.TemporaryDirectory() as tmp:
             backend = RsyncBackend(
