@@ -3281,10 +3281,27 @@ class TestOpenSSHLifecycle(unittest.TestCase):
                         backend.get_fast_checksum("/file", allow_download=False)
                     self.assertIs(caught.exception, failure)
 
-    def test_openssh_checksum_keeps_ambiguous_session_and_path_failures_distinct(self):
+    def test_openssh_checksum_preserves_session_disconnect_without_resetting_master(self):
         backend = self._backend()
-        for failure in (openssh.SessionClosed("no exit status"),
-                        openssh.MuxProtocolError("unsupported protocol reply"),
+        pool = backend._pool
+        connection = Mock()
+        connection.receive.return_value = None
+        generation, _ = self._warm_session(pool)
+        generation.open_command = lambda *_: openssh.MuxSession(connection, 1, generation)
+
+        with patch.object(pool._master, "reset") as reset, \
+                patch.object(backend, "copy_to_local", side_effect=AssertionError("downloaded")):
+            with self.assertRaises(openssh.SessionClosed) as caught:
+                backend.get_fast_checksum("/file", allow_download=False)
+
+        self.assertTrue(is_connection_error(caught.exception))
+        self.assertTrue(pool.is_current(generation))
+        reset.assert_not_called()
+        connection.close.assert_called_once_with()
+
+    def test_openssh_checksum_keeps_protocol_and_path_failures_distinct(self):
+        backend = self._backend()
+        for failure in (openssh.MuxProtocolError("unsupported protocol reply"),
                         FileNotFoundError(errno.ENOENT, "path is absent")):
             with self.subTest(failure=type(failure).__name__), \
                     patch.object(backend._pool, "run_command", side_effect=failure):
