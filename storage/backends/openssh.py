@@ -198,8 +198,8 @@ class _SFTPStream(socket.socket):
             if self.fileno() < 0:
                 return
             try:
-                # Let sftp-server exit on EOF and release the sshd session
-                # before the caller counts its slot as available again.
+                # Give sftp-server time to exit on EOF. sshd can still be
+                # processing the close when another waiter opens a session.
                 self.shutdown(socket.SHUT_WR)
                 self._session.wait(_SFTP_CLOSE_TIMEOUT)
             except OSError:
@@ -461,7 +461,10 @@ class OpenSSHMaster:
                     time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
                 except TimeoutError as exc:
                     raise MasterStartError("OpenSSH master startup timed out") from exc
-            raise MasterStartError("OpenSSH master failed to become ready")
+            raise MasterStartError(
+                "OpenSSH master failed to become ready. Check the configured host key, "
+                "batch credentials, and OpenSSH client compatibility."
+            )
         except BaseException:
             generation.close()
             self._generation = None
