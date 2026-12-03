@@ -893,6 +893,7 @@ Implemented:
 - Local, SSH/SFTP and rsync storage members (SFTP for reads, rsync for writes); one Paramiko connection per compatible SSH identity within the mount, with a shared pool of SFTP channels
 - Opt-in mount-owned OpenSSH transport shares the authenticated connection across compatible roots for SFTP, commands, rsync, and remote watches
 - Directory listings fresh for `revalidate_after` and refreshed in the background after it, answering `stat` and missing names without a member round trip
+- The [opt-in Nautilus bridge](desktop/README.md) adds late member rows to the matching open directory and keeps its own preload out of child applications
 - Local cache with LRU eviction, revalidated against the member on open (`revalidate_after`); streaming cold reads with background prefetch that stops when readers close early (`streaming_keep_after_close`)
 - Member timestamps and stat attributes preserved on regular-file cache fills, including streaming reads. Legacy CLEAN cache entries report recovered source mtime when their recorded evidence agrees.
 - Background sync workers with retry; N-way replication configured per directory through xattrs
