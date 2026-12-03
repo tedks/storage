@@ -11,6 +11,12 @@ reserve for listings) is on that baseline; nothing here depends on unmerged
 
 ## Intent and assumptions
 
+The Dec 2, 2026 landing scope for first-member listings is best effort.
+Keep local, dirty and retained member names discoverable during an outage.
+A cold directory with no available names may return only `.` and `..`
+when all members fail. The broader failure reporting and completeness
+contract remains tracked as `listing-partial-coverage-reporting`.
+
 Show a useful union quickly, then update an already-open Nautilus directory
 when the union changes. Ted's reachable-but-empty chunk1 contributes no paths;
 it must not hide chunk0's observed paths. This is a requirement to prove, not

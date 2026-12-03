@@ -5,6 +5,7 @@ import functools
 import os
 import stat
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
@@ -12,6 +13,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from fuse import FuseOSError
 
 from .backends.base import Backend, MemberSourceMissing
+from .backends.ssh_pool import member_failure_errno
 from .cache_metadata import (
     cached_member_attributes, legacy_member_mtime, regular_file_stat, reported_mode,
     stale_record_mode,
@@ -77,6 +79,46 @@ class _ListingTicket(NamedTuple):
     child_seq: int
 
 
+class _Observation(NamedTuple):
+    started_at: float
+    finished_at: float
+
+
+class _StatMemo(NamedTuple):
+    observation: _Observation
+    attrs: dict
+    member: str
+
+
+class _ReadEvidence(NamedTuple):
+    present: Dict[str, Optional[int]]
+    missing: Set[str]
+    memo: Optional[_StatMemo]
+    epoch: int
+
+
+class _EntryAttrs(NamedTuple):
+    """Directory snapshot age and each annotated member read interval."""
+
+    started_at: float
+    by_member: Dict[str, Dict[str, dict]]
+    unknown_names: Set[str]
+    member_observations: Dict[str, _Observation]
+
+
+class _MemberTransfer(NamedTuple):
+    receiver: concurrent.futures.Future
+    displaced: Optional[concurrent.futures.Future]
+    source: Optional[concurrent.futures.Future]
+    child_seq: int
+
+
+@dataclass
+class _ProgressiveMemberListing:
+    ticket: _ListingTicket
+    receiver: Optional[concurrent.futures.Future] = None
+    completed: Optional[concurrent.futures.Future] = None
+
 
 def _member_mutation(path_args: int):
     """Register the method's call as a member mutation at its first
@@ -118,6 +160,7 @@ class NamespaceService:
         refresh_member_timeout: float = DEFAULT_REFRESH_MEMBER_TIMEOUT,
         listing_limit: int = DEFAULT_LISTING_LIMIT,
         stat_memo_limit: int = DEFAULT_STAT_MEMO_LIMIT,
+        progressive_listings: bool = False,
     ):
         self.backends = backends
         self.cache_manager = cache_manager
@@ -160,11 +203,12 @@ class NamespaceService:
         # and where both are taken listing_lock nests inside dir_cache_lock:
         # forget_listed_attrs runs under the cache, index and descriptor
         # locks (eviction and invalidation) or the index lock (a write).
-        # listing_lock is a leaf: it is held only for dictionary
-        # updates, never across I/O or while taking another lock.
+        # listing_lock is held only for dictionary operations. Choosing a
+        # progressive owner also takes _listing_executors_lock inside it to
+        # transfer member receivers. No code takes those locks in reverse
+        # order, and receiver callbacks run outside both locks.
         self.listing_lock = Lock()
         # Per-directory member attributes from the last listing:
-        # {dir: (monotonic time, {backend: {name: attrs}}, unknown names)}.
         # getattr answers from it while the listing is fresh or stale (see
         # listing_state), so `ls -l` and path walks cost no member round
         # trip per entry, and while it is fresh a name no available member
@@ -175,7 +219,7 @@ class NamespaceService:
         # the listing was taken is on a member the listing did not see.
         # With watchers, a change that reaches no invalidation (a dropped
         # watcher event) stays unseen until the directory is invalidated.
-        self.entry_attrs: Dict[str, Tuple[float, Dict[str, Dict[str, dict]], Set[str]]] = {}
+        self.entry_attrs: Dict[str, _EntryAttrs] = {}
         # Member stat answers for paths no listing answers (the parent was
         # never listed, or lists the name as a symlink): {canonical path:
         # {backend hint or None: (monotonic time, attributes)}}, kept while
@@ -187,7 +231,7 @@ class NamespaceService:
         # dropped after it began (_stat_dropped, bounded), or everything was
         # (_stat_floor: a subtree drop, a resync, or a trimmed record), so
         # writes elsewhere do not keep stat answers from being stored.
-        self._stat_memo: Dict[str, Dict[Optional[str], Tuple[float, dict, str]]] = {}
+        self._stat_memo: Dict[str, Dict[Optional[str], _StatMemo]] = {}
         self._stat_epoch = 0
         self._stat_dropped: Dict[str, int] = {}
         self._stat_floor = 0
@@ -200,6 +244,9 @@ class NamespaceService:
         # Both hold only directories with a listing in flight, foreground
         # or background, from the moment a background refresh is queued
         # until it ends or is cancelled.
+        self.progressive_listings = progressive_listings
+        # First publication shared by foreground callers in the same generation.
+        self._first_publications: Dict[str, Tuple[int, concurrent.futures.Future]] = {}
         self._listings_in_flight: Dict[str, int] = {}
         self._listing_generation: Dict[str, int] = {}
         # Children invalidated while a listing of their directory is in
@@ -219,12 +266,12 @@ class NamespaceService:
         # older read must not replace the newer. Dropped with the
         # directory's dir_cache entry on invalidation.
         self._listing_as_of: Dict[str, float] = {}
-        # One single-thread executor per member lists it concurrently with
-        # the others. A dedicated thread per member keeps one extra member
-        # connection each (SSH clients are per thread) and never has two
-        # listing threads reconnecting the same member. Created on first use,
-        # after FUSE's daemonizing fork, and shut down by shutdown().
-        self._listing_executors: Dict[str, concurrent.futures.ThreadPoolExecutor] = {}
+        # Foreground directory reads can use different leases on the same member.
+        # Background scans retain a serial executor per member so an abandoned
+        # refresh cannot monopolize the workers needed by a newly opened tab.
+        self._listing_executors: Dict[
+            Tuple[str, bool], concurrent.futures.ThreadPoolExecutor
+        ] = {}
         # Background refreshes run one at a time on their own thread, which
         # hands each member's listing to that member's executor and waits,
         # as the FUSE thread does for a foreground listing. One at a time
@@ -233,6 +280,12 @@ class NamespaceService:
         self._refresh_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._listing_executors_lock = Lock()
         self._listing_shut_down = False
+        # One queued or active operation per directory and member. A
+        # replacement foreground scan can take over its result. Guarded by
+        # _listing_executors_lock.
+        self._progressive_member_listings: Dict[
+            Tuple[str, str], _ProgressiveMemberListing
+        ] = {}
         # Members whose listing a background refresh gave up waiting for and
         # that is still running: {member: its future}. Refreshes skip such a
         # member (counting it failed) until the listing ends, so one hung
@@ -398,22 +451,8 @@ class NamespaceService:
             oldest = next(iter(self._stat_dropped))
             self._stat_floor = max(self._stat_floor, self._stat_dropped.pop(oldest))
 
-    def _stat_memo_get(self, path: str, hint: Optional[str]) -> Tuple[Optional[dict], int]:
-        """(a remembered stat answer, or None) and the epoch to store a new one under."""
-        with self.listing_lock:
-            epoch = self._stat_epoch
-            if self.readdir_snapshot_ttl <= 0:
-                return None, epoch
-            entry = self._stat_memo.get(path, {}).get(hint)
-            if entry is None:
-                return None, epoch
-            if not self._answers_missing(entry[0], time.monotonic()):
-                self._drop_stat_memo_entry_locked(path, hint)
-                return None, epoch
-            return {**entry[1], "_answered_by": entry[2]}, epoch
-
-    def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int, at: float,
-                       answered_by: str):
+    def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int,
+                       observation: _Observation, answered_by: str):
         with self.listing_lock:
             if (
                 self.readdir_snapshot_ttl <= 0
@@ -423,10 +462,10 @@ class NamespaceService:
                 return
             by_hint = self._stat_memo.get(path, {})
             existing = by_hint.get(hint)
-            if existing is not None and existing[0] > at:
+            if existing is not None and existing.observation.started_at > observation.started_at:
                 return  # a stat that began later was stored first
             by_hint = self._stat_memo.pop(path, {})
-            by_hint[hint] = (at, dict(attrs), answered_by)
+            by_hint[hint] = _StatMemo(observation, dict(attrs), answered_by)
             self._stat_memo[path] = by_hint  # most recently stored last
             while len(self._stat_memo) > self.stat_memo_limit:
                 del self._stat_memo[next(iter(self._stat_memo))]
@@ -783,7 +822,7 @@ class NamespaceService:
 
         return visible
 
-    def getattr(self, path: str):
+    def getattr(self, path: str, *, kernel_lookup: bool = False):
         """Get file attributes, never with set-ID bits on a regular file.
 
         Whatever answers (the cache file, its member record, a listing or a
@@ -791,7 +830,7 @@ class NamespaceService:
         would honour with the member's uid on a mount without nosuid, is
         not reported (cache_metadata.reported_mode).
         """
-        attrs = self._getattr(path)
+        attrs = self._getattr(path, kernel_lookup=kernel_lookup)
         mode = attrs.get("st_mode")
         if type(mode) is int:
             stripped = reported_mode(mode)
@@ -799,7 +838,8 @@ class NamespaceService:
                 attrs = dict(attrs, st_mode=stripped)
         return attrs
 
-    def _getattr(self, path: str):
+    def _getattr(self, path: str, *, kernel_lookup: bool):
+        """Get attributes for a path, including the kernel lookup before a mutation."""
         resolved = self.resolve_path(path)
 
         try:
@@ -841,10 +881,10 @@ class NamespaceService:
             else:
                 backend_iter = list(self.backends.items())
 
-            listed = self._listed_attrs(resolved, backend_iter)
-            if listed is LISTED_MISSING:
+            listed = self._listed_attrs(resolved, backend_iter, kernel_lookup=kernel_lookup)
+            if listed is LISTED_MISSING and not kernel_lookup:
                 raise FuseOSError(errno.ENOENT)
-            if listed is not None:
+            if listed is not None and listed is not LISTED_MISSING:
                 def field(key, default):
                     value = listed.get(key)
                     return default if value is None else value
@@ -863,27 +903,44 @@ class NamespaceService:
             # A member's answer is remembered for the fresh window (see
             # _stat_memo): a directory reached by path, whose parent was never
             # listed, would otherwise cost a member stat at every getattr.
-            remembered, epoch = self._stat_memo_get(resolved.canonical_path, resolved.backend_name)
-            if remembered is not None:
-                # Not for a member that is down, as a listing's attributes
-                # are not (see _listed_attrs): the answer is the answering
-                # member's.
-                answered_by = self.backends.get(remembered.pop("_answered_by"))
+            present, missing, memo, epoch = self._read_lookup_evidence(
+                resolved, kernel_lookup=kernel_lookup,
+            )
+            if listed is LISTED_MISSING and len(missing) == len(backend_iter):
+                raise FuseOSError(errno.ENOENT)
+            if memo is not None:
+                answered_by = self.backends.get(memo.member)
                 if answered_by is not None and answered_by.is_available():
-                    return remembered
+                    return dict(memo.attrs)
 
+            if len(present) == 1:
+                (known, mode), = present.items()
+                if mode is not None and stat.S_ISREG(mode):
+                    # Try a known regular file before a member that has
+                    # not listed. Multiple visible copies still use the
+                    # configured member order. Links keep readlink's order.
+                    backend_iter.sort(key=lambda item: item[0] != known)
+            failures = []
+            unavailable = False
+            confirmed_miss = False
             for backend_name, backend in backend_iter:
                 if not backend:
                     continue
                 if not backend.is_available():
-                    if resolved.backend_name:
+                    if resolved.backend_name and not kernel_lookup:
                         raise FuseOSError(errno.EHOSTUNREACH)
+                    unavailable = True
+                    continue
+                if backend_name in missing:
+                    confirmed_miss = True
                     continue
                 try:
                     began = time.monotonic()
                     # lstat: a member's link is reported as a link, as its
                     # listing reports it (readlink answers its target).
                     st = backend.lstat(resolved.canonical_path)
+                    observation = _Observation(began, time.monotonic())
+
                     def field(key, default):
                         value = getattr(st, key, None)
                         return default if value is None else value
@@ -900,10 +957,14 @@ class NamespaceService:
                         "st_uid": field("st_uid", os.getuid()),
                     }
                     self._stat_memo_put(
-                        resolved.canonical_path, resolved.backend_name, answer, epoch, began,
+                        resolved.canonical_path, resolved.backend_name, answer, epoch, observation,
                         backend_name)
                     return answer
                 except Exception as backend_error:
+                    if isinstance(backend_error, FileNotFoundError):
+                        confirmed_miss = True
+                    elif kernel_lookup:
+                        failures.append(member_failure_errno(backend_error))
                     self.logger.debug(
                         "getattr backend fallback failed for %s on %s: %s",
                         resolved.canonical_path,
@@ -911,13 +972,37 @@ class NamespaceService:
                         backend_error,
                     )
 
+            if kernel_lookup and exc.errno == errno.ENOENT:
+                # LOOKUP also precedes CREATE, MKDIR and rename. A definitive
+                # miss on a responsive member lets the kernel proceed while
+                # another member is already offline, unless we know the name.
+                # A new probe failure retains its errno so the lookup can retry.
+                if (
+                    unavailable and not failures and confirmed_miss
+                    and not resolved.backend_name and not present
+                    and self.state_manager.get_file_metadata(resolved.canonical_path) is None
+                ):
+                    name = Path(resolved.canonical_path).name
+                    with self.dir_cache_lock:
+                        member_names = self.dir_cache.get(resolved.parent_dir, {})
+                        retained = any(name in names for names in member_names.values())
+                    if not retained:
+                        raise FuseOSError(errno.ENOENT)
+                if failures:
+                    error = next((error for error in failures if error != errno.EHOSTUNREACH),
+                                 failures[0])
+                    raise FuseOSError(error)
+                if unavailable:
+                    raise FuseOSError(errno.EHOSTUNREACH)
+                raise FuseOSError(errno.ENOENT)
+
             available_backends, _ = self.backend_availability()
             if not available_backends and self.backends:
                 raise FuseOSError(errno.EHOSTUNREACH)
 
             raise FuseOSError(exc.errno)
 
-    def _listed_attrs(self, resolved: ResolvedPath, backend_iter):
+    def _listed_attrs(self, resolved: ResolvedPath, backend_iter, *, kernel_lookup=False):
         """Attributes of a path from its parent's listing, if any.
 
         Walks the members in the order getattr probes them, skipping the
@@ -942,7 +1027,7 @@ class NamespaceService:
         parent = resolved.parent_dir
         name = Path(resolved.canonical_path).name
         # Availability first: is_available() may do more than read a flag,
-        # and the walk below runs under listing_lock, which is a leaf.
+        # and the walk below runs under listing_lock without taking other locks.
         available = [
             backend_name for backend_name, backend in backend_iter
             if backend and backend.is_available()
@@ -958,7 +1043,14 @@ class NamespaceService:
             state = self.listing_state(listing[0], now) if listing else "expired"
             if state != "expired" and name not in listing[2]:
                 result = self._walk_listing_locked(listing, name, available)
-                if result is LISTED_MISSING and not self._answers_missing(listing[0], now):
+                if result is LISTED_MISSING and (
+                    not self._answers_missing(listing.started_at, now)
+                    or any(not self._answers_missing(listing.member_observations[member].started_at, now)
+                           for member in available)
+                    # Let the fallback check known names when a listed
+                    # member has since gone offline.
+                    or (kernel_lookup and len(available) != len(backend_iter))
+                ):
                     result = None
         if state == "stale":
             self._schedule_refresh(parent)
@@ -971,12 +1063,81 @@ class NamespaceService:
         if listing is not None:
             self.entry_attrs[path] = listing
 
+    def read_source_hints(self, resolved: ResolvedPath) -> Tuple[Dict[str, Optional[int]], Set[str]]:
+        """Recent positive and negative evidence for a read-only lookup.
+
+        A failed or pending member listing supplies no absence proof. A stat
+        memo can supplement a listing if it is at least as recent. A hint
+        can order member probes but does not supply a stream's fresh stat.
+        """
+        evidence = self._read_lookup_evidence(resolved, kernel_lookup=True)
+        return evidence.present, evidence.missing
+
+    def _read_lookup_evidence(self, resolved: ResolvedPath, *, kernel_lookup: bool) -> _ReadEvidence:
+        """Read the stat payload and the listing that validates it together."""
+        name = Path(resolved.canonical_path).name
+        present = {}
+        missing = set()
+        accepted_memo = None
+        with self.listing_lock:
+            now = time.monotonic()
+            epoch = self._stat_epoch
+            memo = self._stat_memo.get(resolved.canonical_path, {}).get(resolved.backend_name)
+            if memo is not None and not self._answers_missing(memo.observation.started_at, now):
+                self._drop_stat_memo_entry_locked(resolved.canonical_path, resolved.backend_name)
+                memo = None
+            if not kernel_lookup:
+                return _ReadEvidence(present, missing, memo, epoch)
+            listing = self.entry_attrs.get(resolved.parent_dir)
+            if (
+                listing and self._answers_missing(listing.started_at, now)
+                and name not in listing.unknown_names
+            ):
+                for member, attrs in listing.by_member.items():
+                    if not self._answers_missing(listing.member_observations[member].started_at, now):
+                        continue
+                    if name in attrs:
+                        present[member] = attrs[name].get("st_mode")
+                    else:
+                        missing.add(member)
+                # A names-only listing, or names carried over when a member
+                # failed, can still make the source ambiguous. They cannot
+                # prove absence or justify prioritizing a regular file.
+                inputs = self._view_inputs.get(resolved.parent_dir)
+                if inputs is not None:
+                    for member, names in inputs[1].items():
+                        if member not in missing and name in names:
+                            present.setdefault(member, None)
+            if memo is not None:
+                member = memo.member
+                observation = listing.member_observations.get(member) if listing else None
+                if member in missing:
+                    # Either call can wait for transport admission. On overlap,
+                    # keep the name known for outage handling and probe again.
+                    if memo.observation.started_at > observation.finished_at:
+                        missing.remove(member)
+                        present[member] = memo.attrs.get("st_mode")
+                        accepted_memo = memo
+                    elif memo.observation.finished_at >= observation.started_at:
+                        missing.remove(member)
+                        present[member] = None
+                elif member not in present or memo.observation.started_at >= (
+                    observation.started_at if observation else listing.started_at
+                ):
+                    present[member] = memo.attrs.get("st_mode")
+                    accepted_memo = memo
+        if resolved.backend_name is not None:
+            target = resolved.backend_name
+            present = {target: present[target]} if target in present else {}
+            missing.intersection_update({target})
+        return _ReadEvidence(present, missing, accepted_memo, epoch)
+
     def listed_member_attrs(self, resolved: ResolvedPath, backend_name: str,
                             newer_than: float) -> Optional[Tuple[float, dict]]:
         """What one member's listing of the parent says about a file, if recent enough.
 
-        (listing start, attributes) for backend_name's entry, when the
-        parent's listing began after newer_than (a time.monotonic()
+        (member listing start, attributes) for backend_name's entry, when
+        that member's listing began after newer_than (a time.monotonic()
         value), the name is not among the unknown names (see entry_attrs),
         and that member listed it. None otherwise: no listing, an older one, a name
         dropped from it since, or a member that did not list it. Never
@@ -986,15 +1147,19 @@ class NamespaceService:
         name = Path(resolved.canonical_path).name
         with self.listing_lock:
             listing = self.entry_attrs.get(resolved.parent_dir)
-            if listing is None or listing[0] <= newer_than or name in listing[2]:
+            if listing is None or name in listing.unknown_names:
                 return None
-            attrs = listing[1].get(backend_name, {}).get(name)
-            return (listing[0], dict(attrs)) if attrs is not None else None
+            observation = listing.member_observations.get(backend_name)
+            at = observation.started_at if observation else None
+            if at is None or at <= newer_than:
+                return None
+            attrs = listing.by_member[backend_name].get(name)
+            return (at, dict(attrs)) if attrs is not None else None
 
     @staticmethod
-    def _walk_listing_locked(listing, name: str, available: List[str]):
+    def _walk_listing_locked(listing: _EntryAttrs, name: str, available: List[str]):
         for backend_name in available:
-            member_attrs = listing[1].get(backend_name)
+            member_attrs = listing.by_member.get(backend_name)
             if member_attrs is None:
                 return None
             attrs = member_attrs.get(name)
@@ -1017,25 +1182,134 @@ class NamespaceService:
         background refresh of the directory is scheduled; an expired one
         (or none) is replaced by listing every member now.
         """
+        progressive = self.progressive_listings and len(self.backends) > 1
         with self.listing_lock:
             snapshot = self.readdir_snapshot.get(path)
             listing = self.entry_attrs.get(path)
             self._touch_listing_locked(path)
+            now = time.monotonic()
+            state = self.listing_state(snapshot[0], now) if snapshot and listing else "expired"
+            if progressive and state == "expired":
+                # Choose the scan before releasing the snapshot lock. A scan
+                # cannot publish and disappear between the miss and this claim.
+                current = self._first_publications.get(path)
+                generation = self._listing_generation.get(path, 0)
+                if current is not None and current[0] == generation and not current[1].done():
+                    first = current[1]
+                    ticket = None
+                else:
+                    ticket = self._begin_listing_locked(path)
+                    first = concurrent.futures.Future()
+                    # Reserve peer results before switching owners. Local
+                    # directory I/O can block before callbacks attach.
+                    adopted = {}
+                    # No executor-lock holder takes listing_lock. Receiver
+                    # delivery and cancellation also happen outside both.
+                    with self._listing_executors_lock:
+                        for member in self.backends:
+                            active = self._progressive_member_listings.get((path, member))
+                            if active is not None and active.ticket.generation == ticket.generation:
+                                adopted[member] = self._transfer_member_receiver_locked(active)
+                        self._first_publications[path] = (ticket.generation, first)
         # The snapshot and the attributes are published, dropped and pruned
         # together; a snapshot is served only with its attributes, so the
         # `ls -l` that follows a readdir never probes per entry.
-        if snapshot and listing:
-            state = self.listing_state(snapshot[0], time.monotonic())
-            if state == "stale":
+        if state != "expired":
+            retry_due = (
+                progressive and now - snapshot[0] >= self.refresh_member_timeout
+                and any(name not in listing.by_member and backend.is_available()
+                        for name, backend in self.backends.items())
+            )
+            if state == "stale" or retry_due:
                 self._schedule_refresh(path)
-            if state != "expired":
-                return self._served_snapshot(path, snapshot)
+            return self._served_snapshot(path, snapshot)
+
+        if progressive:
+            if ticket is None:
+                return first.result()
+            return self._progressive_readdir(path, ticket, first, adopted)
 
         ticket = self._begin_listing(path)
         try:
             return self._list_members(path, ticket)
         finally:
             self._end_listing(path)
+
+    def _progressive_readdir(self, path: str, ticket: _ListingTicket,
+                             first: concurrent.futures.Future,
+                             adopted: Dict[str, _MemberTransfer]):
+        """Return after a successful member listing. Publish later unions on completion."""
+        started_at = time.monotonic()
+        listed_wall = time.time()
+        pending = {member: transfer.receiver for member, transfer in adopted.items()}
+        try:
+            for transfer in adopted.values():
+                self._finish_member_transfer(transfer)
+            cache_names = self._local_listing(path)
+            pending, ticket = self._submit_member_listings(path, ticket, receivers=pending)
+            if adopted:
+                ticket = _ListingTicket(ticket.generation, min(
+                    ticket.child_seq, min(transfer.child_seq for transfer in adopted.values())))
+        except BaseException as exc:
+            for member, receiver in pending.items():
+                self._release_member_receiver((path, member), receiver)
+            self._finish_progressive(path, first)
+            first.set_exception(exc)
+            raise
+
+        # Callbacks run on different member workers, or here if already done.
+        # Serialize only the publication for this directory, never member I/O.
+        publish_lock = Lock()
+        member_count = len(pending)
+        outcomes = {}
+
+        def completed(member, future):
+            try:
+                result = future.result()
+            except Exception as exc:
+                result = exc
+            with publish_lock:
+                outcomes[member] = result
+                finished = len(outcomes) == member_count
+                try:
+                    with self.listing_lock:
+                        current = self._first_publications.get(path)
+                    if current != (ticket.generation, first) and first.done():
+                        return
+                    if self._listing_shut_down:
+                        if not first.done():
+                            first.set_exception(FuseOSError(errno.EINTR))
+                    elif finished or not isinstance(result, Exception):
+                        entries = self._publish_listing(
+                            path, ticket, started_at, listed_wall, cache_names,
+                            outcomes, complete=finished, first=first,
+                        )
+                        self._release_member_receiver((path, member), future)
+                        if not first.done():
+                            first.set_result(entries)
+                except Exception as exc:
+                    if not first.done():
+                        first.set_exception(exc)
+                    else:
+                        self.logger.exception("could not publish a later directory listing")
+                finally:
+                    self._release_member_receiver((path, member), future)
+                    if finished:
+                        self._finish_progressive(path, first)
+
+        for member, future in pending.items():
+            if future is None:
+                future = concurrent.futures.Future()
+                future.set_exception(RuntimeError("member listing executor unavailable"))
+            future.add_done_callback(lambda done, member=member: completed(member, done))
+        return first.result()
+
+    def _finish_progressive(self, path, first):
+        with self.listing_lock:
+            current = self._first_publications.get(path)
+            if current is not None and current[1] is first:
+                del self._first_publications[path]
+        self._end_listing(path)
 
     def _served_snapshot(self, path: str, snapshot) -> List[str]:
         """A snapshot's entries, with the conflict view recomputed.
@@ -1067,8 +1341,11 @@ class NamespaceService:
     def _begin_listing(self, path: str) -> _ListingTicket:
         """Mark a listing of path in flight; return the ticket it must match."""
         with self.listing_lock:
-            self._listings_in_flight[path] = self._listings_in_flight.get(path, 0) + 1
-            return _ListingTicket(self._listing_generation.setdefault(path, 0), self._child_seq)
+            return self._begin_listing_locked(path)
+
+    def _begin_listing_locked(self, path: str) -> _ListingTicket:
+        self._listings_in_flight[path] = self._listings_in_flight.get(path, 0) + 1
+        return _ListingTicket(self._listing_generation.setdefault(path, 0), self._child_seq)
 
     def _end_listing(self, path: str, *, background: bool = False):
         with self.listing_lock:
@@ -1087,13 +1364,13 @@ class NamespaceService:
 
         The refresh counts as a listing in flight from now, so an
         invalidation while it waits or runs keeps its result unpublished.
-        Takes listing_lock and then _listing_executors_lock, never nested.
+        Registers under listing_lock, then acquires the executor separately.
         """
         with self.listing_lock:
-            if path in self._background_refreshes:
+            if path in self._background_refreshes or path in self._first_publications:
                 return
             self._background_refreshes.add(path)
-        ticket = self._begin_listing(path)
+            ticket = self._begin_listing_locked(path)
         executor = self._background_executor()
         future = None
         if executor is not None:
@@ -1157,22 +1434,28 @@ class NamespaceService:
         for executor in executors:
             executor.shutdown(wait=False, cancel_futures=True)
 
-    def _listing_executor(self, backend_name: str) -> Optional[concurrent.futures.ThreadPoolExecutor]:
+    def _listing_executor(
+        self, backend_name: str, *, foreground: bool = False,
+    ) -> Optional[concurrent.futures.ThreadPoolExecutor]:
         with self._listing_executors_lock:
             if self._listing_shut_down:
                 return None
-            executor = self._listing_executors.get(backend_name)
+            key = (backend_name, foreground)
+            executor = self._listing_executors.get(key)
             if executor is None:
                 executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix=f"readdir-{backend_name}",
+                    max_workers=self.backends[backend_name].listing_concurrency() if foreground else 1,
+                    thread_name_prefix=f"readdir-{backend_name}",
                 )
-                self._listing_executors[backend_name] = executor
+                self._listing_executors[key] = executor
             return executor
 
     def _list_member(self, backend: Backend, path: str):
-        """(names, attrs by name or None) for one member, or the exception it raised."""
+        """(names, attrs by name or None, member call interval), or the exception."""
         try:
+            started_at = time.monotonic()
             attrs = backend.listdir_attrs(path)
+            observation = _Observation(started_at, time.monotonic())
             listed = None
             if attrs is None:
                 names = set(backend.listdir(path))
@@ -1182,44 +1465,125 @@ class NamespaceService:
                     if not self.is_hidden_entry(name)
                 }
                 names = set(listed)
-            return {e for e in names if not self.is_hidden_entry(e)}, listed
+            return {e for e in names if not self.is_hidden_entry(e)}, listed, observation
         except Exception as exc:
             return exc
 
     def _submit_member_listings(
-        self, path: str, background: bool = False,
-    ) -> Dict[str, Optional[concurrent.futures.Future]]:
-        """Start listing every member; None means list it inline.
-
-        A background refresh does not queue behind a listing it already gave
-        up waiting for: that member's future is a failed one. It lists even
-        a lone member on the member's executor, so that it can stop waiting.
-        """
-        futures: Dict[str, Optional[concurrent.futures.Future]] = {}
+        self, path: str, ticket: _ListingTicket, background: bool = False,
+        *, receivers: Optional[Dict[str, concurrent.futures.Future]] = None,
+    ) -> Tuple[Dict[str, Optional[concurrent.futures.Future]], _ListingTicket]:
+        """Start or take over member work. None means list the member inline."""
+        progressive = receivers is not None
+        futures: Dict[str, Optional[concurrent.futures.Future]] = dict(receivers or {})
         if len(self.backends) <= 1 and not background:
-            return {name: None for name in self.backends}
+            return {name: None for name in self.backends}, ticket
+        oldest_child_seq = ticket.child_seq
         for backend_name, backend in self.backends.items():
-            if background:
-                with self._listing_executors_lock:
-                    hung = backend_name in self._hung_listings
-                if hung:
-                    skipped: concurrent.futures.Future = concurrent.futures.Future()
-                    skipped.set_exception(RuntimeError("member listing still hung"))
-                    futures[backend_name] = skipped
-                    continue
-            executor = self._listing_executor(backend_name)
+            if backend_name in futures:
+                continue
+            key = (path, backend_name)
+            operation = None
+            receiver = None
+            with self._listing_executors_lock:
+                active = self._progressive_member_listings.get(key)
+                if progressive and active is not None and active.ticket.generation == ticket.generation:
+                    transfer = self._transfer_member_receiver_locked(active)
+                    oldest_child_seq = min(oldest_child_seq, transfer.child_seq)
+                    futures[backend_name] = transfer.receiver
+                else:
+                    busy = (background and backend_name in self._hung_listings) or (
+                        (progressive or background) and active is not None and active.completed is None
+                    )
+                    if not busy and (progressive or (background and self.progressive_listings)):
+                        receiver = concurrent.futures.Future() if progressive else None
+                        operation = _ProgressiveMemberListing(ticket, receiver)
+                        self._progressive_member_listings[key] = operation
+            if backend_name in futures:
+                # A superseded scan's callback can finish its bookkeeping
+                # now, even if the underlying operation stays blocked.
+                self._finish_member_transfer(transfer)
+                continue
+            if busy:
+                skipped: concurrent.futures.Future = concurrent.futures.Future()
+                skipped.set_exception(RuntimeError("member listing still in flight"))
+                futures[backend_name] = skipped
+                continue
+
+            if operation is not None:
+                # A background refresh can time out before its I/O ends.
+                # Keep invalidation generations alive until the real future
+                # releases the claim, even with no waiting scan.
+                self._begin_listing(path)
             future = None
-            if executor is not None:
-                try:
-                    # In the caller's context, so a listing for a FUSE
-                    # request stays interactive on the member's pool.
+            try:
+                executor = self._listing_executor(backend_name, foreground=not background)
+                if executor is not None:
+                    # A listing for a FUSE request stays interactive on the
+                    # member's pool.
                     future = executor.submit(
                         contextvars.copy_context().run, self._list_member, backend, path)
-                except RuntimeError:
-                    # shutdown() raced the submit.
-                    future = None
-            futures[backend_name] = future
-        return futures
+            except RuntimeError:
+                # shutdown() raced the submit.
+                pass
+
+            if operation is not None:
+                if future is None:
+                    fallback = concurrent.futures.Future()
+                    fallback.set_exception(RuntimeError("member listing executor unavailable"))
+                    self._complete_progressive_member(key, fallback)
+                else:
+                    future.add_done_callback(
+                        lambda done, key=key: self._complete_progressive_member(key, done))
+            futures[backend_name] = receiver if progressive else future
+        return futures, _ListingTicket(ticket.generation, oldest_child_seq)
+
+    @staticmethod
+    def _transfer_member_receiver_locked(operation: _ProgressiveMemberListing) -> _MemberTransfer:
+        receiver = concurrent.futures.Future()
+        displaced, operation.receiver = operation.receiver, receiver
+        return _MemberTransfer(receiver, displaced, operation.completed, operation.ticket.child_seq)
+
+    def _finish_member_transfer(self, transfer: _MemberTransfer):
+        if transfer.displaced is not None:
+            transfer.displaced.cancel()
+        if transfer.source is not None:
+            self._deliver_member_result(transfer.receiver, transfer.source)
+
+    @staticmethod
+    def _deliver_member_result(receiver, source):
+        # Once delivery starts, the publication owner check fences the old scan.
+        if receiver.set_running_or_notify_cancel():
+            try:
+                result = source.result()
+            except Exception as exc:
+                receiver.set_exception(exc)
+            else:
+                receiver.set_result(result)
+
+    def _release_member_receiver(self, key, receiver):
+        with self._listing_executors_lock:
+            active = self._progressive_member_listings.get(key)
+            if active is not None and active.receiver is receiver:
+                if active.completed is None:
+                    active.receiver = None
+                else:
+                    del self._progressive_member_listings[key]
+
+    def _complete_progressive_member(self, key: Tuple[str, str], future: concurrent.futures.Future):
+        with self._listing_executors_lock:
+            operation = self._progressive_member_listings[key]
+            receiver = operation.receiver
+            if receiver is None:
+                del self._progressive_member_listings[key]
+            else:
+                # Keep a completed result transferable through callback delivery.
+                operation.completed = future
+        try:
+            if receiver is not None:
+                self._deliver_member_result(receiver, future)
+        finally:
+            self._end_listing(key[0])
 
     def _abandon_listing(self, backend_name: str, future: concurrent.futures.Future):
         """A background refresh stops waiting for a member's listing.
@@ -1284,17 +1648,11 @@ class NamespaceService:
 
         started_at = time.monotonic()
         listed_wall = time.time()
-        futures = self._submit_member_listings(path, background)
+        futures, ticket = self._submit_member_listings(path, ticket, background)
         deadline = started_at + self.refresh_member_timeout if background else None
 
-        entries: Set[str] = {".", ".."}
         try:
-            cache_path = self.cache_manager.get_cache_path(path)
-            if cache_path.exists() and cache_path.is_dir():
-                entries.update(
-                    entry for entry in os.listdir(str(cache_path))
-                    if not self.is_hidden_entry(entry)
-                )
+            cache_names = self._local_listing(path)
         except BaseException:
             # No member listing outlives the readdir that started it, so
             # nothing is in flight once FUSE moves on (shutdown() relies on it).
@@ -1329,12 +1687,33 @@ class NamespaceService:
                 # Cancelled by shutdown().
                 outcomes[backend_name] = exc
 
+        return self._publish_listing(
+            path, ticket, started_at, listed_wall, cache_names, outcomes, verify_out=verify_out,
+        )
+
+    def _local_listing(self, path: str) -> Set[str]:
+        entries = {".", ".."}
+        cache_path = self.cache_manager.get_cache_path(path)
+        if cache_path.is_dir():
+            entries.update(name for name in os.listdir(cache_path) if not self.is_hidden_entry(name))
+        return entries
+
+    def _publish_listing(self, path, ticket, started_at, listed_wall, cache_names, outcomes,
+                         *, complete=True, verify_out=None, first=None):
+        entries = set(cache_names)
         backend_attrs: Dict[str, Dict[str, dict]] = {}
+        member_observations: Dict[str, _Observation] = {}
         member_entries: Dict[str, Set[str]] = {}
         failed: Set[str] = set()
         with self.dir_cache_lock:
             previous = self.dir_cache.get(path, {})
-            for backend_name, outcome in outcomes.items():
+            for backend_name in self.backends:
+                if backend_name not in outcomes:
+                    cached = previous.get(backend_name)
+                    if cached is not None:
+                        member_entries[backend_name] = cached
+                    continue
+                outcome = outcomes[backend_name]
                 if isinstance(outcome, Exception):
                     failed.add(backend_name)
                     cached = previous.get(backend_name)
@@ -1349,39 +1728,46 @@ class NamespaceService:
                         outcome,
                     )
                     continue
-                names, listed = outcome
+                names, listed, observation = outcome
                 member_entries[backend_name] = names
                 if listed is not None:
                     backend_attrs[backend_name] = listed
+                    member_observations[backend_name] = observation
         for names in member_entries.values():
             entries.update(names)
 
-        # A member whose listing failed keeps its previous names (above) and,
-        # for the size test only, the attributes of the published listing,
-        # so one failed refresh does not merge a split name; it is not hashed
-        # this round. A second failure in a row, a failure after a change to
-        # the name dropped the listing, or one after a local write forgot
-        # the name's attributes has none for it and shows the plain name:
-        # its sizes are not known.
+        # Last-known conflict sizes only inform the conflict view. Pending
+        # and failed members contribute no fresh attributes or misses.
+        unobserved = failed | (member_entries.keys() - outcomes.keys())
         split_attrs = backend_attrs
-        if failed:
+        if unobserved:
             split_attrs = dict(backend_attrs)
             with self.listing_lock:
-                # Copied under the lock: forget_listed_attrs edits them in place.
                 published = self.entry_attrs.get(path)
-                for backend_name in failed:
+                for backend_name in unobserved:
                     if published is not None and backend_name in published[1]:
                         split_attrs[backend_name] = dict(published[1][backend_name])
+                previous_view = self._view_inputs.get(path)
+                if self.progressive_listings and previous_view is not None:
+                    # A prior partial publication already removed the
+                    # unobserved members from entry_attrs. Its conflict
+                    # sizes remain usable until a member is observed again
+                    # or invalidation drops the conflict view.
+                    for name, sizes in previous_view[2].items():
+                        for backend_name in unobserved.intersection(sizes):
+                            split_attrs.setdefault(backend_name, {}).setdefault(
+                                name, {"st_mode": stat.S_IFREG, "st_size": sizes[backend_name]})
         size_splits = self._size_splits(member_entries, split_attrs)
-        queued = self._schedule_directory_checksums(
-            path,
-            {name: names for name, names in member_entries.items() if name not in failed},
-            backend_attrs,
-            size_splits,
-            replace=verify_out is not None,
-        )
-        if verify_out is not None:
-            verify_out.update({n: m for n, m in queued.items() if len(m) > 1})
+        if complete:
+            queued = self._schedule_directory_checksums(
+                path,
+                {name: names for name, names in member_entries.items() if name not in failed},
+                backend_attrs,
+                size_splits,
+                replace=verify_out is not None,
+            )
+            if verify_out is not None:
+                verify_out.update({n: m for n, m in queued.items() if len(m) > 1})
         visible_entries = self._apply_conflict_view(path, entries, member_entries, size_splits)
         ordered_entries = sorted(visible_entries)
 
@@ -1400,6 +1786,9 @@ class NamespaceService:
             with self.listing_lock:
                 if (
                     self._listing_generation[path] == ticket.generation
+                    # Only the latest foreground scan owns publication.
+                    and (first is None or self._first_publications.get(path)
+                         == (ticket.generation, first))
                     and started_at >= self._listing_as_of.get(path, float("-inf"))
                     # A name split by size was split from sizes read before a
                     # change to it: the listing would show the conflict view
@@ -1426,11 +1815,17 @@ class NamespaceService:
                     self.dir_cache.pop(path, None)  # re-inserted: most recently used
                     self.dir_cache[path] = member_entries
                     self._listing_as_of[path] = started_at
-                    self.readdir_snapshot[path] = (started_at, ordered_entries)
+                    # A progressive member can finish after the scan's
+                    # entire serving window. Age the names from publication;
+                    # attribute evidence still records when they were read.
+                    snapshot_at = time.monotonic() if first is not None else started_at
+                    self.readdir_snapshot[path] = (snapshot_at, ordered_entries)
                     self._view_inputs[path] = (entries, member_entries, size_splits, listed_wall)
                     # Re-inserted, so it is the most recently used.
                     self.entry_attrs.pop(path, None)
-                    self.entry_attrs[path] = (started_at, backend_attrs, raced)
+                    self.entry_attrs[path] = _EntryAttrs(
+                        started_at, backend_attrs, raced, member_observations,
+                    )
                 # A listing that began later was published while this one
                 # ran: answer with it, so a readdir never shows names older
                 # than what getattr now answers from.
@@ -1443,8 +1838,10 @@ class NamespaceService:
                 # listing.
                 now = time.monotonic()
                 expired = [
-                    dir_path for dir_path, (at, _, _) in self.entry_attrs.items()
-                    if self.listing_state(at, now) == "expired"
+                    dir_path for dir_path, listing in self.entry_attrs.items()
+                    if self.listing_state(
+                        self.readdir_snapshot.get(dir_path, (listing.started_at,))[0], now,
+                    ) == "expired"
                 ]
                 for dir_path in expired:
                     at = self.entry_attrs.pop(dir_path)[0]

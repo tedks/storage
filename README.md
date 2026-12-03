@@ -342,6 +342,13 @@ with streaming disabled.
 When no worker can start, a readerless fill is discarded. A worker must
 confirm even a fully fetched file with its member before publishing it.
 
+For a cold streaming open, recent lookup and directory results can identify
+which member to ask first. The selected member supplies a fresh stat. A
+complete fresh record of absence can answer `ENOENT`; a missing response
+from a member still leaves that member's copy unknown. When a read or stat
+loses its SFTP channel and the SSH transport still answers, Storage makes
+one more attempt on another channel.
+
 SSH read-ahead and retained fills use bulk SFTP capacity, as do rsync
 members' range reads. A worker claims bytes only after getting a bulk
 channel, so a waiting worker leaves those bytes available to foreground
@@ -421,6 +428,18 @@ stat'd rather than answered from it); a directory's own invalidation, which
 a watcher event makes for the event's parent, still keeps it from being
 published. At most 4096 directories keep a listing, the least recently used
 going first, which bounds the memory a mount with watchers uses.
+
+Independent foreground directory scans can use separate SFTP channels on the
+same member. A large scan in one tab can run alongside another tab when the
+member has spare channels. Background listing refreshes remain serial per member.
+
+On a multi-member mount, `--progressive-listings` (profile `progressive_listings = true`)
+returns a cold listing after the first member succeeds, including an empty result.
+Concurrent opens share the scan. Each later response updates the directory for its
+next enumeration. A program that enumerates once can see a partial union. Use the
+default for tools that need a complete first pass. Directory lookups and writes
+keep their usual member precedence. An already-open file manager needs a refresh
+or a supported desktop notification to enumerate again.
 
 Member requests for a browse of one directory, 2 SSH members, 20 entries,
 a 6 s window (the remote gate's `test_mounted_browse_request_budget`):

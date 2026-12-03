@@ -252,7 +252,8 @@ class StorageFS(Operations):
                  max_sync_workers: Optional[int] = None,
                  max_download_workers: Optional[int] = None,
                  mountpoint: Optional[str] = None,
-                 streaming_read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW):
+                 streaming_read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
+                 progressive_listings: bool = False):
         """
         Initialize Storage filesystem
 
@@ -472,6 +473,7 @@ class StorageFS(Operations):
             checksum_records=self._checksum_records,
             checksum_lock=self._checksum_lock,
             listing_max_stale=max(0.0, float(listing_max_stale)),
+            progressive_listings=progressive_listings,
             # Finite even with watchers (an infinite fresh window): see
             # NamespaceService.negative_window.
             negative_window=listing_fresh_window(readdir_ttl, revalidate_after),
@@ -1417,11 +1419,30 @@ class StorageFS(Operations):
                 self._recheck.setdefault(canonical_path, set()).add(pinned.name)
 
         known = {location.backend_name for location in self.state_manager.get_file_locations(canonical_path)}
-        available = [backend for backend in self.backends.values() if backend.is_available()]
-        candidates = available or [backend for backend in self.backends.values()
-                                   if backend.supports_reconnect_probe()]
+        resolved = self._resolve_path(canonical_path)
+        present, missing = self.namespace.read_source_hints(resolved)
+        if missing:
+            marker = self._unindexed_prefix_marker(canonical_path, resolved.cache_path)
+            if marker is not None:
+                source = self._prefix_source(resolved.cache_path, marker)
+                if source in missing:
+                    # An online reopen must probe the actual prefix holder.
+                    # A saved directory miss can predate its return.
+                    missing.discard(source)
+        # An indexed holder is more authoritative than a listing miss. A
+        # unique observed holder is a hint for names absent from the index;
+        # multiple published copies retain the original ordering.
+        unchecked = [backend for backend in self.backends.values()
+                     if backend.name in known or backend.name not in missing]
+        available = [backend for backend in unchecked if backend.is_available()]
+        candidates = available or [backend for backend in unchecked if backend.supports_reconnect_probe()]
+        preferred = next(iter(present)) if len(present) == 1 else None
+        mode = present.get(preferred)
+        if mode is None or not stat.S_ISREG(mode):
+            preferred = None
         errors = []
-        for backend in sorted(candidates, key=lambda b: (b.name not in known, b.speed_priority)):
+        for backend in sorted(candidates, key=lambda b: (b.name not in known, b.name != preferred,
+                                                         b.speed_priority)):
             try:
                 return probe(backend)
             except FileNotFoundError:
@@ -1433,10 +1454,8 @@ class StorageFS(Operations):
             # to another candidate. An alternate working member wins above.
             raise next((exc for exc in errors
                         if not isinstance(exc, ConnectionError) and not is_connection_error(exc)), errors[0])
-        if not available and self.backends and not candidates:
-            raise OSError(errno.EHOSTUNREACH, "all streaming sources unavailable")
-        if any(backend.name in known and backend not in candidates for backend in self.backends.values()):
-            raise OSError(errno.EHOSTUNREACH, "known streaming source unavailable")
+        if any(backend not in candidates for backend in unchecked):
+            raise OSError(errno.EHOSTUNREACH, "streaming source may be unavailable")
         return None
 
     def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[os.stat_result]:
@@ -2504,7 +2523,7 @@ class StorageFS(Operations):
 
     def getattr(self, path, fh=None):
         """Get file attributes"""
-        return self.namespace.getattr(path)
+        return self.namespace.getattr(path, kernel_lookup=True)
 
     def readdir(self, path, fh):
         """Read directory contents"""
@@ -2594,7 +2613,7 @@ class StorageFS(Operations):
                 is_dir = False
             else:
                 try:
-                    is_dir = stat.S_ISDIR(self.getattr(old)["st_mode"])
+                    is_dir = stat.S_ISDIR(self.namespace.getattr(old)["st_mode"])
                 except FuseOSError:
                     is_dir = False
             if is_dir:
@@ -3471,7 +3490,7 @@ class StorageFS(Operations):
             # Ignore manual writes for derived attrs.
             return
         if name == self.VERIFY_XATTR:
-            if not stat.S_ISDIR(self.getattr(path)["st_mode"]):
+            if not stat.S_ISDIR(self.namespace.getattr(path)["st_mode"]):
                 raise FuseOSError(errno.ENOTDIR)
             self._force_verify(self._resolve_path(path).canonical_path)
             return
@@ -4193,7 +4212,8 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
                  max_sync_workers: Optional[int] = None,
                  max_download_workers: Optional[int] = None,
                  reported_mountpoint: Optional[str] = None,
-                 streaming_read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW):
+                 streaming_read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
+                 progressive_listings: bool = False):
     """
     Mount a Storage filesystem
 
@@ -4325,6 +4345,7 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
         streaming_read_ahead_window=streaming_read_ahead_window,
         revalidate_after=revalidate_after,
         listing_max_stale=listing_max_stale,
+        progressive_listings=progressive_listings,
         checksum_reverify_interval=checksum_reverify_interval,
         bulk_cold_copies=fuse_threads,
         max_foreground_operations=max_foreground_operations,

@@ -1,3 +1,4 @@
+import concurrent.futures
 import errno
 import json
 import os
@@ -21,6 +22,7 @@ from storage.fs import StorageFS
 from storage.member_repairs import MemberRepairs
 from storage.links import link_checksum
 from storage.models import FileLocation, FileMetadata, SyncStatus
+from storage.namespace import _Observation
 from storage.sync import DirOperation
 
 
@@ -76,6 +78,608 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertIn('foo.txt', entries)
         self.assertIn('bar.txt', entries)
         self.assertIn('baz.txt', entries)
+
+    def test_progressive_listing_shares_scan_and_expands_after_first_success(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.cache_dir / "local").touch()
+        (self.backend1_dir / "late").write_bytes(b"content")
+        (self.backend2_dir / "early").touch()
+        entered = threading.Event()
+        release = threading.Event()
+        original = self.backends["backend1"].listdir_attrs
+
+        def slow(path):
+            entered.set()
+            if not release.wait(4):
+                raise AssertionError("first listing waited for the slow member")
+            return original(path)
+
+        with patch.object(self.backends["backend1"], "listdir_attrs", side_effect=slow) as later, \
+             patch.object(self.backends["backend2"], "listdir_attrs",
+                          wraps=self.backends["backend2"].listdir_attrs) as early:
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "local", "early"})
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "local", "early"})
+                # A name absent from the first response still resolves on its member.
+                self.assertEqual(self.fs.getattr("/late")["st_size"], 7)
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: "late" in self.fs.readdir("/", 0)))
+            self.assertEqual((early.call_count, later.call_count), (1, 1))
+
+    def test_progressive_concurrent_readers_share_each_member_observation(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.backend1_dir / "first").touch()
+        (self.backend2_dir / "second").touch()
+        directory = self.temp_dir / "third"
+        directory.mkdir()
+        (directory / "third").touch()
+        self.backends["backend3"] = LocalBackend("backend3", str(directory))
+        gates = {name: threading.Event() for name in self.backends}
+        started = threading.Barrier(len(gates) + 1)
+        calls = []
+        calls_lock = threading.Lock()
+
+        def gated(member, original):
+            def read(path):
+                with calls_lock:
+                    calls.append(member)
+                started.wait(timeout=3)
+                gates[member].wait(4)
+                return original(path)
+            return read
+
+        for member, backend in self.backends.items():
+            backend.listdir_attrs = gated(member, backend.listdir_attrs)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as readers:
+            first = readers.submit(self.fs.readdir, "/", 0)
+            try:
+                started.wait(timeout=3)
+                second = readers.submit(self.fs.readdir, "/", 0)
+                gates["backend3"].set()
+                self.assertEqual(set(first.result(2)), {".", "..", "third"})
+                self.assertEqual(set(second.result(2)), {".", "..", "third"})
+                gates["backend1"].set()
+                self.assertTrue(self._wait_for(lambda: "first" in self.fs.readdir("/", 0)))
+                self.assertNotIn("second", self.fs.readdir("/", 0))
+            finally:
+                for gate in gates.values():
+                    gate.set()
+            self.assertTrue(self._wait_for(lambda: "second" in self.fs.readdir("/", 0)))
+            self.assertCountEqual(calls, self.backends)
+
+    def test_progressive_cold_lookup_claims_scan_before_starting_member_work(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        original = namespace._progressive_readdir
+
+        def before_member_work(*args):
+            # The initial cache miss and in-flight registration must be
+            # indivisible. A second caller can arrive before member work starts.
+            with namespace.listing_lock:
+                self.assertIn("/", namespace._first_publications)
+            return original(*args)
+
+        with patch.object(namespace, "_progressive_readdir", side_effect=before_member_work):
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", ".."})
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+    def test_progressive_empty_success_and_late_invalidation(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.backend2_dir / "removed").touch()
+        captured = threading.Event()
+        release = threading.Event()
+        original = self.backends["backend2"].listdir_attrs
+
+        def stale(path):
+            answer = original(path)
+            captured.set()
+            release.wait(4)
+            return answer
+
+        with patch.object(self.backends["backend2"], "listdir_attrs", side_effect=stale):
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", ".."})
+                self.assertTrue(captured.wait(2))
+                (self.backend2_dir / "removed").unlink()
+                namespace.invalidate_dir_cache_entry("/")
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertNotIn("/", namespace.readdir_snapshot)
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", ".."})
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertNotIn("removed", self.fs.readdir("/", 0))
+
+    def test_progressive_failed_member_does_not_win_the_race(self):
+        self.fs.namespace.progressive_listings = True
+        failed = threading.Event()
+        original = self.backends["backend2"].listdir_attrs
+        (self.backend2_dir / "healthy").touch()
+
+        def fail(path):
+            failed.set()
+            raise OSError(errno.EIO, "fixture")
+
+        def succeed(path):
+            self.assertTrue(failed.wait(2))
+            return original(path)
+
+        with patch.object(self.backends["backend1"], "listdir_attrs", side_effect=fail), \
+             patch.object(self.backends["backend2"], "listdir_attrs", side_effect=succeed):
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            self.assertTrue(self._wait_for(lambda: not self.fs.namespace._listings_in_flight))
+
+    def test_progressive_retries_fresh_partial_listing_only_after_peer_is_reachable(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.refresh_member_timeout = 0
+        peer = self.backends["backend2"]
+        (self.backend1_dir / "healthy").touch()
+
+        with patch.object(peer, "listdir_attrs", side_effect=ConnectionError):
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+        peer.set_available(False)
+        with patch.object(namespace, "_schedule_refresh") as refresh:
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            refresh.assert_not_called()
+            peer.set_available(True)
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            refresh.assert_called_once_with("/")
+
+    def test_progressive_new_publication_does_not_renew_an_old_member_miss(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.negative_window = 10
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+        with namespace.listing_lock:
+            listing = namespace.entry_attrs["/"]
+            observation = listing.member_observations["backend1"]
+            listing.member_observations["backend1"] = _Observation(
+                observation.started_at - 11, observation.finished_at - 11,
+            )
+        path = "/unknown.txt"
+        resolved = namespace.resolve_path(path)
+        self.assertEqual(namespace.read_source_hints(resolved), ({}, {"backend2"}))
+        # The aged miss was captured before this write, while the union is
+        # still recently published. Test kernel lookup, not just its hints.
+        (self.backend1_dir / "unknown.txt").write_text("arrived after listing")
+        self.assertEqual(self.fs.getattr(path)["st_size"], len("arrived after listing"))
+
+    def test_progressive_preserves_size_split_while_holder_is_pending_or_failed(self):
+        namespace = self.fs.namespace
+        (self.backend1_dir / "split").write_bytes(b"first")
+        (self.backend2_dir / "split").write_bytes(b"second copy")
+        expected = {".", "..", "split.backend1", "split.backend2"}
+        self.assertEqual(set(self.fs.readdir("/", 0)), expected)
+        namespace.progressive_listings = True
+        with namespace.listing_lock:
+            namespace.readdir_snapshot.pop("/")
+
+        entered, release = threading.Event(), threading.Event()
+
+        def fail_after_first_publication(path):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("the first publication waited for the peer")
+            raise OSError(errno.EIO, "fixture failure")
+
+        with patch.object(self.backends["backend2"], "listdir_attrs",
+                          side_effect=fail_after_first_publication):
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), expected)
+                self.assertTrue(entered.wait(2))
+                self.assertIsNone(namespace.listed_member_attrs(
+                    namespace.resolve_path("/split.backend2"), "backend2", 0))
+                present, missing = namespace.read_source_hints(namespace.resolve_path("/absent"))
+                self.assertEqual(present, {})
+                self.assertEqual(missing, {"backend1"})
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(set(self.fs.readdir("/", 0)), expected)
+
+    def test_progressive_expired_first_publication_is_replaced(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.backend1_dir / "old").touch()
+        (self.backend2_dir / "obsolete").touch()
+        entered, release = threading.Event(), threading.Event()
+        original = self.backends["backend2"].listdir_attrs
+
+        def hold_peer(path):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("the replacement waited for the peer")
+            return original(path)
+
+        with patch.object(self.backends["backend2"], "listdir_attrs", side_effect=hold_peer) as peer:
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "old"})
+                self.assertTrue(entered.wait(2))
+                (self.backend1_dir / "old").unlink()
+                (self.backend2_dir / "obsolete").unlink()
+                (self.backend2_dir / "recovered").touch()
+                for name in ("new", "newer"):
+                    (self.backend1_dir / name).touch()
+                    with namespace.listing_lock:
+                        _, entries = namespace.readdir_snapshot["/"]
+                        namespace.readdir_snapshot["/"] = (
+                            time.monotonic() - namespace.listing_stale_limit - 1, entries)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", name})
+                    (self.backend1_dir / name).unlink()
+                self.assertEqual(peer.call_count, 1)
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(peer.call_count, 1)
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "newer", "recovered"})
+            with namespace.listing_lock:
+                namespace.readdir_snapshot.pop("/")
+            self.fs.readdir("/", 0)
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "recovered"})
+            self.assertEqual(peer.call_count, 2)
+
+    def test_progressive_expiry_keeps_peer_completion_during_local_listing(self):
+        for invalidate in (False, True):
+            with self.subTest(invalidate=invalidate):
+                self._peer_completes_during_local_listing(invalidate)
+
+    def _peer_completes_during_local_listing(self, invalidate):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.invalidate_dir_cache_entry("/")
+        old = self.backend1_dir / "old"
+        new = self.backend1_dir / "new"
+        late = self.backend2_dir / "late"
+        old.touch()
+        late.touch()
+        peer_entered, release_peer, local_entered, release_local = (
+            threading.Event() for _ in range(4))
+        read_peer = self.backends["backend2"].listdir_attrs
+        read_local = namespace._local_listing
+
+        def peer_listing(path):
+            if peer_entered.is_set():
+                raise ConnectionError("peer became unavailable")
+            result = read_peer(path)
+            peer_entered.set()
+            self.assertTrue(release_peer.wait(5))
+            return result
+
+        def hold_local(path):
+            local_entered.set()
+            self.assertTrue(release_local.wait(5))
+            return read_local(path)
+
+        with patch.object(self.backends["backend2"], "listdir_attrs",
+                          side_effect=peer_listing) as peer, \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "old"})
+                self.assertTrue(peer_entered.wait(2))
+                old.unlink()
+                new.touch()
+                with namespace.listing_lock:
+                    _, entries = namespace.readdir_snapshot["/"]
+                    namespace.readdir_snapshot["/"] = (
+                        time.monotonic() - namespace.listing_stale_limit - 1, entries)
+                with patch.object(namespace, "_local_listing", side_effect=hold_local):
+                    replacement = caller.submit(self.fs.readdir, "/", 0)
+                    self.assertTrue(local_entered.wait(2))
+                    release_peer.set()
+                    # Wait for the done callback to forward B while the
+                    # replacement is still in its local directory read.
+                    namespace._listing_executor("backend2", foreground=True).submit(
+                        lambda: None).result(2)
+                    if invalidate:
+                        late.unlink()
+                        namespace.invalidate_dir_cache_entry("/")
+                    release_local.set()
+                    replacement.result(2)
+                self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+                if invalidate:
+                    self.assertNotIn("/", namespace.readdir_snapshot)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new"})
+                    self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+                    self.assertEqual(peer.call_count, 2)
+                else:
+                    self.assertEqual(peer.call_count, 1)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new", "late"})
+            finally:
+                release_peer.set()
+                release_local.set()
+                new.unlink(missing_ok=True)
+                late.unlink(missing_ok=True)
+
+    def test_progressive_expired_read_shares_background_member(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.readdir_snapshot_ttl = 10
+        namespace.listing_max_stale = 20
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        blocked, release, peer_done = (threading.Event() for _ in range(3))
+        first = self.backends["backend1"]
+        second = self.backends["backend2"]
+        original = first.listdir_attrs
+        second_original = second.listdir_attrs
+
+        def hold(path):
+            blocked.set()
+            if not release.wait(5):
+                raise AssertionError("fixture did not release the background listing")
+            return original(path)
+
+        def available(path):
+            result = second_original(path)
+            peer_done.set()
+            return result
+
+        with patch.object(first, "listdir_attrs", side_effect=hold) as held, \
+             patch.object(second, "listdir_attrs", side_effect=available) as healthy:
+            try:
+                with namespace.listing_lock:
+                    at, entries = namespace.readdir_snapshot["/"]
+                    namespace.readdir_snapshot["/"] = (at - 15, entries)
+                self.fs.readdir("/", 0)
+                self.assertTrue(blocked.wait(2))
+                self.assertTrue(peer_done.wait(2))
+                # Drain the second member's background executor before expiry.
+                namespace._listing_executor("backend2").submit(lambda: None).result(2)
+                (self.backend1_dir / "late").touch()
+                for expected_calls, name in enumerate(("fresh", "fresher"), start=2):
+                    (self.backend2_dir / name).touch()
+                    with namespace.listing_lock:
+                        namespace.readdir_snapshot["/"] = (at - 30, entries)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", name})
+                    self.assertEqual(held.call_count, 1)
+                    self.assertEqual(healthy.call_count, expected_calls)
+                    (self.backend2_dir / name).unlink()
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(held.call_count, 1)
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "fresher", "late"})
+
+    def test_progressive_late_member_publishes_across_expiry(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.readdir_snapshot_ttl = 10
+        namespace.listing_max_stale = 20
+        (self.backend1_dir / "old").touch()
+        blocked, release = threading.Event(), threading.Event()
+        peer = self.backends["backend2"]
+        original = peer.listdir_attrs
+        elapsed = 0
+
+        def hold(path):
+            blocked.set()
+            if not release.wait(5):
+                raise AssertionError("fixture did not release the late listing")
+            return original(path)
+
+        with patch("storage.namespace.time", wraps=time) as clock, \
+             patch.object(peer, "listdir_attrs", side_effect=hold) as held:
+            clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "old"})
+                self.assertTrue(blocked.wait(2))
+                (self.backend1_dir / "old").unlink()
+                (self.backend1_dir / "new").touch()
+                (self.backend2_dir / "late").touch()
+                elapsed = 30
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new"})
+                elapsed = 60
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+            self.assertEqual(held.call_count, 1)
+            with namespace.listing_lock:
+                self.assertEqual(set(namespace.readdir_snapshot["/"][1]),
+                                 {".", "..", "new", "late"})
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new", "late"})
+            self.assertEqual(held.call_count, 1)
+
+    def test_progressive_total_outage_serves_local_and_last_known_names(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.backend1_dir / "retained").touch()
+        handle = self.fs.create("/dirty", 0o600)
+        try:
+            self.fs.write("/dirty", b"local bytes", 0, handle)
+        finally:
+            self.fs.release("/dirty", handle)
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        with namespace.listing_lock:
+            # Force new member work with the previous names still retained.
+            namespace.readdir_snapshot.pop("/")
+
+        with patch.object(self.backends["backend1"], "listdir_attrs", side_effect=TimeoutError), \
+             patch.object(self.backends["backend2"], "listdir_attrs", side_effect=ConnectionError):
+            self.assertCountEqual(self.fs.readdir("/", 0), [".", "..", "dirty", "retained"])
+            self.assertCountEqual(self.fs.readdir("/cold", 0), [".", ".."])
+        self.assertEqual((self.cache_dir / "dirty").read_bytes(), b"local bytes")
+
+    def test_a_newer_member_miss_displaces_an_older_stat_memo_while_its_peer_lists(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        old = self.backend1_dir / "memo.txt"
+        old.write_bytes(b"old")
+        (self.backend2_dir / "memo.txt").write_bytes(b"healthy peer")
+        peer_entered, peer_release = threading.Event(), threading.Event()
+        queue_release = threading.Event()
+        first = self.backends["backend1"]
+        second = self.backends["backend2"]
+        original = second.listdir_attrs
+
+        def held_listing(path):
+            peer_entered.set()
+            if not peer_release.wait(10):
+                raise TimeoutError("test did not release the second listing")
+            return original(path)
+
+        # Occupy the first member's only listing worker. The directory scan
+        # starts before getattr, while this member call runs after unlink.
+        with patch.object(first, "listing_concurrency", return_value=1):
+            worker = namespace._listing_executor("backend1", foreground=True)
+        worker.submit(queue_release.wait, 10)
+        with patch.object(second, "listdir_attrs", side_effect=held_listing), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            scan = caller.submit(self.fs.readdir, "/", 0)
+            try:
+                self.assertTrue(peer_entered.wait(2))
+                self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], 3)
+                old.unlink()
+                queue_release.set()
+                self.assertCountEqual(scan.result(timeout=2), [".", ".."])
+                with patch.object(first, "lstat", wraps=first.lstat) as stale_source:
+                    self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], len(b"healthy peer"))
+                    stale_source.assert_not_called()
+            finally:
+                queue_release.set()
+                peer_release.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+    def test_kernel_lookup_cannot_validate_old_stat_with_new_memos_evidence(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        path = "/coherent.txt"
+        member_file = self.backend1_dir / "coherent.txt"
+        member_file.write_bytes(b"old")
+        self.assertEqual(self.fs.getattr(path)["st_size"], 3)
+        member_file.unlink()
+        with patch.object(self.backends["backend2"], "listdir_attrs", side_effect=ConnectionError):
+            self.fs.readdir("/", 0)
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        member_file.write_bytes(b"new verified content")
+
+        old = namespace._stat_memo[path][None]
+        real_hints = namespace.read_source_hints
+
+        def publish_new_stat():
+            now = time.monotonic()
+            attrs = dict(old.attrs, st_size=member_file.stat().st_size)
+            namespace._stat_memo_put(path, None, attrs, namespace._stat_epoch,
+                                      _Observation(now, now), "backend1")
+
+        def publish_before_separate_hint_read(resolved):
+            publish_new_stat()
+            return real_hints(resolved)
+
+        # An independent hint read let a concurrent stat validate older
+        # bytes. One coherent read may still answer the earlier genuine
+        # miss before the new stat commits. It cannot return the old size.
+        with patch.object(namespace, "read_source_hints", side_effect=publish_before_separate_hint_read):
+            try:
+                attrs = self.fs.getattr(path)
+            except FuseOSError as exc:
+                self.assertEqual(exc.errno, errno.ENOENT)
+            else:
+                self.assertEqual(attrs["st_size"], len(b"new verified content"))
+
+        publish_new_stat()
+        self.assertEqual(self.fs.getattr(path)["st_size"], len(b"new verified content"))
+
+    def test_overlapping_member_miss_and_stat_force_lookup_and_stream_probes(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.negative_window = 60
+        first, second = self.backends.values()
+        path = "/memo.txt"
+        member_file = self.backend1_dir / "memo.txt"
+        member_file.write_bytes(b"initial copy")
+        peer_file = self.backend2_dir / "memo.txt"
+        peer_file.write_bytes(b"peer copy")
+        enumeration_waiting, enumerate_now = threading.Event(), threading.Event()
+        peer_waiting, release_peer = threading.Event(), threading.Event()
+        original_first, original_second = first.listdir_attrs, second.listdir_attrs
+
+        def wait_for_lease(path):
+            enumeration_waiting.set()
+            if not enumerate_now.wait(5):
+                raise TimeoutError("test did not release bulk admission")
+            return original_first(path)
+
+        def wait_for_peer(path):
+            peer_waiting.set()
+            if not release_peer.wait(5):
+                raise TimeoutError("test did not release the peer listing")
+            return original_second(path)
+
+        with patch.object(first, "listdir_attrs", side_effect=wait_for_lease), \
+             patch.object(second, "listdir_attrs", side_effect=wait_for_peer), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            scan = caller.submit(self.fs.readdir, "/", 0)
+            try:
+                self.assertTrue(enumeration_waiting.wait(2))
+                self.assertTrue(peer_waiting.wait(2))
+                self.assertEqual(self.fs.getattr(path)["st_size"], len(b"initial copy"))
+                member_file.unlink()
+                enumerate_now.set()
+                self.assertCountEqual(scan.result(timeout=2), [".", ".."])
+
+                with patch.object(first, "stat", wraps=first.stat) as stream_probe:
+                    self.assertIs(self.fs._select_stream_source(path).backend, second)
+                    stream_probe.assert_called_once_with(path)
+
+                peer_file.unlink()
+                with patch.object(first, "is_available", return_value=False):
+                    with self.assertRaises(FuseOSError) as outage:
+                        self.fs.getattr(path)
+                    self.assertEqual(outage.exception.errno, errno.EHOSTUNREACH)
+                peer_file.write_bytes(b"peer copy")
+
+                with patch.object(first, "lstat", wraps=first.lstat) as lookup_probe:
+                    self.assertEqual(self.fs.getattr(path)["st_size"], len(b"peer copy"))
+                    lookup_probe.assert_called_once_with(path)
+            finally:
+                enumerate_now.set()
+                release_peer.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+    def test_overlapping_member_miss_does_not_skip_a_newly_arrived_copy(self):
+        namespace = self.fs.namespace
+        namespace.negative_window = 60
+        first = self.backends["backend1"]
+        path = "/new.txt"
+        stat_waiting, allow_stat = threading.Event(), threading.Event()
+        original = first.lstat
+
+        def wait_for_lease(path):
+            stat_waiting.set()
+            if not allow_stat.wait(5):
+                raise TimeoutError("test did not release stat admission")
+            return original(path)
+
+        with patch.object(first, "lstat", side_effect=wait_for_lease), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            lookup = caller.submit(self.fs.getattr, path)
+            try:
+                self.assertTrue(stat_waiting.wait(2))
+                self.assertCountEqual(self.fs.readdir("/", 0), [".", ".."])
+                (self.backend1_dir / "new.txt").write_bytes(b"new copy")
+                allow_stat.set()
+                self.assertEqual(lookup.result(timeout=2)["st_size"], len(b"new copy"))
+            finally:
+                allow_stat.set()
+
+        with patch.object(first, "stat", wraps=first.stat) as stream_probe:
+            self.assertIs(self.fs._select_stream_source(path).backend, first)
+            stream_probe.assert_called_once_with(path)
+        with patch.object(first, "lstat", wraps=first.lstat) as lookup_probe:
+            self.assertEqual(self.fs.getattr(path)["st_size"], len(b"new copy"))
+            lookup_probe.assert_called_once_with(path)
 
     def test_readdir_falls_back_to_last_known_on_error(self):
         # Prime cache with successful listing
@@ -204,6 +808,21 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertEqual(file_attrs['st_mtime'], (self.backend1_dir / "listed.txt").stat().st_mtime)
         self.assertTrue(stat.S_ISDIR(dir_attrs['st_mode']))
 
+    def test_source_hints_keep_newer_listed_type_over_an_old_stat(self):
+        path = "/changed-type"
+        member_path = self.backend2_dir / path[1:]
+        member_path.touch()
+        self.assertTrue(stat.S_ISREG(self.fs.getattr(path)["st_mode"]))
+        member_path.unlink()
+        member_path.symlink_to("elsewhere")
+        self.assertIn(path[1:], self.fs.readdir("/", 0))
+
+        namespace = self.fs.namespace
+        present, missing = namespace.read_source_hints(namespace.resolve_path(path))
+        self.assertEqual(set(present), {"backend2"})
+        self.assertTrue(stat.S_ISLNK(present["backend2"]))
+        self.assertEqual(missing, {"backend1"})
+
     def test_getattr_listing_attrs_follow_member_order(self):
         (self.backend1_dir / "both.txt").write_text("one")
         (self.backend2_dir / "both.txt").write_text("second member")
@@ -281,6 +900,51 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             with self.assertRaises(FuseOSError) as raised:
                 self.fs.getattr('/late.txt')
         self.assertEqual(raised.exception.errno, errno.ENOENT)
+
+    def test_getattr_keeps_source_loss_for_retained_name_after_listing_prune(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.readdir_snapshot_ttl = 10
+        namespace.listing_max_stale = 20
+        (self.backend2_dir / "known").mkdir()
+        (self.backend1_dir / "other").mkdir()
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        self.assertIn("known", self.fs.readdir("/", 0))
+        self.assertIsNone(self.fs.state_manager.get_file_metadata("/known"))
+
+        with namespace.listing_lock:
+            at, entries = namespace.readdir_snapshot["/"]
+            namespace.readdir_snapshot["/"] = (at - 31, entries)
+        self.fs.readdir("/other", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        self.assertNotIn("/", namespace.entry_attrs)
+        self.assertIn("known", self.fs._dir_cache["/"]["backend2"])
+
+        self.backends["backend2"].set_available(False)
+        with self.assertRaises(FuseOSError) as attr_error:
+            self.fs.getattr("/known")
+        self.assertEqual(attr_error.exception.errno, errno.EHOSTUNREACH)
+
+    def test_getattr_keeps_source_loss_for_indexed_name_during_partial_outage(self):
+        path = "/recorded.txt"
+        now = time.time()
+        self.fs.state_manager.set_file_metadata(FileMetadata(
+            virtual_path=path, size=5, checksum="recorded", last_access=now,
+            last_modified=now, sync_status=SyncStatus.CLEAN, replica_count=1,
+            recomputable=False, recompute_cmd=None, encrypted=False, encryption_key_id=None,
+        ))
+        self.fs.state_manager.add_file_location(FileLocation(
+            virtual_path=path, backend_name="backend2", checksum="recorded",
+            last_synced=now, is_cached=False,
+        ))
+        # This listing predates the holder getting the file.
+        self.fs.readdir("/", None)
+        (self.backend2_dir / path[1:]).write_text("bytes")
+        self.backends["backend2"].set_available(False)
+        with self.assertRaises(FuseOSError) as raised:
+            self.fs.getattr(path)
+        self.assertEqual(raised.exception.errno, errno.EHOSTUNREACH)
 
     def test_getattr_probes_name_dropped_from_listing(self):
         # A dropped name is unknown, not absent: a file synced after the
@@ -797,7 +1461,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
 
         self.assertIn("child.txt", entries)
         namespace = self.fs.namespace
-        _, attrs, unknown = namespace.entry_attrs['/']
+        _, attrs, unknown, _ = namespace.entry_attrs['/']
         self.assertEqual(unknown, {"child.txt"})
         self.assertNotIn("child.txt", attrs["backend1"])
         self.assertIn("kept.txt", attrs["backend1"])
@@ -846,13 +1510,15 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 self.assertIn('/', namespace.entry_attrs)
                 self.assertIn('/', self.fs._readdir_snapshot)
                 self.assertIsNot(self.fs._dir_cache['/'], previous)
-                _, attrs, unknown = namespace.entry_attrs['/']
+                _, attrs, unknown, _ = namespace.entry_attrs['/']
                 # A write changes no member's bytes yet, so its name keeps
                 # the listed attributes; an eviction does not.
                 self.assertEqual("kept.txt" in unknown, removing)
                 self.assertEqual("kept.txt" in attrs["backend1"], not removing)
 
-    def test_readdir_reuses_one_thread_per_member(self):
+    def test_readdir_reuses_one_thread_for_single_channel_members(self):
+        for member in self.backends.values():
+            member.listing_concurrency = lambda: 1
         threads = {"backend1": set(), "backend2": set()}
 
         def record(name):
@@ -922,9 +1588,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         list(self.fs.readdir('/', None))
         with namespace.listing_lock:  # a very old listing
             at, snapshot = namespace.readdir_snapshot['/']
-            _, attrs, unknown = namespace.entry_attrs['/']
+            listing = namespace.entry_attrs['/']
             namespace.readdir_snapshot['/'] = (at - 10 ** 7, snapshot)
-            namespace.entry_attrs['/'] = (at - 10 ** 7, attrs, unknown)
+            namespace.entry_attrs['/'] = listing._replace(started_at=at - 10 ** 7)
         (self.backend1_dir / "kept.txt").write_text("newer bytes")
         (self.backend1_dir / "appeared.txt").write_text("new")
 
@@ -965,10 +1631,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         list(self.fs.readdir(path, None))
         with namespace.listing_lock:
             at, snapshot = namespace.readdir_snapshot[path]
-            _, attrs, unknown = namespace.entry_attrs[path]
+            listing = namespace.entry_attrs[path]
             aged = at - 61.0
             namespace.readdir_snapshot[path] = (aged, snapshot)
-            namespace.entry_attrs[path] = (aged, attrs, unknown)
+            namespace.entry_attrs[path] = listing._replace(started_at=aged)
 
     def _wait_refreshed(self, path='/'):
         namespace = self.fs.namespace
@@ -1168,9 +1834,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertTrue(self._wait_for(lambda: not namespace._hung_listings))
         self.assertEqual(namespace._listings_in_flight, {})
 
-    def test_refresh_skips_a_member_busy_with_a_foreground_listing(self):
-        # A member's worker held by something else (here a foreground
-        # listing) makes a refresh time out while queued: the cancel
+    def test_refresh_skips_a_member_busy_with_a_prior_refresh(self):
+        # A member's worker held by another refresh makes this one time
+        # out while queued: the cancel
         # succeeds, but the next refresh must not wait again.
         (self.backend1_dir / "d").mkdir()
         namespace = self.fs.namespace
@@ -1382,9 +2048,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         namespace.readdir_snapshot_ttl = 60.0
         now = time.monotonic()
         epoch = namespace._stat_epoch
-        namespace._stat_memo_put('/p', None, {"st_size": 2}, epoch, now, "backend1")
-        namespace._stat_memo_put('/p', None, {"st_size": 1}, epoch, now - 1.0, "backend1")
-        self.assertEqual(namespace._stat_memo_get('/p', None)[0]['st_size'], 2)
+        namespace._stat_memo_put('/p', None, {"st_size": 2}, epoch, _Observation(now, now), "backend1")
+        namespace._stat_memo_put('/p', None, {"st_size": 1}, epoch, _Observation(now - 1.0, now - 1.0), "backend1")
+        lookup = namespace._read_lookup_evidence(namespace.resolve_path("/p"), kernel_lookup=False)
+        self.assertEqual(lookup.memo.attrs["st_size"], 2)
 
     def test_trimmed_drop_records_refuse_older_stats(self):
         namespace = self.fs.namespace
@@ -1394,8 +2061,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         with namespace.listing_lock:
             for name in ("/a", "/b", "/c"):
                 namespace._drop_stat_memo_locked({name})
-        namespace._stat_memo_put('/a', None, {"st_size": 1}, epoch, time.monotonic(), "backend1")
-        self.assertIsNone(namespace._stat_memo_get('/a', None)[0])
+        now = time.monotonic()
+        namespace._stat_memo_put('/a', None, {"st_size": 1}, epoch, _Observation(now, now), "backend1")
+        lookup = namespace._read_lookup_evidence(namespace.resolve_path("/a"), kernel_lookup=False)
+        self.assertIsNone(lookup.memo)
 
     def test_remembered_stat_is_not_served_when_every_member_is_down(self):
         (self.backend1_dir / "deep").mkdir()
@@ -1414,7 +2083,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         with patch.object(self.backends["backend1"], "is_available", return_value=False):
             with self.assertRaises(FuseOSError) as caught:
                 self.fs.getattr('/deep')  # backend2 lacks it
-        self.assertEqual(caught.exception.errno, errno.ENOENT)
+        self.assertEqual(caught.exception.errno, errno.EHOSTUNREACH)
 
     def test_stat_memo_is_bounded(self):
         namespace = self.fs.namespace
@@ -1479,9 +2148,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             (self.backend2_dir / "new.txt").write_text("n")
             with namespace.listing_lock:  # expire the stale listing
                 at, snapshot = namespace.readdir_snapshot['/']
-                _, attrs, unknown = namespace.entry_attrs['/']
+                listing = namespace.entry_attrs['/']
                 namespace.readdir_snapshot['/'] = (at - 200.0, snapshot)
-                namespace.entry_attrs['/'] = (at - 200.0, attrs, unknown)
+                namespace.entry_attrs['/'] = listing._replace(started_at=at - 200.0)
             self.assertIn("new.txt", set(self.fs.readdir('/', None)))  # foreground
             release.set()
             self._wait_refreshed()
@@ -1587,8 +2256,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         with self.assertRaises(FuseOSError):
             self.fs.getattr('/late.txt')
         with namespace.listing_lock:
-            at, attrs, unknown = namespace.entry_attrs['/']
-            namespace.entry_attrs['/'] = (at - 61.0, attrs, unknown)
+            listing = namespace.entry_attrs['/']
+            namespace.entry_attrs['/'] = listing._replace(started_at=listing.started_at - 61.0)
         self.assertEqual(self.fs.getattr('/late.txt')['st_size'], len("late"))
 
     def test_stale_listing_reached_through_unknown_name_refreshes(self):
@@ -1660,9 +2329,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self._make_stale()
         with namespace.listing_lock:
             at, snapshot = namespace.readdir_snapshot['/']
-            _, attrs, unknown = namespace.entry_attrs['/']
+            listing = namespace.entry_attrs['/']
             namespace.readdir_snapshot['/'] = (at - 200.0, snapshot)
-            namespace.entry_attrs['/'] = (at - 200.0, attrs, unknown)
+            namespace.entry_attrs['/'] = listing._replace(started_at=at - 200.0)
         (self.backend2_dir / "new.txt").write_text("n")
 
         self.assertIn("new.txt", set(self.fs.readdir('/', None)))

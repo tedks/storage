@@ -5,6 +5,7 @@ These tests mount an actual FUSE filesystem and verify sync behavior
 end-to-end.
 """
 
+import concurrent.futures
 import errno
 import json
 import sys
@@ -743,6 +744,117 @@ class TestSymlinkReplication(_MountedCase):
 
 class TestSymlinkReplicationThreaded(TestSymlinkReplication):
     fuse_threads = True
+
+
+class TestCreationDuringMemberOutage(_MountedCase):
+    START_SYNC = False
+
+    def test_file_and_directory_creation_keep_useful_negative_lookups(self):
+        self.assertTrue(os.path.ismount(self.mount_dir))
+        (self.backend1_dir / "existing.txt").write_text("healthy member")
+        offline = self.fs.backends["backend2"]
+        offline.set_available(False)
+        with patch.object(offline, "listdir_attrs", side_effect=ConnectionError("offline")):
+            self.assertEqual(set(os.listdir(self.mount_dir)), {"existing.txt"})
+            self.assertEqual((self.mount_dir / "existing.txt").read_text(), "healthy member")
+            with self.subTest("file after a partial listing"):
+                (self.mount_dir / "new.txt").write_text("locally writable")
+                self.assertEqual((self.cache_dir / "new.txt").read_text(), "locally writable")
+            with self.subTest("directory without a listing"):
+                self.fs.namespace.invalidate_dir_cache_entry("/")
+                (self.mount_dir / "new-dir").mkdir()
+                self.assertTrue((self.cache_dir / "new-dir").is_dir())
+            self.assertEqual(set(os.listdir(self.mount_dir)),
+                             {"existing.txt", "new.txt", "new-dir"})
+
+
+class TestCreationDuringMemberOutageThreaded(TestCreationDuringMemberOutage):
+    fuse_threads = True
+
+
+class TestProgressiveListing(_MountedCase):
+    START_SYNC = False
+    FS_KWARGS = {"progressive_listings": True}
+
+    def test_large_first_member_then_complete_union(self):
+        self.assertTrue(os.path.ismount(self.mount_dir))
+        early = {f"entry-{i:04d}" for i in range(1024)}
+        for name in early:
+            (self.backend2_dir / name).touch()
+        (self.backend1_dir / "late").write_bytes(b"unique")
+        release = threading.Event()
+        backend = self.fs.backends["backend1"]
+        original = backend.listdir_attrs
+
+        def slow(path):
+            if not release.wait(5):
+                raise AssertionError("foreground listing waited for the slow member")
+            return original(path)
+
+        with patch.object(backend, "listdir_attrs", side_effect=slow) as listing:
+            try:
+                self.assertEqual(set(os.listdir(self.mount_dir)), early)
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while "late" not in os.listdir(self.mount_dir) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(set(os.listdir(self.mount_dir)), early | {"late"})
+            self.assertEqual((self.mount_dir / "late").read_bytes(), b"unique")
+            self.assertEqual(listing.call_count, 1)
+
+
+class TestProgressiveListingThreaded(TestProgressiveListing):
+    fuse_threads = True
+
+
+class TestIndependentDirectoryReads(_MountedCase):
+    START_SYNC = False
+    fuse_threads = True
+
+    def _two_directories(self, progressive):
+        self.fs.namespace.progressive_listings = progressive
+        for backend in (self.backend1_dir, self.backend2_dir):
+            (backend / "slow").mkdir()
+            (backend / "quick").mkdir()
+        (self.backend1_dir / "slow" / "last").touch()
+        payload = b"a small file on just this member"
+        (self.backend1_dir / "quick" / "only").write_bytes(payload)
+        entered = threading.Event()
+        release = threading.Event()
+        stalled = self.fs.backends["backend1"]
+        original = stalled.listdir_attrs
+
+        def scan(path):
+            if path == "/slow":
+                entered.set()
+                release.wait(10)
+            return original(path)
+
+        with patch.object(stalled, "listdir_attrs", side_effect=scan), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=2) as clients:
+            slow = clients.submit(os.listdir, self.mount_dir / "slow")
+            try:
+                self.assertTrue(entered.wait(2), "first tab did not start its member request")
+
+                def browse_quick():
+                    while not release.is_set():
+                        if "only" in os.listdir(self.mount_dir / "quick"):
+                            return (self.mount_dir / "quick" / "only").read_bytes()
+                        time.sleep(.01)
+                    return None
+
+                quick = clients.submit(browse_quick)
+                self.assertEqual(quick.result(timeout=3), payload)
+            finally:
+                release.set()
+            slow.result(timeout=3)
+
+    def test_complete_listing_allows_other_directory_on_same_member(self):
+        self._two_directories(progressive=False)
+
+    def test_progressive_listing_allows_other_directory_on_same_member(self):
+        self._two_directories(progressive=True)
 
 
 class TestSyncSystemIntegrationThreaded(TestSyncSystemIntegration):
