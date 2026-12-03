@@ -2502,15 +2502,12 @@ class TestRefreshRound5(RevalidateTestBase):
         copies.assert_not_called()
         self.assertFalse((self.cache_dir / "f.txt").exists())
 
-    def test_cold_write_only_copy_timeout_keeps_eagain(self):
-        from storage.backends.ssh_pool import BulkCapacityTimeout
-
+    def test_cold_write_only_unbounded_copy_keeps_eagain(self):
         path = "/f.txt"
         self.rewrite_member("f.txt", b"secret", mtime=1_000_000_000).chmod(0o200)
-        with patch.object(self.member, "copy_to_local",
-                          side_effect=BulkCapacityTimeout("no capacity")) as copy:
+        with patch.object(self.member, "supports_bounded_copy", False), self.count_fetches() as copy:
             self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY)
-        copy.assert_called_once()
+        copy.assert_not_called()
         self.assertFalse((self.cache_dir / "f.txt").exists())
         self.assertEqual(self.partials(), [])
 

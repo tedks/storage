@@ -2855,12 +2855,19 @@ class StorageFS(Operations):
 
     def _persist_member_write_denial(self, cache_path: Path, witness: StaleWitness) -> None:
         """Under the member-check lock, retain a revocation if its xattr write fails."""
+        newly_denied = not witness.write_denied
         witness.write_denied = True
         local = os.lstat(cache_path)
         if (self._stale_witnesses.get(witness.key) is not witness
                 or (local.st_dev, local.st_ino) != witness.key):
             raise FuseOSError(errno.EAGAIN)
-        restrict_cached_member_write(cache_path, local)
+        try:
+            restrict_cached_member_write(cache_path, local)
+        except OSError as exc:
+            if newly_denied:
+                self.logger.warning("kept member write denial in memory for %s: %s",
+                                    cache_path, exc)
+            return
         witness.write_denied = False
         self._release_stale_witness(witness)
 
