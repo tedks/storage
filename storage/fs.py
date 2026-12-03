@@ -2064,6 +2064,9 @@ class StorageFS(Operations):
             with self._descriptor_guard(canonical_path) as is_open:
                 if not is_open:
                     try:
+                        # Getattr may have been using the prefix to answer a
+                        # name that the parent's saved listing still lacks.
+                        self._forget_cached_copy_attrs(canonical_path)
                         cache_path.unlink()
                     except FileNotFoundError:
                         pass  # gone already (an invalidation): fetch again all the same
