@@ -35,6 +35,7 @@ class StateManager:
     ACCESS_FLUSH_INTERVAL_SECONDS = 0.5
     ACCESS_FLUSH_BATCH_SIZE = 256
     WRITE_BATCH_SIZE = 1000
+    _MAX_DIRECTORY_OBSERVATION_INVALIDATIONS = 8192
 
     # Keyset paging over file_locations. The cursor is a row-value comparison on
     # the (virtual_path, backend_name) primary key so each page is an index range
@@ -184,6 +185,35 @@ class StateManager:
             CREATE INDEX IF NOT EXISTS idx_sync_status ON files(sync_status);
             CREATE INDEX IF NOT EXISTS idx_recomputable ON files(recomputable);
             CREATE INDEX IF NOT EXISTS idx_cached ON file_locations(is_cached);
+
+            CREATE TABLE IF NOT EXISTS directory_observations (
+                path BLOB PRIMARY KEY,
+                observation TEXT NOT NULL,
+                observed_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_directory_observed_at
+                ON directory_observations(observed_at);
+            CREATE TABLE IF NOT EXISTS directory_observation_invalidations (
+                parent BLOB NOT NULL,
+                child BLOB NOT NULL,
+                PRIMARY KEY (parent, child)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS directory_observation_invalidation_counts (
+                parent BLOB PRIMARY KEY,
+                count INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS count_directory_observation_invalidation
+                AFTER INSERT ON directory_observation_invalidations
+            BEGIN
+                INSERT INTO directory_observation_invalidation_counts VALUES (NEW.parent, 1)
+                ON CONFLICT (parent) DO UPDATE SET count = count + 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS delete_directory_observation_invalidations
+                AFTER DELETE ON directory_observations
+            BEGIN
+                DELETE FROM directory_observation_invalidations WHERE parent = OLD.path;
+                DELETE FROM directory_observation_invalidation_counts WHERE parent = OLD.path;
+            END;
 
             -- Member-side hashes for the conflict view, one per path and
             -- member, valid only while the member still reports the basis
@@ -1121,6 +1151,96 @@ class StateManager:
     def compute_checksum(file_path: Path) -> str:
         """Compute a fast non-cryptographic checksum of a file (XXH3-128)."""
         return fast_checksum_file(file_path)
+
+    def load_directory_observations(self, limit):
+        """Read saved observations and child invalidations from one SQLite snapshot."""
+        conn = self._checksum_conn
+        if conn is self.conn:  # no restart state in an in-memory index
+            return []
+        with self._checksum_db_lock, conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                """
+                SELECT path, observation FROM directory_observations
+                ORDER BY observed_at DESC, path DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            invalidated = {path: set() for path, _ in rows}
+            for parent, child in conn.execute(
+                """
+                SELECT delta.parent, delta.child FROM (
+                    SELECT path FROM directory_observations
+                    ORDER BY observed_at DESC, path DESC LIMIT ?
+                ) AS recent
+                JOIN directory_observation_invalidations AS delta ON delta.parent = recent.path
+                """,
+                (limit,),
+            ):
+                invalidated[parent].add(os.fsdecode(child))
+        return [(os.fsdecode(path), observation, invalidated[path])
+                for path, observation in reversed(rows)]
+
+    def store_directory_observation(self, path, observation, limit):
+        conn = self._checksum_conn
+        if conn is self.conn:
+            return
+        path = os.fsencode(path)
+        with self._checksum_db_lock, conn:
+            conn.execute(
+                "DELETE FROM directory_observations WHERE path = ?", (path,),
+            )
+            conn.execute(
+                "INSERT INTO directory_observations VALUES (?, ?, ?)",
+                (path, observation, time.time()),
+            )
+            conn.execute(
+                """DELETE FROM directory_observations WHERE path IN (
+                    SELECT path FROM directory_observations
+                    ORDER BY observed_at DESC, path DESC LIMIT -1 OFFSET ?
+                )""", (limit,),
+            )
+
+    def delete_directory_observations(self, paths=(), *, subtree=None, all_paths=False,
+                                      parent=None, names=()):
+        """Delete saved directory views and invalidate children of a surviving parent."""
+        conn = self._checksum_conn
+        if conn is self.conn:
+            return
+        with self._checksum_db_lock, conn:
+            if all_paths:
+                conn.execute("DELETE FROM directory_observations")
+                return
+            conn.executemany(
+                "DELETE FROM directory_observations WHERE path = ?",
+                ((os.fsencode(path),) for path in paths),
+            )
+            if subtree is not None:
+                prefix = os.fsencode(subtree.rstrip("/") + "/")
+                end = prefix[:-1] + b"0"
+                conn.execute(
+                    "DELETE FROM directory_observations WHERE path = ? OR (path >= ? AND path < ?)",
+                    (os.fsencode(subtree), prefix, end),
+                )
+            if parent is not None:
+                parent = os.fsencode(parent)
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO directory_observation_invalidations (parent, child)
+                    SELECT path, ? FROM directory_observations WHERE path = ?
+                    """,
+                    ((os.fsencode(name), parent) for name in names),
+                )
+                # If edits outrun the next scan, drop the saved view rather
+                # than forget which children must stay out of it.
+                conn.execute(
+                    """
+                    DELETE FROM directory_observations WHERE path = ? AND (
+                        SELECT count FROM directory_observation_invalidation_counts WHERE parent = ?
+                    ) > ?
+                    """,
+                    (parent, parent, self._MAX_DIRECTORY_OBSERVATION_INVALIDATIONS),
+                )
 
     def close(self):
         """Close database connection"""

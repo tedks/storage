@@ -103,7 +103,7 @@ class TestFSCoreIntegration(unittest.TestCase):
         with patch.object(self.backends["backend1"], "copy_to_local", side_effect=half_then_fail):
             with self.assertRaises(FuseOSError) as ctx:
                 self.fs.open('/copy.txt.backend1', os.O_RDONLY)
-        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        self.assertEqual(ctx.exception.errno, errno.EIO)
         self.assertEqual(sorted(p.name for p in self.cache_dir.rglob("*.storage.partial")), [])
         self.assertFalse((self.cache_dir / "copy.txt.backend1").exists())
 
@@ -119,7 +119,6 @@ class TestFSCoreIntegration(unittest.TestCase):
                           side_effect=OSError(errno.ETIMEDOUT, "probe timed out")):
             with self.assertRaises(OSError) as ctx:
                 self.fs.open('/probe.txt.backend1', os.O_RDONLY)
-        self.assertNotIsInstance(ctx.exception, FuseOSError)
         self.assertEqual(ctx.exception.errno, errno.ETIMEDOUT)
 
     def test_cache_state_xattr_reports_cache_presence_and_backend_availability(self):

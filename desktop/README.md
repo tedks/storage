@@ -1,11 +1,10 @@
 # Storage's Nautilus bridge
 
-On Linux, this bridge can deliver names added by a later member of an
-ongoing Storage directory listing to the ordinary native directory
-monitor of an opted-in Nautilus process. A client stays on the
-`file://` URI and uses normal Storage operations to resolve the new entry.
-The bridge targets one mount and the exact monitor that registered for
-the directory. It also lets the user request a server refresh of the
+On Linux, the bridge reconciles an opted-in Nautilus process's native
+directory monitor with the committed Storage view. It reports added,
+removed and changed children while Nautilus stays on the ordinary
+`file://` URI. Each subscription belongs to one directory and one mount
+generation. It also lets the user request a server refresh of the
 current folder.
 
 ## Refresh from the server
@@ -26,12 +25,12 @@ versions have been exercised with isolated Nautilus sessions.
 `readdir_ttl` controls ordinary listing freshness and `revalidate_after`
 controls ordinary checks of clean cached files on open. The gesture
 bypasses the listing window for the current folder and makes its
-immediate cached children eligible for the normal new-open revalidation.
-For example, if the server reports a different size or mtime for a clean
-cached file, the next open can fetch its updated bytes. Until then,
-Storage continues to report the attributes of the cached bytes. The scan
-leaves existing file contents and subdirectories alone and performs no
-checksum scan.
+immediate cached children eligible for new-open revalidation. A read-only
+open can serve the cached bytes while it starts a background check. If
+the member changed, Storage installs the new copy after the old buffered
+handles and mappings release. The view reports the attributes of the
+cached generation until then. The scan leaves file contents and
+subdirectories alone and performs no checksum scan.
 
 The scan keeps the last known names from a member that fails to answer.
 It publishes successful members' additions, removals and listing
@@ -66,19 +65,17 @@ the environment. It also removes its own `LD_PRELOAD` entries before
 Nautilus launches applications, preserving other entries in their
 original order. Scope the variables to the dedicated launch command.
 
-The mount and virtual directory paths each support up to 768 native
-bytes. The UID-checked socket uses a mount generation and a bounded
-journal of up to 128 additions. A monitor polls at roughly 500 ms
-intervals, with at most one query outstanding and a maximum of 16
-monitors in the process. Linux path checks require `openat2` and
-`statx` mount IDs and exclude symlinks and nested mounts.
+The mount and virtual directory paths each support up to 768 native bytes.
+The UID-checked socket reports snapshot revisions, and the bridge compares
+a new committed view with the last one it received. Skipped revisions
+coalesce into the latest view. Under temporary socket failure the monitor
+keeps its last view and continues polling. A new mount generation requires
+a new monitor. Linux path checks require `openat2` and `statx` mount IDs
+and exclude symlinks and nested mounts.
 
-A delivery gap, invalidated or superseding snapshot, socket failure, or
-mount identity change stops the affected subscription and logs a
-warning. One later member adding more than 128 names can cause a gap.
-Nautilus keeps the rows already on screen. Use Reload to enumerate the
-current view, or navigate away and reopen it to attach a new monitor.
-The monitor covers additions by late members in the same progressive
-scan. Use the explicit gesture for changes after a completed scan. The
-worker checks the mount identity before handing off an event. A remount
-that races the handoff is outside this qualification.
+The bridge polls about every 500 ms with one request per monitor and up to
+16 monitors per process. Reconciliation accepts up to 8,192 entries
+per directory. Above that limit the subscription reports degraded
+delivery and can recover when the directory comes back within the bound.
+Metadata changes in a directory snapshot do not fetch replacement file
+bytes. A cached file's published size follows the local generation.

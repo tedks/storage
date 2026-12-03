@@ -1,10 +1,12 @@
 """Nautilus accessibility acceptance test. All GUI processes use a private bus."""
 
 import argparse
+import ctypes
 import os
 import secrets
 import select
 import shlex
+import signal
 import shutil
 import struct
 import subprocess
@@ -88,6 +90,51 @@ def start_case(root, args, enabled, *, session_script=__file__, session_timeout=
             os.close(write_fd)
 
 
+class XKeyboard:
+    """Drive deliberate chords inside the test's private Xvfb server."""
+
+    def __init__(self):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.xtest = ctypes.CDLL("libXtst.so.6")
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.display = self.x11.XOpenDisplay(None)
+        assert self.display, "private X display did not open"
+
+    def focus(self, title):
+        tree = subprocess.check_output(["/usr/bin/xwininfo", "-root", "-tree"], text=True)
+        target = next(int(line.strip().split()[0], 16) for line in tree.splitlines()
+                      if f'"{title}"' in line)
+        self.x11.XRaiseWindow(self.display, target)
+        self.x11.XSetInputFocus(self.display, target, 2, 0)
+        self.x11.XSync(self.display, 0)
+
+    def press(self, keys):
+        for symbol, down in keys:
+            code = self.x11.XKeysymToKeycode(self.display, symbol)
+            assert self.xtest.XTestFakeKeyEvent(self.display, code, down, 0)
+        self.x11.XSync(self.display, 0)
+        time.sleep(0.14)
+
+    def ctrl(self, key):
+        control = 0xFFE3
+        target = ord(key)
+        self.press(((control, 1), (target, 1), (target, 0), (control, 0)))
+
+    def f5(self):
+        f5 = 0xFFC2
+        self.press(((f5, 1), (f5, 0)))
+
+    def close(self):
+        self.x11.XCloseDisplay(self.display)
+
+
 def child_launches(root, quiet, nix_bash, caller_preload):
     # Two distinct preload objects, one sharing the bridge's basename.
     callers = [root / "caller-preload.so", root / "libstorage-nautilus.so"]
@@ -136,6 +183,62 @@ def child_launches(root, quiet, nix_bash, caller_preload):
     return callers, cases
 
 
+def verify_child_launches(Atspi, view, row, callers, cases, preload):
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def has_state(name, state):
+        item = row(name, view)
+        while item is not None and item != view:
+            if item.get_state_set().contains(state):
+                return True
+            item = item.get_parent()
+        return False
+
+    keyboard = XKeyboard()
+    try:
+        for target, interpreter, payload, result in cases:
+            until(lambda: row(target.name, view), f"{target.name} did not render")
+            # Select the file in the private Nautilus view, then use its
+            # native Open action via Return on the private X display.
+            bus.call_sync(
+                "org.gnome.Nautilus", "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1", "ShowItems",
+                GLib.Variant("(ass)", ([target.as_uri()], "")), None,
+                Gio.DBusCallFlags.NO_AUTO_START, 2000, None,
+            )
+            def selected():
+                return has_state(target.name, Atspi.StateType.SELECTED)
+
+            until(selected, f"Nautilus did not select {target.name}")
+            keyboard.focus(target.parent.name)
+            if not has_state(target.name, Atspi.StateType.FOCUSED):
+                # An existing window can keep GTK focus on the scroll pane.
+                # Click the selected name cell once to focus the actual list item.
+                item = row(target.name, view)
+                if item.get_role() == Atspi.Role.TABLE_ROW:
+                    item = item.get_child_at_index(0)
+                bounds = item.get_extents(Atspi.CoordType.WINDOW)
+                assert bounds.width > 0 and bounds.height > 0, f"{target.name} is offscreen"
+                assert Atspi.generate_mouse_event(bounds.x + bounds.width // 2,
+                                                  bounds.y + bounds.height // 2, "b1c")
+                until(selected, f"{target.name} lost selection after focusing the list")
+            keyboard.press(((0xFF0D, 1), (0xFF0D, 0)))
+
+            def receipt():
+                value = result.read_text().splitlines() if result.exists() else []
+                return value if value[-1:] == ["done"] else None
+
+            actual = until(receipt, f"Nautilus did not launch {target.name}", timeout=6)
+            loaded = list(map(str, callers))
+            assert actual == [interpreter, str(target), payload, preload,
+                              "", *loaded, "done"], actual
+            print(f"Nautilus launched {target.name} with only the caller preloads", flush=True)
+    finally:
+        keyboard.close()
+
+
 def observe(root, library, nix_bash, caller_preload):
     import gi
     gi.require_version("Atspi", "2.0")
@@ -144,7 +247,9 @@ def observe(root, library, nix_bash, caller_preload):
     quiet = root / "elsewhere"
     quiet.mkdir()
     (quiet / "quiet-window.txt").touch()
-    env = dict(os.environ)
+    env = dict(os.environ, GSETTINGS_BACKEND="keyfile")
+    subprocess.run(["/usr/bin/gsettings", "set", "org.gnome.nautilus.preferences",
+                    "default-folder-viewer", "list-view"], env=env, check=True)
     if nix_bash:
         callers, cases = child_launches(root, quiet, nix_bash, caller_preload)
         env["LD_PRELOAD"] = " : ".join(map(str, callers))
@@ -163,6 +268,7 @@ def observe(root, library, nix_bash, caller_preload):
         command = str(wrapper)
     with child([command, "--new-window", (root / "mount").as_uri()],
                env=env) as process:
+        Atspi.init()
         desktop = Atspi.get_desktop(0)
 
         def application():
@@ -204,29 +310,30 @@ def observe(root, library, nix_bash, caller_preload):
         other = until(quiet_frame, "unrelated window did not render while the member was held")
         assert not row("first-visible.txt", other), "original row leaked into the unrelated view"
         if nix_bash:
-            for target, interpreter, payload, result in cases:
-                item = until(lambda: row(target.name, other), f"{target.name} did not render")
-                # Xvfb has no window manager. GTK4 reports positions within the window.
-                bounds = item.get_extents(Atspi.CoordType.WINDOW)
-                assert bounds.width > 0 and bounds.height > 0, f"{target.name} is offscreen"
-                assert Atspi.generate_mouse_event(bounds.x + bounds.width // 2,
-                                                  bounds.y + bounds.height // 2, "b1d")
-
-                def receipt():
-                    value = result.read_text().splitlines() if result.exists() else []
-                    return value if value[-1:] == ["done"] else None
-
-                actual = until(receipt, f"Nautilus did not launch {target.name}", timeout=6)
-                loaded = list(map(str, callers))
-                assert actual == [interpreter, str(target), payload, env["LD_PRELOAD"],
-                                  "", *loaded, "done"], actual
-                print(f"Nautilus launched {target.name} with only the caller preloads", flush=True)
+            verify_child_launches(Atspi, other, row, callers, cases, env["LD_PRELOAD"])
         (root / "release").touch()
         # A second client can read the committed union. It sends no actions to the GUI.
         until(lambda: "late-visible.txt" in os.listdir(root / "mount"), "late union did not publish")
         if library:
             until(lambda: row("late-visible.txt"), "late addition did not appear in this window")
             assert row("first-visible.txt"), "first row disappeared"
+            # Let two published revisions pass while this exact private
+            # Nautilus cannot poll its control socket.
+            process.send_signal(signal.SIGSTOP)
+            try:
+                (root / "first/first-visible.txt").unlink()
+                until(lambda: "first-visible.txt" not in os.listdir(root / "mount"),
+                      "member removal never published")
+                (root / "second/000-resync-added.txt").write_bytes(b"new generation")
+                for index in range(130):
+                    (root / "second" / f".gap-{index:03}").touch()
+                until(lambda: "000-resync-added.txt" in os.listdir(root / "mount"),
+                      "oversized revision never published")
+            finally:
+                process.send_signal(signal.SIGCONT)
+            until(lambda: row("000-resync-added.txt") and not row("first-visible.txt"),
+                  "the open window did not reconcile an oversized change")
+            assert not row("000-resync-added.txt", other), "refresh leaked into another view"
         else:
             end = time.monotonic() + 3
             while time.monotonic() < end:

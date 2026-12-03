@@ -1,61 +1,41 @@
 """Exercise actual Nautilus Reload keystrokes on a disposable Storage mount."""
 
 import argparse
-import ctypes
+import json
 import os
 import shutil
+import socket
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from visible_rows import child, start_case, until
+from visible_rows import XKeyboard, child, child_launches, start_case, until, verify_child_launches
 
 
-class XKeyboard:
-    """Drive deliberate chords inside the test's private Xvfb server."""
+class RefreshControlProbe(socketserver.StreamRequestHandler):
+    """Forward monitor polls until the test isolates the completion reload."""
 
-    def __init__(self):
-        self.x11 = ctypes.CDLL("libX11.so.6")
-        self.xtest = ctypes.CDLL("libXtst.so.6")
-        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        self.x11.XOpenDisplay.restype = ctypes.c_void_p
-        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        self.x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-        self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-        self.display = self.x11.XOpenDisplay(None)
-        assert self.display, "private X display did not open"
-
-    def focus(self, title):
-        tree = subprocess.check_output(["/usr/bin/xwininfo", "-root", "-tree"], text=True)
-        target = next(int(line.strip().split()[0], 16) for line in tree.splitlines()
-                      if f'"{title}"' in line)
-        self.x11.XSetInputFocus(self.display, target, 2, 0)
-        self.x11.XSync(self.display, 0)
-
-    def press(self, keys):
-        for symbol, down in keys:
-            code = self.x11.XKeysymToKeycode(self.display, symbol)
-            assert self.xtest.XTestFakeKeyEvent(self.display, code, down, 0)
-        self.x11.XSync(self.display, 0)
-        time.sleep(0.14)
-
-    def ctrl(self, key):
-        control = 0xFFE3
-        target = ord(key)
-        self.press(((control, 1), (target, 1), (target, 0), (control, 0)))
-
-    def f5(self):
-        f5 = 0xFFC2
-        self.press(((f5, 1), (f5, 0)))
-
-    def close(self):
-        self.x11.XCloseDisplay(self.display)
+    def handle(self):
+        self.request.settimeout(2)
+        request = self.rfile.readline(4096)
+        if not request:
+            return
+        root = Path(self.server.server_address).parent
+        if json.loads(request).get("command") != "desktop.refresh.v1" and (root / "hold-refresh").exists():
+            return
+        endpoint = root / "cache/.storage.control.sock"
+        with socket.socket(socket.AF_UNIX) as upstream:
+            upstream.settimeout(2)
+            upstream.connect(str(endpoint))
+            upstream.sendall(request)
+            with upstream.makefile("rb") as replies:
+                self.wfile.write(replies.readline(4096))
 
 
-def observe(root, library):
+def observe(root, library, nix_bash, caller_preload):
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, Gio, GLib
@@ -65,25 +45,37 @@ def observe(root, library):
     first = root / "first/refresh-folder"
     warm = here / "warm-row.txt"
     same_size = here / "mtime-row.txt"
-    assert warm.read_bytes() == b"old bytes"
+    before, after = b"old bytes", b"new longer member bytes"
+    assert warm.read_bytes() == before
     assert same_size.read_bytes() == b"mtime old"
     until(lambda: "retained-row.txt" in os.listdir(here), "initial union is incomplete")
     env = dict(os.environ, GSETTINGS_BACKEND="keyfile")
     subprocess.run(["/usr/bin/gsettings", "set", "org.gnome.nautilus.preferences",
                     "default-folder-viewer", "list-view"], env=env, check=True)
-    env.update(LD_PRELOAD=library, STORAGE_NAUTILUS_MOUNT=str(root / "mount"),
-               STORAGE_NAUTILUS_SOCKET=str(root / "cache/.storage.control.sock"))
+    preload = library
+    if nix_bash:
+        payloads = root / "child-payloads"
+        payloads.mkdir()
+        callers, cases = child_launches(root, payloads, nix_bash, caller_preload)
+        caller_list = " : ".join(map(str, callers))
+        preload = f"{library}:{caller_list}"
+    env.update(LD_PRELOAD=preload, STORAGE_NAUTILUS_MOUNT=str(root / "mount"),
+               STORAGE_NAUTILUS_SOCKET=str(root / "refresh.sock"))
 
-    def labels(frame):
+    def named_nodes(frame):
         GLib.MainContext.default().iteration(False)
-        names = set()
         todo = [frame]
         while todo:
             node = todo.pop()
             if node:
-                names.update((node.get_name() or "").splitlines())
+                yield node, (node.get_name() or "").splitlines()
                 todo.extend(node.get_child_at_index(i) for i in range(node.get_child_count()))
-        return names
+
+    def labels(frame):
+        return {name for _, names in named_nodes(frame) for name in names}
+
+    def row(name, frame):
+        return next((node for node, names in named_nodes(frame) if name in names), None)
 
     def listings(directory):
         return sum(line.endswith(f" /{directory}")
@@ -95,7 +87,11 @@ def observe(root, library):
             assert listings("refresh-folder") == expected, message
             time.sleep(0.05)
 
-    with child(["/usr/bin/nautilus", "--new-window", here.as_uri()], env=env) as process:
+    with (
+        child(["/usr/bin/nautilus", "--new-window", here.as_uri()], env=env) as process,
+        warm.open("rb", buffering=0) as held,
+    ):
+        assert held.read() == before
         Atspi.init()
         desktop = Atspi.get_desktop(0)
 
@@ -137,16 +133,21 @@ def observe(root, library):
         (first / "removed-row.txt").unlink()
         (first / "size-row.txt").write_bytes(b"x" * 53)
         (first / "added-row.txt").touch()
-        (first / "warm-row.txt").write_bytes(b"new longer member bytes")
+        (first / "warm-row.txt").write_bytes(after)
         member_mtime = first / "mtime-row.txt"
         old_mtime = member_mtime.stat().st_mtime
         member_mtime.write_bytes(b"mtime new")
         os.utime(member_mtime, (old_mtime + 5, old_mtime + 5))
         (root / "second/other-folder/unrelated-new.txt").touch()
+        if nix_bash:
+            for target, _, _, _ in cases:
+                target.rename(first / target.name)
+            cases = [(here / target.name, interpreter, payload, result)
+                     for target, interpreter, payload, result in cases]
 
         for _ in range(4):
             assert "added-row.txt" not in os.listdir(here)
-        assert warm.read_bytes() == b"old bytes"
+        assert warm.read_bytes() == before
         assert same_size.read_bytes() == b"mtime old"
         keyboard = XKeyboard()
         try:
@@ -169,13 +170,21 @@ def observe(root, library):
             keyboard.ctrl("r")
             keyboard.ctrl("r")
             observe_no_scan(2, "the initial tab retained pre-switch gestures")
+            (root / "hold-refresh").touch()
             keyboard.ctrl("r")
             until(lambda: listings("refresh-folder") == 4, "third Reload did not trigger one member scan each")
+            observe_no_scan(4, "the third Reload started extra member work")
+            assert "added-row.txt" not in labels(frame), "the view changed before scan completion"
+            assert "removed-row.txt" in labels(frame), "the ordinary Reload lost an existing row"
+            (root / "release-refresh").touch()
             until(lambda: {"added-row.txt", "53 bytes"} <= labels(frame)
                   and "removed-row.txt" not in labels(frame),
-                  "current window did not show the addition, removal and changed size")
-            assert warm.read_bytes() == b"new longer member bytes"
-            assert same_size.read_bytes() == b"mtime new"
+                  "completed refresh did not replay Reload in the current view")
+            assert warm.read_bytes() == before
+            assert os.pread(held.fileno(), len(after), 0) == before
+            held.close()
+            until(lambda: warm.read_bytes() == after, "next opens never saw replacement bytes after close")
+            until(lambda: same_size.read_bytes() == b"mtime new", "same-size replacement never published")
             assert "unrelated-new.txt" not in labels(other)
             assert listings("other-folder") == 2
             keyboard.ctrl("r")
@@ -197,12 +206,18 @@ def observe(root, library):
             until(lambda: listings("refresh-folder") == 6, "three F5 presses did not reach both members")
             until(lambda: {"partial-row.txt", "retained-row.txt"} <= labels(frame),
                   "partial refresh did not display the healthy update and the retained row")
+            if nix_bash:
+                # ShowItems selects in an existing view. Keep a single
+                # candidate for this location after testing the second tab.
+                keyboard.ctrl("w")
+                until(lambda: same_directory_tabs() == 1, "Ctrl+W did not close the duplicate tab")
+                verify_child_launches(Atspi, frame, row, callers, cases, caller_list)
         finally:
             keyboard.close()
 
         print("Three Ctrl+R gestures refreshed one tab and two members exactly once. "
-              "The same view showed an addition, removal and new size. "
-              "New opens returned updated warm bytes after size and mtime-only changes. "
+              "Completion reloaded the same view with monitor delivery disabled. "
+              "The held reader kept its bytes, and new opens after release saw both replacements. "
               "Other tabs and completion did not count. Three F5 gestures in a new tab "
               "published a partial result and retained the offline member's row.",
               flush=True)
@@ -214,23 +229,36 @@ def main():
     parser.add_argument("--library", required=True)
     parser.add_argument("--fixture")
     parser.add_argument("--xvfb", default=shutil.which("Xvfb"))
+    parser.add_argument("--nix-bash")
+    parser.add_argument("--caller-preload", type=Path, default=Path(__file__).with_name("caller-preload.so"))
     args = parser.parse_args()
-    args.nix_bash = None  # The shared Xvfb harness also supports child-launch tests.
     if args.session:
-        observe(args.session, args.library)
+        observe(args.session, args.library, args.nix_bash, args.caller_preload)
         return
     if not args.fixture or not args.xvfb:
         parser.error("supply --fixture and --xvfb")
+    if args.nix_bash:
+        args.caller_preload = str(args.caller_preload.resolve(strict=True))
+        if not args.nix_bash.startswith("/nix/store/") or not os.access(args.nix_bash, os.X_OK):
+            parser.error("--nix-bash needs an absolute executable in /nix/store")
     args.library = str(Path(args.library).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="storage-refresh-ui-") as directory:
         root = Path(directory)
         mount = root / "mount"
-        with child([args.fixture, str(root), "--refresh"]):
+        with (
+            child([args.fixture, str(root), "--refresh"]),
+            socketserver.UnixStreamServer(str(root / "refresh.sock"), RefreshControlProbe) as control,
+        ):
+            thread = threading.Thread(target=control.serve_forever)
+            thread.start()
             try:
                 until(lambda: os.path.ismount(mount) and (root / "cache/.storage.control.sock").exists(),
                       "scratch mount and control socket did not start")
                 start_case(root, args, True, session_script=__file__, session_timeout=80)
             finally:
+                (root / "release-refresh").touch()
+                control.shutdown()
+                thread.join()
                 if os.path.ismount(mount):
                     subprocess.run(["/usr/bin/fusermount", "-u", str(mount)], timeout=10, check=True)
         assert not os.path.ismount(mount)

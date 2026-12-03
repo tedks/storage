@@ -25,6 +25,7 @@ sh_test(
     env_inherit = ["FUSE_LIBRARY_PATH"],
     srcs = ["refresh_rows.sh"],
     data = [
+        ":caller_preload",
         ":held_mount",
         "refresh_rows.py",
         "visible_rows.py",

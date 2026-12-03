@@ -37,7 +37,7 @@ def main():
     mount_storage(
         str(root / "mount"), root / "cache", root / "index", members,
         16 << 20, foreground=True, fuse_threads=True, allow_other=False,
-        progressive_listings=True, streaming_reads=True, negative_timeout=0,
+        progressive_listings=True, streaming_reads=True, negative_timeout=0, readdir_ttl=0.35,
     )
 
 
@@ -46,6 +46,12 @@ def mount_refresh_fixture(root):
         def listdir_attrs(self, path):
             with (root / "listings").open("a") as trace:
                 trace.write(f"{self.name} {path}\n")
+            if path == "/refresh-folder" and (root / "hold-refresh").exists():
+                deadline = time.monotonic() + 15
+                while not (root / "release-refresh").exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("UI did not release the explicit scan")
+                    time.sleep(0.05)
             if (root / f"fail-{self.name}").exists():
                 raise TimeoutError("synthetic member failure")
             return super().listdir_attrs(path)

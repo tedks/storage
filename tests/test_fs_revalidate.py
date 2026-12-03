@@ -8,6 +8,9 @@ checks instead of sleeping.
 """
 
 import dataclasses
+import errno
+import concurrent.futures
+import threading
 import logging
 import stat
 import os
@@ -194,6 +197,8 @@ class TestLocalRsyncSyncSettlement(unittest.TestCase):
 class RevalidateTestBase(unittest.TestCase):
     revalidate_after = 60.0
     backend_class = LocalBackend
+    read_open_flags = os.O_RDONLY
+    desktop_refresh = False
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp())
@@ -214,6 +219,7 @@ class RevalidateTestBase(unittest.TestCase):
             num_sync_workers=1,
             start_sync=start_sync,
             revalidate_after=self.revalidate_after,
+            desktop_mountpoint=self.temp_dir / "mount" if self.desktop_refresh else None,
         )
 
     def tearDown(self):
@@ -222,8 +228,8 @@ class RevalidateTestBase(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     # helpers ----------------------------------------------------------
-    def read_through(self, path, flags=os.O_RDONLY):
-        fd = self.fs.open(path, flags)
+    def read_through(self, path, flags=None):
+        fd = self.fs.open(path, self.read_open_flags if flags is None else flags)
         try:
             return self.fs.read(path, 1 << 20, 0, fd)
         finally:
@@ -260,6 +266,325 @@ class RevalidateTestBase(unittest.TestCase):
         self.fs = self._make_fs(start_sync=start_sync)
         self.assertEqual({}, self.fs._member_checks)
 
+
+class TestCacheFirstReadOnly(RevalidateTestBase):
+    desktop_refresh = True
+
+    def tearDown(self):
+        self.fs.destroy("/")
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def wait_validation(self, path):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.fs._member_checks_lock:
+                if path not in self.fs._pending_validations:
+                    return
+            time.sleep(0.01)
+        self.fail("validation never completed")
+
+    def test_open_after_refresh_retries_an_older_in_flight_validation(self):
+        path = "/f.txt"
+        old, new = b"first generation", b"later generation is longer"
+        self.rewrite_member("f.txt", old, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), old)
+        self.age_checks()
+        entered, release = threading.Event(), threading.Event()
+        stat_member = self.member.stat
+        copy_to_local = self.member.copy_to_local
+        copied_at = []
+
+        def hold_old_stat(requested):
+            observation = stat_member(requested)
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release the old stat")
+            return observation
+
+        def record_copy(source, staged):
+            copied_at.append(time.monotonic())
+            return copy_to_local(source, staged)
+
+        namespace = self.fs.namespace
+        scope = {"mount_hex": os.fsencode(self.temp_dir / "mount").hex(),
+                 "directory_hex": os.fsencode("/").hex()}
+        cached = self.cache_dir / "f.txt"
+        with patch.object(self.member, "stat", side_effect=hold_old_stat), \
+             patch.object(self.member, "copy_to_local", side_effect=record_copy):
+            try:
+                self.assertEqual(self.read_through(path), old)
+                self.assertTrue(entered.wait(5), "ordinary validation did not reach the member")
+                reader = self.fs.open(path, os.O_RDONLY)
+                try:
+                    self.rewrite_member("f.txt", new, mtime=1_700_000_100)
+                    request = namespace.refresh_desktop_directory(
+                        {**scope, "since_us": time.monotonic_ns() // 1000},
+                    )
+                    self.assertEqual("queued", request["status"])
+                    deadline = time.monotonic() + 5
+                    status = "queued"
+                    while status == "queued" and time.monotonic() < deadline:
+                        receipt = namespace.refresh_desktop_directory({**scope, "id": request["id"]})
+                        status = receipt["status"]
+                        if status == "queued":
+                            time.sleep(0.01)
+                    self.assertEqual("ok", status)
+
+                    # The post-publication open serves local bytes even while
+                    # the old stat is blocked. It also owes newer validation.
+                    with concurrent.futures.ThreadPoolExecutor() as pool:
+                        opener = pool.submit(self.read_through, path)
+                        try:
+                            self.assertEqual(opener.result(timeout=1), old)
+                        finally:
+                            release.set()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        with self.fs._member_checks_lock:
+                            if path in self.fs._deferred_validations:
+                                break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("validation did not defer to the open generation")
+                    self.assertEqual(self.fs.read(path, 1024, 0, reader), old)
+                    self.assertEqual(cached.read_bytes(), old)
+                finally:
+                    self.fs.release(path, reader)
+
+                deadline = time.monotonic() + 5
+                while cached.read_bytes() != new and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.wait_validation(path)
+                self.assertEqual(self.read_through(path), new)
+                self.assertEqual(len(copied_at), 1)
+                checked_at = self.fs._member_checks[path].verified_at
+                self.assertGreaterEqual(checked_at, namespace.last_explicit_refresh("/").published_at)
+                self.assertLessEqual(checked_at, copied_at[0])
+            finally:
+                release.set()
+
+    def test_restart_and_overlapping_hits_preserve_reader_generations(self):
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"first version", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"first version")
+        self.restart()
+        self.fs._experimental_reader_direct_io = True
+        self.rewrite_member("f.txt", b"second version is longer", mtime=1_700_000_100)
+        self.rewrite_member("other.txt", b"unrelated")
+        real_stat = self.member.stat
+        started, unblock = threading.Event(), threading.Event()
+
+        def stat_member(requested):
+            if requested == path:
+                started.set()
+                if not unblock.wait(10):
+                    raise TimeoutError("member stayed blocked")
+            return real_stat(requested)
+
+        self.assertEqual(self.read_through("/other.txt"), b"unrelated")
+        self.age_checks()
+        with patch.object(self.member, "stat", side_effect=stat_member):
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                first = pool.submit(self.fs.open, path, os.O_RDONLY)
+                try:
+                    self.assertTrue(started.wait(5))
+                    reader = first.result(timeout=1)
+                    overlaps = [pool.submit(self.read_through, path) for _ in range(6)]
+                    other = pool.submit(self.read_through, "/other.txt")
+                    self.assertEqual(other.result(timeout=1), b"unrelated")
+                    self.wait_validation("/other.txt")
+                    for overlap in overlaps:
+                        self.assertEqual(overlap.result(timeout=1), b"first version")
+                    with self.fs._member_checks_lock:
+                        self.assertEqual(set(self.fs._pending_validations), {path})
+                finally:
+                    unblock.set()
+            try:
+                self.wait_validation(path)
+                self.assertEqual(self.read_through(path), b"second version is longer")
+                self.assertEqual(self.fs.read(path, 100, 0, reader), b"first version")
+            finally:
+                self.fs.release(path, reader)
+
+    def test_failed_copy_keeps_old_bytes_and_local_write_wins_a_later_copy(self):
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"cached", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"cached")
+        self.rewrite_member("f.txt", b"remote replacement")
+        self.age_checks()
+        with patch.object(self.member, "copy_to_local", side_effect=ConnectionError("test outage")):
+            self.assertEqual(self.read_through(path), b"cached")
+            self.wait_validation(path)
+            self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"cached")
+
+        copying, release = threading.Event(), threading.Event()
+        original = self.member.copy_to_local
+
+        def blocked_copy(source, staged):
+            original(source, staged)
+            copying.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release download")
+
+        with patch.object(self.member, "copy_to_local", side_effect=blocked_copy):
+            self.assertEqual(self.read_through(path), b"cached")
+            try:
+                self.assertTrue(copying.wait(5))
+                writer = self.fs.open(path, os.O_WRONLY | os.O_TRUNC)
+                try:
+                    self.fs.write(path, b"local data", 0, writer)
+                    release.set()
+                    self.wait_validation(path)
+                    self.assertEqual(self.read_through(path), b"local data")
+                    self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"local data")
+                finally:
+                    self.fs.release(path, writer)
+            finally:
+                release.set()
+
+
+    def test_trusted_removal_keeps_bytes_until_every_member_can_answer(self):
+        path = "/gone.txt"
+        remote = self.rewrite_member("gone.txt", b"keep during outage")
+        self.assertEqual(self.read_through(path), b"keep during outage")
+        other_dir = self.temp_dir / "other"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends["other"] = other
+        other.set_available(False)
+        remote.unlink()
+
+        self.fs._on_remote_change(path)
+        self.wait_validation(path)
+        self.assertEqual((self.cache_dir / "gone.txt").read_bytes(), b"keep during outage")
+
+        other.set_available(True)
+        reader = self.fs.open(path, os.O_RDONLY)
+        try:
+            self.fs._on_remote_change(path)
+            self.wait_validation(path)
+            self.assertEqual(self.fs.read(path, 1024, 0, reader), b"keep during outage")
+        finally:
+            self.fs.release(path, reader)
+        deadline = time.monotonic() + 5
+        while (self.cache_dir / "gone.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse((self.cache_dir / "gone.txt").exists())
+
+    def test_deferred_removal_does_not_fetch_a_recreated_file(self):
+        self._check_deferred_removal(demand_at=None)
+
+    def test_content_demand_upgrades_removal_only_work(self):
+        for phase in ("pending", "deferred"):
+            with self.subTest(phase=phase):
+                self._check_deferred_removal(demand_at=phase)
+
+    def _check_deferred_removal(self, *, demand_at):
+        name = f"{demand_at or 'no-demand'}.txt"
+        path = f"/{name}"
+        old, new = b"held generation", b"recreated member file"
+        remote = self.rewrite_member(name, old)
+        reader = self.fs.open(path, os.O_RDONLY)
+        checking_absence, release = threading.Event(), threading.Event()
+        real_lstat = self.member.lstat
+
+        def hold_absence_check(requested):
+            checking_absence.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release the absence check")
+            return real_lstat(requested)
+
+        with self.count_fetches() as copies, \
+             patch.object(self.member, "lstat", side_effect=hold_absence_check):
+            try:
+                remote.unlink()
+                self.fs._on_remote_change(path)
+                self.assertTrue(checking_absence.wait(5))
+                if demand_at == "pending":
+                    self.assertEqual(self.read_through(path), old)
+                release.set()
+                self.wait_validation(path)
+                self.assertIn(path, self.fs._deferred_validations)
+                if demand_at == "deferred":
+                    self.assertEqual(self.read_through(path), old)
+                remote.write_bytes(new)
+                self.assertEqual(self.fs.read(path, 1024, 0, reader), old)
+            finally:
+                release.set()
+                self.fs.release(path, reader)
+            self.wait_validation(path)
+            cached = (self.cache_dir / name).read_bytes()
+            if demand_at is None:
+                self.assertEqual(cached, old)
+                copies.assert_not_called()
+            else:
+                self.assertEqual(cached, new)
+                copies.assert_called_once()
+
+    def test_open_racing_a_staged_copy_keeps_it_unpublished_until_release(self):
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"old bytes", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"old bytes")
+        self.rewrite_member("f.txt", b"replacement bytes")
+        self.age_checks()
+        staged, unblock = threading.Event(), threading.Event()
+        original = self.member.copy_to_local
+
+        def held_copy(source, destination):
+            original(source, destination)
+            staged.set()
+            if not unblock.wait(10):
+                raise TimeoutError("test did not release copy")
+
+        with patch.object(self.member, "copy_to_local", side_effect=held_copy):
+            self.assertEqual(self.read_through(path), b"old bytes")
+            try:
+                self.assertTrue(staged.wait(5))
+                reader = self.fs.open(path, os.O_RDONLY)
+                try:
+                    unblock.set()
+                    self.wait_validation(path)
+                    self.assertIn(path, self.fs._deferred_validations)
+                    self.assertEqual(self.fs.read(path, 100, 0, reader), b"old bytes")
+                    self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"old bytes")
+                finally:
+                    self.fs.release(path, reader)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if (self.cache_dir / "f.txt").read_bytes() == b"replacement bytes":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(self.read_through(path), b"replacement bytes")
+            finally:
+                unblock.set()
+
+    def test_rename_supersedes_pending_copy_without_reviving_the_old_path(self):
+        old, new = "/before.txt", "/after.txt"
+        self.rewrite_member("before.txt", b"cached version", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(old), b"cached version")
+        self.rewrite_member("before.txt", b"new remote generation")
+        self.age_checks()
+        staged, unblock = threading.Event(), threading.Event()
+        original = self.member.copy_to_local
+
+        def held_copy(source, destination):
+            original(source, destination)
+            staged.set()
+            if not unblock.wait(10):
+                raise TimeoutError("test did not release copy")
+
+        with patch.object(self.member, "copy_to_local", side_effect=held_copy):
+            self.assertEqual(self.read_through(old), b"cached version")
+            try:
+                self.assertTrue(staged.wait(5))
+                self.fs.rename(old, new)
+            finally:
+                unblock.set()
+            self.wait_validation(old)
+        self.assertFalse((self.cache_dir / "before.txt").exists())
+        self.assertEqual((self.cache_dir / "after.txt").read_bytes(), b"cached version")
+        self.assertIsNone(self.fs.state_manager.get_file_metadata(old))
 
 class TestMemberAttributes(RevalidateTestBase):
     backend_class = NoMtimeBackend
@@ -442,6 +767,8 @@ class TestMemberAttributes(RevalidateTestBase):
 
 
 class TestRevalidateOnOpen(RevalidateTestBase):
+    read_open_flags = os.O_RDWR
+
     def setUp(self):
         super().setUp()
         self.member_file = self.rewrite_member("f.txt", b"original", mtime=1_700_000_000)
@@ -578,7 +905,7 @@ class TestRevalidateOnOpen(RevalidateTestBase):
 
         self.age_checks()
         with patch.object(self.member, "stat", side_effect=stat):
-            fd = self.fs("open", "/f.txt", os.O_RDONLY)
+            fd = self.fs("open", "/f.txt", os.O_RDWR)
             self.fs("release", "/f.txt", fd)
         self.assertEqual([True], seen)
 
@@ -632,7 +959,8 @@ class TestRevalidateOnOpen(RevalidateTestBase):
         finally:
             self.fs.release("/f.txt", writer)
 
-    def test_open_reader_keeps_reading_old_copy_after_refetch(self):
+    def test_direct_open_reader_keeps_reading_old_copy_after_refetch(self):
+        self.fs._experimental_reader_direct_io = True
         reader = self.fs.open("/f.txt", os.O_RDONLY)
         try:
             self.rewrite_member("f.txt", b"changed-and-longer")
@@ -870,6 +1198,8 @@ class TestRevalidateSftpLikeMember(RevalidateTestBase):
 
     backend_class = NoMtimeBackend
 
+    read_open_flags = os.O_RDWR
+
     def test_future_member_mtime_refetches_at_most_once(self):
         # A member clock ahead of ours (or touch -d tomorrow): the baseline
         # taken at the fetch means no check ever refetches.
@@ -899,6 +1229,8 @@ class TestRevalidateSftpLikeMember(RevalidateTestBase):
 
 
 class TestRevalidateTwoMembers(RevalidateTestBase):
+    read_open_flags = os.O_RDWR
+
     def test_checks_the_member_a_refetch_reads(self):
         fast_dir = self.temp_dir / "fast"
         fast_dir.mkdir()
@@ -1026,6 +1358,10 @@ class TestRevalidateStreamedFetch(RevalidateTestBase):
         changed = os.urandom(len(payload))
         self.rewrite_member("s.bin", changed, mtime=1_600_000_000)
         self.age_checks()
+        self.assertEqual(payload, self.read_through("/s.bin"))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (self.cache_dir / "s.bin").read_bytes() != changed:
+            time.sleep(0.01)
         self.assertEqual(changed, self.read_through("/s.bin"))
 
     def _wait_for_baseline(self, path):
@@ -1037,31 +1373,84 @@ class TestRevalidateStreamedFetch(RevalidateTestBase):
             time.sleep(0.05)
         self.fail(f"no baseline recorded for {path}")
 
-    def test_member_change_mid_stream_is_refetched(self):
-        # The baseline is the stat taken when the stream started, so bytes
-        # that mix the old and new versions never match it.
-        old = os.urandom(3 * 4096 + 17)
-        new = os.urandom(len(old))
+    def test_changed_member_cannot_supply_missing_ranges_to_an_old_reader(self):
+        from fuse import FuseOSError
+
+        old = b"a" * (3 * 4096 + 17)
+        new = b"b" * len(old)
         self.rewrite_member("m.bin", old, mtime=1_700_000_000)
-        real_read = self.member.read_file
-        state = {"changed": False}
+        fd = self.fs.open("/m.bin", os.O_RDONLY)
+        try:
+            self.assertEqual(self.fs.read("/m.bin", 8, 0, fd), old[:8])
+            self.rewrite_member("m.bin", new, mtime=1_600_000_000)
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.read("/m.bin", 8, 8192, fd)
+            self.assertEqual(raised.exception.errno, errno.ESTALE)
+            self.assertEqual(self.read_through("/m.bin"), new)
+            self.assertEqual(self.fs.read("/m.bin", 8, 0, fd), old[:8])
+        finally:
+            self.fs.release("/m.bin", fd)
 
-        def read_then_change(path, offset, size):
-            data = real_read(path, offset, size)
-            if not state["changed"]:
-                state["changed"] = True
-                self.rewrite_member("m.bin", new, mtime=1_600_000_000)
-            return data
 
-        with patch.object(self.member, "read_file", side_effect=read_then_change):
-            # Read it all, so the stream finishes (keep-after-close).
-            mixed = self.read_through("/m.bin")
-            check = self._wait_for_baseline("/m.bin")
-        # The first range came from the old version, the rest from the new.
-        self.assertNotEqual(new, mixed)
-        self.assertEqual({"member": (len(old), 1_700_000_000.0)}, check.members)
-        self.age_checks()
-        self.assertEqual(new, self.read_through("/m.bin"))
+    def test_watcher_hint_retires_complete_bytes_waiting_for_publication(self):
+        from storage.streaming import copy_member_attributes
+
+        path = "/full.bin"
+        old = b"a" * 1024
+        new = b"b" * 1024
+        self.rewrite_member("full.bin", old, mtime=1_700_000_000)
+        ready, unblock = threading.Event(), threading.Event()
+
+        def before_publication(fd, member_stat):
+            copy_member_attributes(fd, member_stat)
+            ready.set()
+            if not unblock.wait(10):
+                raise TimeoutError("test did not release publication")
+
+        with patch("storage.streaming.copy_member_attributes", side_effect=before_publication):
+            reader = self.fs.open(path, os.O_RDONLY)
+            try:
+                self.assertEqual(self.fs.read(path, len(old), 0, reader), old)
+                self.assertTrue(ready.wait(5))
+                self.rewrite_member("full.bin", new, mtime=1_700_000_000)
+                self.fs._on_remote_change(path)
+                self.assertFalse((self.cache_dir / "full.bin").exists())
+                unblock.set()
+                self.assertEqual(self.read_through(path), new)
+                self.assertEqual(self.fs.read(path, len(old), 0, reader), old)
+            finally:
+                unblock.set()
+                self.fs.release(path, reader)
+
+    def test_range_rejects_another_inode_even_if_the_path_is_restored(self):
+        from fuse import FuseOSError
+
+        old = b"x" * (3 * 4096 + 17)
+        new = b"y" * len(old)
+        source = self.rewrite_member("current.bin", old, mtime=1_700_000_000)
+        substitute = self.rewrite_member("substitute.bin", new, mtime=1_700_000_000)
+        saved = self.member_dir / "saved.bin"
+        reader = self.fs.open("/current.bin", os.O_RDONLY)
+        original = self.member.read_file
+
+        def swap_only_while_reading(path, offset, size):
+            source.rename(saved)
+            substitute.rename(source)
+            try:
+                return original(path, offset, size)
+            finally:
+                source.rename(substitute)
+                saved.rename(source)
+
+        try:
+            self.assertEqual(self.fs.read("/current.bin", 8, 0, reader), old[:8])
+            with patch.object(self.member, "read_file", side_effect=swap_only_while_reading):
+                with self.assertRaises(FuseOSError) as raised:
+                    self.fs.read("/current.bin", 8, 8192, reader)
+            self.assertEqual(raised.exception.errno, errno.ESTALE)
+            self.assertEqual(self.fs.read("/current.bin", 8, 0, reader), old[:8])
+        finally:
+            self.fs.release("/current.bin", reader)
 
 
 class TestRevalidateStreamBail(RevalidateTestBase):
@@ -1126,47 +1515,44 @@ class TestRevalidateStreamBail(RevalidateTestBase):
         self.fs.release("/f.txt", self.fs.open("/f.txt", os.O_RDONLY))
         self.assertNotIn("/f.txt", self.fs._refetch_pins)
 
-    def test_stream_bailing_to_the_fallback_still_fetches_from_the_pinned_member(self):
+    def wait_replacement(self, payload):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (self.cache_dir / "f.txt").read_bytes() == payload:
+                return
+            time.sleep(0.01)
+        self.fail("selected member's copy was not published")
+
+    def test_read_validation_keeps_its_selected_member_for_replacement(self):
         self._cached_on_both()
         (self.fast_dir / "f.txt").write_bytes(b"changed on fast")
         self.age_checks()
-        # The unpinned order would now choose "member" (old bytes): only the
-        # pin, carried into the fallback, brings in the checked member's.
-        with patch.object(self.fast, "supports_range_reads", return_value=False), \
-                patch.object(self.fs.replication_manager, "get_backend_for_read",
-                             return_value=self.member):
-            self.assertEqual(b"changed on fast", self.read_through("/f.txt"))
-        self.assertNotIn("/f.txt", self.fs._refetch_pins)
+        with patch.object(self.fs.replication_manager, "get_backend_for_read",
+                          return_value=self.member):
+            self.assertEqual(self.read_through("/f.txt"), b"original")
+            self.wait_replacement(b"changed on fast")
+            self.assertEqual(self.read_through("/f.txt"), b"changed on fast")
 
-    def test_recheck_mark_survives_a_stream_that_bails_when_the_pinned_member_drops(self):
+    def test_read_validation_does_not_switch_to_another_members_old_bytes(self):
         self._cached_on_both()
         (self.fast_dir / "f.txt").write_bytes(b"changed on fast")
         self.age_checks()
-        real_stat = self.fast.stat
-
-        def stat_then_drop(path):
-            result = real_stat(path)
-            self.fast.set_available(False)
-            return result
-
-        with patch.object(self.fast, "stat", side_effect=stat_then_drop), \
-                patch.object(self.member, "supports_range_reads", return_value=False):
-            # The slower member supplies its older bytes through the fallback.
-            self.assertEqual(b"original", self.read_through("/f.txt"))
-        self.assertEqual({"fast"}, self.fs._recheck["/f.txt"])
-        self.assertNotIn("/f.txt", self.fs._refetch_pins)
-        self.fast.set_available(True)
-        self.age_checks()
-        self.assertEqual(b"changed on fast", self.read_through("/f.txt"))
-        # Streamed this time: the mark clears when the stream finishes.
-        deadline = time.monotonic() + 10
-        while "/f.txt" in self.fs._recheck and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertNotIn("/f.txt", self.fs._recheck)
+        inode = self.cache_inode("f.txt")
+        with patch.object(self.fast, "copy_to_local", side_effect=ConnectionError("outage")):
+            self.assertEqual(self.read_through("/f.txt"), b"original")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and self.fs._pending_validations:
+                time.sleep(0.01)
+        self.assertEqual(self.cache_inode("f.txt"), inode)
+        self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"original")
+        self.assertEqual(self.read_through("/f.txt"), b"original")
+        self.wait_replacement(b"changed on fast")
 
 
 class TestRevalidateFromListing(RevalidateTestBase):
     """A recent listing of the parent stands in for the stat when it shows no change."""
+
+    read_open_flags = os.O_RDWR
 
     def setUp(self):
         super().setUp()
