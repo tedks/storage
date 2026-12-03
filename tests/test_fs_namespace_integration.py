@@ -213,6 +213,27 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.assertIn("healthy", self.fs.readdir("/", 0))
             self.assertTrue(self._wait_for(lambda: not self.fs.namespace._listings_in_flight))
 
+    def test_progressive_total_outage_serves_local_and_last_known_names(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        (self.backend1_dir / "retained").touch()
+        handle = self.fs.create("/dirty", 0o600)
+        try:
+            self.fs.write("/dirty", b"local bytes", 0, handle)
+        finally:
+            self.fs.release("/dirty", handle)
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        with namespace.listing_lock:
+            # Force new member work with the previous names still retained.
+            namespace.readdir_snapshot.pop("/")
+
+        with patch.object(self.backends["backend1"], "listdir_attrs", side_effect=TimeoutError), \
+             patch.object(self.backends["backend2"], "listdir_attrs", side_effect=ConnectionError):
+            self.assertCountEqual(self.fs.readdir("/", 0), [".", "..", "dirty", "retained"])
+            self.assertCountEqual(self.fs.readdir("/cold", 0), [".", ".."])
+        self.assertEqual((self.cache_dir / "dirty").read_bytes(), b"local bytes")
+
     def test_readdir_falls_back_to_last_known_on_error(self):
         # Prime cache with successful listing
         (self.backend1_dir / "primed.txt").write_text("data")
