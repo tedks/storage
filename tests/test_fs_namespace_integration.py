@@ -350,7 +350,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             return result
 
         with patch.object(first, "listdir_attrs", side_effect=hold) as held, \
-             patch.object(second, "listdir_attrs", side_effect=available):
+             patch.object(second, "listdir_attrs", side_effect=available) as healthy:
             try:
                 with namespace.listing_lock:
                     at, entries = namespace.readdir_snapshot["/"]
@@ -361,12 +361,13 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 # Drain the second member's background executor before expiry.
                 namespace._listing_executor("backend2").submit(lambda: None).result(2)
                 (self.backend1_dir / "late").touch()
-                for name in ("fresh", "fresher"):
+                for expected_calls, name in enumerate(("fresh", "fresher"), start=2):
                     (self.backend2_dir / name).touch()
                     with namespace.listing_lock:
                         namespace.readdir_snapshot["/"] = (at - 30, entries)
                     self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", name})
                     self.assertEqual(held.call_count, 1)
+                    self.assertEqual(healthy.call_count, expected_calls)
                     (self.backend2_dir / name).unlink()
             finally:
                 release.set()
@@ -693,6 +694,31 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             with self.assertRaises(FuseOSError) as raised:
                 self.fs.getattr('/late.txt')
         self.assertEqual(raised.exception.errno, errno.ENOENT)
+
+    def test_getattr_keeps_source_loss_for_retained_name_after_listing_prune(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.readdir_snapshot_ttl = 10
+        namespace.listing_max_stale = 20
+        (self.backend2_dir / "known").mkdir()
+        (self.backend1_dir / "other").mkdir()
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        self.assertIn("known", self.fs.readdir("/", 0))
+        self.assertIsNone(self.fs.state_manager.get_file_metadata("/known"))
+
+        with namespace.listing_lock:
+            at, entries = namespace.readdir_snapshot["/"]
+            namespace.readdir_snapshot["/"] = (at - 31, entries)
+        self.fs.readdir("/other", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        self.assertNotIn("/", namespace.entry_attrs)
+        self.assertIn("known", self.fs._dir_cache["/"]["backend2"])
+
+        self.backends["backend2"].set_available(False)
+        with self.assertRaises(FuseOSError) as attr_error:
+            self.fs.getattr("/known")
+        self.assertEqual(attr_error.exception.errno, errno.EHOSTUNREACH)
 
     def test_getattr_keeps_source_loss_for_indexed_name_during_partial_outage(self):
         path = "/recorded.txt"

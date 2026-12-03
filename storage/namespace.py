@@ -972,7 +972,12 @@ class NamespaceService:
                     and all(transport for _, transport in failures) and not present
                     and self.state_manager.get_file_metadata(resolved.canonical_path) is None
                 ):
-                    raise FuseOSError(errno.ENOENT)
+                    name = Path(resolved.canonical_path).name
+                    with self.dir_cache_lock:
+                        member_names = self.dir_cache.get(resolved.parent_dir, {})
+                        retained = any(name in names for names in member_names.values())
+                    if not retained:
+                        raise FuseOSError(errno.ENOENT)
                 if failures:
                     error = next((error for error, _ in failures if error != errno.EHOSTUNREACH),
                                  failures[0][0])
@@ -1027,7 +1032,7 @@ class NamespaceService:
             self._touch_listing_locked(parent)
             state = self.listing_state(listing[0], now) if listing else "expired"
             if state != "expired" and name not in listing[2]:
-                result = self._walk_listing_locked(listing, name, available)
+                result = self._walk_listing_locked(listing, name, available, now)
                 if result is LISTED_MISSING:
                     # Let the fallback check known names when a listed
                     # member has since gone offline.
@@ -1059,7 +1064,10 @@ class NamespaceService:
         missing = set()
         with self.listing_lock:
             listing = self.entry_attrs.get(resolved.parent_dir)
-            if listing and name not in listing.unknown_names:
+            if (
+                listing and self._answers_missing(listing.started_at, now)
+                and name not in listing.unknown_names
+            ):
                 for member, attrs in listing.by_member.items():
                     if not self._answers_missing(listing.member_started_at[member], now):
                         continue
@@ -1113,14 +1121,15 @@ class NamespaceService:
             attrs = listing.by_member[backend_name].get(name)
             return (at, dict(attrs)) if attrs is not None else None
 
-    @staticmethod
-    def _walk_listing_locked(listing, name: str, available: List[str]):
+    def _walk_listing_locked(self, listing: _EntryAttrs, name: str, available: List[str], now: float):
         for backend_name in available:
-            member_attrs = listing[1].get(backend_name)
+            member_attrs = listing.by_member.get(backend_name)
             if member_attrs is None:
                 return None
             attrs = member_attrs.get(name)
             if attrs is None:
+                if not self._answers_missing(listing.member_started_at[backend_name], now):
+                    return None
                 continue
             mode = attrs.get("st_mode")
             if (
