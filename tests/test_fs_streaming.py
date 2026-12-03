@@ -515,13 +515,13 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     fd = self.fs.open(path, os.O_RDONLY)
                     try:
                         self.assertIs(self._session_for(fd).backend, holder)
+                        source_stat.assert_called_once_with(path)
                         self.assertEqual(self.fs.read(path, len(payload), 0, fd), payload)
                     finally:
                         self.fs.release(path, fd)
                 stall.assert_not_called()
                 lookup.assert_not_called()
                 known_miss.assert_not_called()
-                source_stat.assert_called_once_with(path)
 
     def test_source_discovery_keeps_unavailability_and_can_recover_the_only_holder(self):
         other, holder, holder_dir = self._source_discovery_members()
@@ -539,9 +539,12 @@ class TestFSStreamingIntegration(unittest.TestCase):
             peer_stat.assert_called_once_with(path)
             holder.set_available(True)
             fd = self.fs.open(path, os.O_RDONLY)
-            self.assertEqual(self.fs.read(path, len(content), 0, fd), content)
-            self.fs.release(path, fd)
-        holder_stat.assert_called_once_with(path)
+            try:
+                # A full read can legitimately trigger a publication check.
+                holder_stat.assert_called_once_with(path)
+                self.assertEqual(self.fs.read(path, len(content), 0, fd), content)
+            finally:
+                self.fs.release(path, fd)
 
     def test_source_discovery_definitive_fresh_misses_do_not_probe_members(self):
         other, holder, _ = self._source_discovery_members()

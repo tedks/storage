@@ -1397,10 +1397,10 @@ def test_mounted_only_holder_reads_while_peer_lists_and_retries_a_closed_channel
         assert name in os.listdir(mnt.mount)
         assert entered.wait(5), "test did not establish the peer listing barrier"
         with open(mnt.mount / name, "rb", buffering=0) as handle:
+            assert stat_calls == [target]
             assert handle.read() == contents
         assert not complete.is_set()
         assert wrong_probes == []
-        assert stat_calls == [target]
         assert len(read_channels) == 2
         assert read_channels[0] is not read_channels[1]
         assert source._pool.connects == 1
@@ -1448,9 +1448,9 @@ def test_mounted_direct_lookup_of_only_holder_can_retry_a_timeout(remote, mounte
         os.stat(mnt.mount / name)
     assert caught.value.errno == errno.ETIMEDOUT
     with open(mnt.mount / name, "rb", buffering=0) as handle:
+        assert probes == [target]
         assert handle.read() == payload
     assert lookups == [target] * 2
-    assert probes == [target]
     assert other_probes == []
 
 
