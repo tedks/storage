@@ -3470,6 +3470,34 @@ class TestRefreshRound5(RevalidateTestBase):
             self.assertEqual(self.read_through(path), b"")
         self.assertEqual(self.fs._stale_witnesses, {})
 
+    def test_discard_retries_durable_marker_cleanup_without_losing_new_bytes(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.member.set_available(False)
+        remove = os.removexattr
+
+        def broken_remove(target, name, *args, **kwargs):
+            if name == STALE_LAST_GOOD_XATTR:
+                raise OSError(errno.EIO, "cannot remove discarded marker")
+            return remove(target, name, *args, **kwargs)
+
+        with patch.object(os, "removexattr", side_effect=broken_remove):
+            fh = self.fs.open(path, os.O_WRONLY | os.O_TRUNC)
+            try:
+                self.assertEqual(self.fs.write(path, b"new bytes", 0, fh), 9)
+            finally:
+                self.fs.release(path, fh)
+            self.assertEqual(cached.read_bytes(), b"new bytes")
+            self.assert_errno(errno.EIO, self.read_through, path)
+
+        self.assertEqual(self.read_through(path), b"new bytes")
+        self.assertEqual(self.fs._stale_witnesses, {})
+
     def test_witness_cleanup_after_eviction_and_unmount(self):
         path = "/live.log"
         cached = self.cache_dir / "live.log"
