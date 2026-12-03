@@ -112,6 +112,7 @@ def _unique_control_fields(pairs):
 class _ReadAheadSettings:
     keep_after_close: StreamingKeepAfterClose
     window_bytes: int
+    window_shrink_revision: int = 0
 
 
 @dataclass(eq=False)
@@ -632,15 +633,19 @@ class StreamingReadManager:
             if self._destroying:
                 raise ValueError("mount is shutting down")
             previous = self._read_ahead_settings
+            window = read_ahead_changes.get("streaming_read_ahead_window", previous.window_bytes)
             settings = _ReadAheadSettings(
                 read_ahead_changes.get("streaming_keep_after_close", previous.keep_after_close),
-                read_ahead_changes.get("streaming_read_ahead_window", previous.window_bytes),
+                window,
+                previous.window_shrink_revision + (window < previous.window_bytes),
             )
+            settings_changed = settings != previous
             self._download_limits.update(changes)
-            self._read_ahead_settings = settings
+            if settings_changed:
+                self._read_ahead_settings = settings
             if "max_download_workers" in changes:
                 self._download_pool.set_limit(changes["max_download_workers"])
-            if settings != previous:
+            if settings_changed:
                 for session in self.prefetch_sessions.values():
                     with session.lock:
                         if session.readers_consumed or self._download_terminal(session):
@@ -1896,15 +1901,32 @@ class StreamingReadManager:
         and discards the file (see _finalize_streaming_session).
         """
         with session.lock:
+            settings = self._read_ahead_settings
+            speculative = not session.readers_consumed
             fetch_due = self._next_background_fetch(session) is not None
 
         if fetch_due:
+            def window_shrank():
+                # The member polls under its own lock. A shrink still
+                # invalidates this wait if a later update restored the window.
+                current = self._read_ahead_settings
+                return (speculative and not session.readers_consumed
+                        and current.window_shrink_revision != settings.window_shrink_revision)
+
             probe, restart_wait = self._bulk_wait_probe(session)
+
+            def cancel_wait():
+                if window_shrank():
+                    return "streaming read-ahead window shrank"
+                return probe()
+
             # (range, wrapped, read) for a range claimed and read under the
             # lease: written after the lease is back, still claimed.
             done = []
+            read_failure = None
 
             def fetch():
+                nonlocal read_failure
                 # A lease is held now. A retry after a lost connection
                 # acquires again, and waits its own yield interval.
                 restart_wait()
@@ -1913,7 +1935,8 @@ class StreamingReadManager:
                     return
                 try:
                     read = self._read_member_range(session, *claim[0])
-                except BaseException:
+                except BaseException as exc:
+                    read_failure = exc
                     self._release_claim(session, claim[0])
                     raise
                 done.append((claim[0], claim[1], read))
@@ -1921,7 +1944,7 @@ class StreamingReadManager:
             try:
                 # Do not own a range while waiting for a bulk lease. A
                 # reader can claim the bytes and use the interactive reserve.
-                with capacity_wait_cancellation(probe):
+                with capacity_wait_cancellation(cancel_wait):
                     session.backend.run_background_range_read(session.canonical_path, fetch)
                 # The member channel is returned; the local write to the
                 # partial holds only the range's claim.
@@ -1929,9 +1952,8 @@ class StreamingReadManager:
                     self._store_background_chunk(session, fetch_range, wrapped, read)
             except BulkCapacityCancelled:
                 # This session's stop request, its readers having fetched
-                # every byte, or a yield to other work (_bulk_wait_probe);
-                # no range was claimed. A yielded session is queued again
-                # below; a complete one is published.
+                # every byte, a smaller speculative window, or a yield to
+                # other work. Replan below or publish a complete session.
                 pass
             except Exception as exc:
                 with session.lock:
@@ -1939,7 +1961,13 @@ class StreamingReadManager:
                     # file (a bulk timeout, say, as the last foreground read
                     # lands) fetched nothing the file still needs: it is not
                     # the session's error, and the file is published.
-                    failed = not session.stop_requested and not session.prefetch_complete
+                    # A capacity timeout can also race with a live update
+                    # after the pool's last cancellation poll. A failed read
+                    # (or local write) still fails the session.
+                    obsolete_wait = (isinstance(exc, BulkCapacityTimeout)
+                                     and exc is not read_failure and not done and window_shrank())
+                    failed = (not session.stop_requested and not session.prefetch_complete
+                              and not obsolete_wait)
                     if failed and session.error is None:
                         session.error = exc
                     session.condition.notify_all()

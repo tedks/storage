@@ -3238,6 +3238,96 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 "limits": {"streaming_keep_after_close": limits["streaming_keep_after_close"]},
             }))
 
+    def test_live_window_shrink_withdraws_speculative_bulk_wait(self):
+        chunk = 32 * 1024
+        payload = os.urandom(8 * chunk)
+        path = "/park-window.bin"
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        manager = self.fs._streaming_manager
+        pool = manager._download_pool
+        ready_to_poll = threading.Event()
+        waiting = threading.Event()
+
+        def await_bulk(_path, _fetch):
+            probe = current_capacity_cancel_probe()
+            waiting.set()
+            if not ready_to_poll.wait(timeout=5):
+                raise AssertionError("bulk wait was never polled")
+            reason = probe()
+            if reason is None:
+                raise AssertionError("obsolete bulk wait was not cancelled")
+            raise BulkCapacityCancelled(reason)
+
+        fd = self.fs.open(path, os.O_RDONLY)
+        session = self._session_for(fd)
+        try:
+            with patch.object(self.backend, "run_background_range_read", side_effect=await_bulk):
+                self.assertEqual(self.fs.read(path, chunk, 0, fd), payload[:chunk])
+                self.assertTrue(waiting.wait(timeout=3))
+                manager.update_download_limits(streaming_read_ahead_window=0)
+                ready_to_poll.set()
+                self.assertTrue(self._wait_for(lambda: pool.snapshot()[1:] == (0, 0)))
+                with session.lock:
+                    self.assertEqual(session.available_ranges, [(0, chunk)])
+                    self.assertEqual(session.in_flight_ranges, [])
+                    self.assertIsNone(session.error)
+                self.assertEqual(self.fs.read(path, 4096, chunk, fd), payload[chunk:chunk + 4096])
+            manager.update_download_limits(streaming_read_ahead_window=17)
+            self.assertTrue(self._wait_for(lambda: pool.snapshot()[1:] == (0, 0)))
+            with session.lock:
+                self.assertEqual(session.available_ranges, [(0, chunk + 4096 + 17)])
+                self.assertIsNone(session.error)
+        finally:
+            ready_to_poll.set()
+            self.fs.release(path, fd)
+
+    def test_live_window_shrink_ignores_racing_speculative_bulk_timeout(self):
+        chunk = 32 * 1024
+        payload = os.urandom(8 * chunk)
+        path = "/timeout-window.bin"
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        manager = self.fs._streaming_manager
+        pool = manager._download_pool
+        waiting = threading.Event()
+        deliver_timeout = threading.Event()
+        first_wait = True
+
+        def await_bulk(_path, fetch):
+            nonlocal first_wait
+            if first_wait:
+                first_wait = False
+                # The pool has made its last poll and selected a timeout.
+                self.assertIsNone(current_capacity_cancel_probe()())
+                waiting.set()
+                if not deliver_timeout.wait(timeout=5):
+                    raise AssertionError("bulk timeout was never released")
+                raise BulkCapacityTimeout("no bulk SFTP capacity came free")
+            return fetch()
+
+        reads, spy = self._record_member_reads()
+        with spy, patch.object(self.backend, "run_background_range_read", side_effect=await_bulk):
+            fd = self.fs.open(path, os.O_RDONLY)
+            session = self._session_for(fd)
+            try:
+                self.assertEqual(self.fs.read(path, chunk, 0, fd), payload[:chunk])
+                self.assertTrue(waiting.wait(timeout=3))
+                original_window = manager.download_limits()["streaming_read_ahead_window"]
+                manager.update_download_limits(streaming_read_ahead_window=0)
+                self.assertEqual(self.fs.read(path, 4096, chunk, fd), payload[chunk:chunk + 4096])
+                # Restore the original value before the timeout is handled.
+                manager.update_download_limits(streaming_read_ahead_window=original_window)
+                deliver_timeout.set()
+                self.assertTrue(self._wait_for(lambda: pool.snapshot()[1:] == (0, 0)))
+                with session.lock:
+                    self.assertEqual(session.available_ranges, [(0, chunk + 4096 + original_window)])
+                    self.assertIsNone(session.error)
+                    self.assertFalse(session.readers_consumed)
+                background = [(offset, length) for offset, length, is_bg in reads if is_bg]
+                self.assertEqual(background[0], (chunk + 4096, chunk))
+            finally:
+                deliver_timeout.set()
+                self.fs.release(path, fd)
+
     def test_streaming_open_sniffer_does_not_pull_whole_file(self):
         # A reader reads the first chunk, which starts read-ahead, and holds
         # the file open. Until the readers show consumption, read-ahead stays
@@ -4222,6 +4312,9 @@ class TestControlRequests(unittest.TestCase):
             ({"command": "streaming.set", "limits": {"limits": 1}}, "unknown download limit: limits"),
             ({"command": "streaming.set", "limits": {"max_download_workers": True}},
              "max_download_workers must be an integer between"),
+            ({"command": "streaming.set", "limits": {
+                "streaming_keep_after_close": "0", "max_download_workers": True,
+            }}, "max_download_workers must be an integer"),
             ({"command": "streaming.set", "limits": {"max_streaming_sessions": 2.0}},
              "max_streaming_sessions must be an integer between"),
             ({"command": "streaming.set", "limits": {"max_streaming_sessions": 0}},
