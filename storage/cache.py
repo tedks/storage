@@ -1292,12 +1292,14 @@ class CacheManager:
     def truncate_streaming_fd(self, fd: int, size: int):
         """Keep accounting in step when a failed fill preserves only a prefix.
 
-        The charge drops the blocks past the new end from what this
-        descriptor wrote; nothing is measured, so once the truncate has
-        succeeded nothing here can fail.
+        The caller holds the session's io_lock, keeping the descriptor live
+        and serializing writes to this partial. While ftruncate runs, a
+        cache scan still counts the held inode at its previous charge.
+        Settle that charge only after a successful truncate, without an
+        extent query that could fail before the caller sets the prefix marker.
         """
+        os.ftruncate(fd, size)
         with self._lock:
-            os.ftruncate(fd, size)
             charge = self._streaming_fds.get(fd)
             if charge is not None and charge.direct:
                 # The ranges no longer describe the inode: drop only what

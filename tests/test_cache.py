@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import patch
@@ -522,6 +523,47 @@ class TestCacheAccounting(unittest.TestCase):
             self.assertEqual(manager.get_total_cache_size(), 2 * block)
         self.assertEqual(manager.get_total_cache_size(), 2 * block)
 
+    def test_stalled_prefix_truncate_keeps_its_charge_and_allows_other_grants(self):
+        manager = self.cache_manager
+        block = manager.block_size
+        manager.max_size_bytes = 4 * block
+        truncated, resume = threading.Event(), threading.Event()
+        real_truncate = os.ftruncate
+
+        def pause_after_truncating(fd, size):
+            real_truncate(fd, size)
+            truncated.set()
+            self.assertTrue(resume.wait(timeout=10))
+
+        def scan_and_grant(fd):
+            return (
+                manager.get_total_cache_size(),
+                manager.write_streaming_chunk(fd, 0, b"x"),
+                manager.write_streaming_chunk(fd, block, b"y"),
+            )
+
+        with self._partial("shrinking") as (path, fd), self._partial("other") as (_, other), \
+                ThreadPoolExecutor(max_workers=2) as threads:
+            self.assertTrue(manager.write_streaming_chunk(fd, 0, b"p" * (3 * block)))
+            with patch("storage.cache.os.ftruncate", side_effect=pause_after_truncating):
+                truncate = threads.submit(manager.truncate_streaming_fd, fd, block)
+                try:
+                    self.assertTrue(truncated.wait(timeout=5))
+                    self.assertEqual(os.fstat(fd).st_size, block)
+                    manager.mark_cache_size_dirty()
+                    grants = threads.submit(scan_and_grant, other)
+                    self.assertEqual(grants.result(timeout=5), (3 * block, True, False))
+                    path.unlink()
+                    manager.mark_cache_size_dirty()
+                    self.assertEqual(manager.get_total_cache_size(), 4 * block)
+                finally:
+                    resume.set()
+                truncate.result(timeout=5)
+            with self._no_rescan():
+                self.assertEqual(manager.get_total_cache_size(), 2 * block)
+                self.assertTrue(manager.write_streaming_chunk(other, block, b"y"))
+        self._assert_total(2 * block)
+
     def test_prefix_truncate_cannot_fail_after_the_truncate(self):
         """Nothing is measured after the truncate, so an extent query that
         would fail cannot stop the caller's prefix marker."""
@@ -529,6 +571,12 @@ class TestCacheAccounting(unittest.TestCase):
         block = manager.block_size
         with self._partial("prefix-measure") as (_, fd):
             self.assertTrue(manager.write_streaming_chunk(fd, 0, b"p" * (3 * block)))
+            failure = OSError(errno.EIO, "truncate failed")
+            with patch("storage.cache.os.ftruncate", side_effect=failure), \
+                    self.assertRaises(OSError) as raised:
+                manager.truncate_streaming_fd(fd, block)
+            self.assertIs(raised.exception, failure)
+            self.assertEqual(manager.get_total_cache_size(), 3 * block)
             with patch.object(manager, "_extent_ranges",
                               side_effect=OSError(errno.EIO, "extent query failed")):
                 manager.truncate_streaming_fd(fd, block)
