@@ -97,6 +97,10 @@ log_events:
   who: Ted Smith
   what: blocked by gh-207-access-marker-admission
   comment: ""
+- time: 2026-12-03T01:03:46-00:00
+  who: Ted Smith
+  what: blocked by gh-207-write-only-revalidation
+  comment: ""
 blocked_by:
 - gh-207-stream-no-timestamp
 - gh-207-view-refusal
@@ -104,3 +108,4 @@ blocked_by:
 - gh-207-stale-probe
 - gh-207-retry-budget
 - gh-207-access-marker-admission
+- gh-207-write-only-revalidation
