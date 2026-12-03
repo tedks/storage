@@ -4430,10 +4430,13 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 finally:
                     self.backend.set_available(True)
 
-                with patch.object(self.backend, "supports_range_reads", return_value=mode == "range"):
+                with patch.object(self.backend, "supports_range_reads",
+                                  return_value=mode != "whole-file-fallback"), \
+                        patch.object(self.backend, "copy_to_local", wraps=self.backend.copy_to_local) as copy:
                     result = self._read_whole(path, len(payload))
                 self.assertEqual(len(result), len(payload))
                 self.assertEqual(result, payload)
+                self.assertEqual(copy.call_count, 0 if mode == "range" else 1)
 
     def test_post_wait_retry_on_a_nonrange_member_does_not_take_the_prefix(self):
         # R3-C1: the open waits out a failed session's cleanup; meanwhile
@@ -4495,7 +4498,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         # it back when the command fails, so offline opens keep its bytes;
         # a successful recompute replaces it; a held prefix is not touched.
         from types import SimpleNamespace
-        from storage.cache_metadata import PREFIX_XATTR
         cache_path = self.cache_dir / "derived-prefix.bin"
         cache_path.write_bytes(b"prefix")
         os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
@@ -4515,7 +4517,11 @@ class TestFSStreamingIntegration(unittest.TestCase):
         os.getxattr(str(cache_path), PREFIX_XATTR)
         self.assertEqual(list(self.cache_dir.glob(".storage-prefix-*")), [])
 
-        held = self.fs.open('/derived-prefix.bin', os.O_RDONLY)
+        self.backend.set_available(False)
+        try:
+            held = self.fs.open('/derived-prefix.bin', os.O_RDONLY)
+        finally:
+            self.backend.set_available(True)
         with patch.object(engine, "can_recompute", return_value=True), \
                 patch.object(engine, "recompute_file") as never:
             self.assertFalse(self.fs._try_recompute(resolved))
@@ -4873,7 +4879,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
         # A promoted prefix lands at the cache path after the open's cache
         # check. Dropped and streamed again when nothing holds it; EAGAIN,
         # not the short file, when a descriptor does.
-        from storage.cache_metadata import PREFIX_XATTR
         manager = self.fs._streaming_manager
         payload = os.urandom(96 * 1024)
         (self.backend_dir / "short.bin").write_bytes(payload)
@@ -4899,18 +4904,34 @@ class TestFSStreamingIntegration(unittest.TestCase):
         other = self.cache_dir / "held.bin"
         other.write_bytes(b"p" * 100)
         os.setxattr(str(other), PREFIX_XATTR, b"1")
-        held = self.fs.open('/held.bin', os.O_RDONLY)  # an ordinary open of the prefix
-        resolved = self.fs._resolve_path('/held.bin')
-        with patch.object(manager, "_create_or_attach_prefetch_session",
-                          return_value=StreamingOpen.PREFIX_CACHED), \
-                self.assertRaises(FuseOSError) as busy:
-            self.fs._open_stream(resolved)
-        self.assertEqual(busy.exception.errno, errno.EAGAIN)
-        self.assertEqual(other.read_bytes(), b"p" * 100)
-        self.fs.release('/held.bin', held)
+        (self.backend_dir / "held.bin").write_bytes(b"p" * 1024)
+        self.backend.set_available(False)
+        try:
+            held = self.fs.open('/held.bin', os.O_RDONLY)
+        finally:
+            self.backend.set_available(True)
+        try:
+            for streaming_reads in (True, False):
+                with self.subTest(streaming_reads=streaming_reads), \
+                        patch.object(self.fs, "_streaming_reads", streaming_reads):
+                    with self.assertRaises(FuseOSError) as busy:
+                        self.fs.open('/held.bin', os.O_RDONLY)
+                    self.assertEqual(busy.exception.errno, errno.EAGAIN)
+                    self.assertEqual(other.read_bytes(), b"p" * 100)
+        finally:
+            self.fs.release('/held.bin', held)
+
+    def test_online_missing_source_keeps_prefix_for_offline_reads(self):
+        cache_path, resolved = self._prefix_and_resolved("missing-prefix.bin")
+        for streaming_reads in (True, False):
+            with self.subTest(streaming_reads=streaming_reads), \
+                    patch.object(self.fs, "_streaming_reads", streaming_reads):
+                with self.assertRaises(FuseOSError) as missing:
+                    self.fs.open(resolved.requested_path, os.O_RDONLY)
+                self.assertEqual(missing.exception.errno, errno.ENOENT)
+                self._assert_prefix_restored(cache_path)
 
     def test_failed_probe_does_not_serve_a_prefix_cached_meanwhile(self):
-        from storage.cache_metadata import PREFIX_XATTR
         manager = self.fs._streaming_manager
         cache_path = self.cache_dir / "gone.bin"
         (self.backend_dir / "gone.bin").write_bytes(b"x" * 8192)
@@ -4925,6 +4946,13 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.open('/gone.bin', os.O_RDONLY)
         self.assertEqual(down.exception.errno, errno.EHOSTUNREACH)
         self.assertTrue(cache_path.exists())  # kept for offline opens
+
+        with patch.object(manager, "select_stream_source",
+                          side_effect=OSError(errno.EACCES, "member denied access")), \
+                self.assertRaises(FuseOSError) as denied:
+            self.fs.open('/gone.bin', os.O_RDONLY)
+        self.assertEqual(denied.exception.errno, errno.EACCES)
+        self.assertEqual(cache_path.read_bytes(), b"x" * 100)
 
     def test_streaming_open_gives_up_on_a_cleanup_that_does_not_finish(self):
         manager = self.fs._streaming_manager

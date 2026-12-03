@@ -2040,13 +2040,12 @@ class StorageFS(Operations):
 
     def _is_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
         """Whether the cached file is a failed stream's prefix the index does not describe."""
-        if self.state_manager.get_file_metadata(canonical_path) is not None:
-            return False
+        # The usual cached open only needs the local marker check.
         try:
             os.getxattr(str(cache_path), PREFIX_XATTR)
         except OSError:
             return False
-        return True
+        return self.state_manager.get_file_metadata(canonical_path) is None
 
     def _drop_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
         """Remove a promoted prefix from the cache path; True if one was removed.
@@ -2072,6 +2071,13 @@ class StorageFS(Operations):
         if removed:
             self.cache_manager.mark_cache_size_dirty()
         return removed
+
+    def _discard_prefix_for_refetch(self, resolved: ResolvedPath):
+        self._record_streaming_stat("streaming_prefix_refetches", 1)
+        canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
+        if (not self._drop_unindexed_prefix(canonical_path, cache_path)
+                and self._is_unindexed_prefix(canonical_path, cache_path)):
+            raise FuseOSError(errno.EAGAIN)
 
     def _set_aside_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> Optional[Path]:
         """Move a promoted prefix off the cache path; the name it now has, or None.
@@ -2149,9 +2155,12 @@ class StorageFS(Operations):
             pass  # a second name for the restored prefix; the restart sweep removes it
         return True
 
-    def _ensure_file_in_cache(self, resolved: ResolvedPath) -> bool:
+    def _ensure_file_in_cache(self, resolved: ResolvedPath, *, require_whole: bool = False) -> bool:
         """
         Ensure a file is in the cache, downloading or recomputing if necessary
+
+        An online read-only reopen of a promoted prefix requires a whole
+        file. Keep the prefix until a member has been selected for the copy.
 
         Returns:
             True if file is available in cache, False otherwise
@@ -2160,7 +2169,10 @@ class StorageFS(Operations):
         cache_path = resolved.cache_path
 
         # Check if already cached
-        if self.cache_manager.is_cached(resolved.requested_path):
+        if (
+            self.cache_manager.is_cached(resolved.requested_path)
+            and (not require_whole or not self._is_unindexed_prefix(canonical_path, cache_path))
+        ):
             if not resolved.backend_name:
                 # A CLEAN row older than the file means a write's row update
                 # was lost; the file is dirty whatever the row says.
@@ -2207,6 +2219,8 @@ class StorageFS(Operations):
                     member_stat = backend.stat(canonical_path)
                 except Exception:
                     member_stat = None
+            if require_whole and self._is_unindexed_prefix(canonical_path, cache_path):
+                self._discard_prefix_for_refetch(resolved)
             # Download to cache
             confirmed: list = []
             outcome = self.cache_manager.cache_file_result(
@@ -2222,7 +2236,9 @@ class StorageFS(Operations):
                 )
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
-                # and state rows belong to them, even for an unindexed prefix.
+                # and state rows belong to them.
+                if require_whole and self._is_unindexed_prefix(canonical_path, cache_path):
+                    raise FuseOSError(errno.EAGAIN)
                 return True
             if outcome == CacheFetch.INSTALLED:
                 # Fresh from the member: no check needed until revalidate_after.
@@ -2247,6 +2263,8 @@ class StorageFS(Operations):
                     # the promotion takes: a prefix installed meanwhile is
                     # never indexed.
                     if self._is_unindexed_prefix(canonical_path, cache_path):
+                        if require_whole:
+                            raise FuseOSError(errno.EAGAIN)
                         return True
                     metadata = self.state_manager.get_file_metadata(canonical_path)
                     if not metadata:
@@ -2365,10 +2383,7 @@ class StorageFS(Operations):
                 stream = StreamingOpen.PREFIX_CACHED
             if stream != StreamingOpen.PREFIX_CACHED:
                 return stream
-            self._record_streaming_stat("streaming_prefix_refetches", 1)
-            if (not self._drop_unindexed_prefix(canonical_path, cache_path)
-                    and self._is_unindexed_prefix(canonical_path, cache_path)):
-                break  # a descriptor holds it
+            self._discard_prefix_for_refetch(resolved)
             # Dropped, or no longer a prefix (indexed or replaced): try again.
         raise FuseOSError(errno.EAGAIN)
 
@@ -2713,7 +2728,8 @@ class StorageFS(Operations):
     def _open(self, path, flags):
         """Open a file"""
         resolved = self._resolve_path(path)
-        if not self._is_read_only_open(flags):
+        read_only = self._is_read_only_open(flags)
+        if not read_only:
             self._refuse_fenced_view_write(resolved)
         cache_path = resolved.cache_path
         prefetch_session: Optional[PrefetchSession] = None
@@ -2728,12 +2744,19 @@ class StorageFS(Operations):
         ):
             self._revalidate_cached_file(resolved)
 
-        # Streaming mode applies only to canonical read-only opens of uncached files.
+        # A prefix is usable as a best-effort read while every member
+        # reports unavailable. Online, refill it through the normal path.
+        canonical_reader = read_only and resolved.backend_name is None
+        cached_read = canonical_reader and self.cache_manager.is_cached(resolved.requested_path)
+        refetch_prefix = (
+            cached_read
+            and self._is_unindexed_prefix(resolved.canonical_path, cache_path)
+            and bool(self._backend_availability()[0])
+        )
         if (
             self._streaming_reads
-            and resolved.backend_name is None
-            and self._is_read_only_open(flags)
-            and not self.cache_manager.is_cached(resolved.requested_path)
+            and canonical_reader
+            and (not cached_read or refetch_prefix)
         ):
             stream = self._open_stream(resolved)
             if stream is None:
@@ -2751,12 +2774,12 @@ class StorageFS(Operations):
             else:
                 self._record_streaming_stat("streaming_fallback_opens", 1)
                 self.logger.info("streaming whole-file copy reason=range_unsupported")
-                if not self._ensure_file_in_cache(resolved):
+                if not self._ensure_file_in_cache(resolved, require_whole=True):
                     raise FuseOSError(errno.ENOENT)
         else:
-            if not self._ensure_file_in_cache(resolved):
+            if not self._ensure_file_in_cache(resolved, require_whole=refetch_prefix):
                 raise FuseOSError(errno.ENOENT)
-            if not self._is_read_only_open(flags):
+            if not read_only:
                 self._require_imported_write_permission(cache_path)
 
         real_fd = -1

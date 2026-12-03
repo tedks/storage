@@ -298,14 +298,13 @@ fresh download instead of returning the old error. Readers still holding
 the failed download keep its bytes and its error; its partial, unlinked,
 stays charged against `cache_size` and counted among streaming
 descriptors until they close. A failed download keeps the contiguous
-prefix it fetched in the cache, for best-effort offline access to a file
-that was never cached whole. An open that finds the file uncached and
-starts streaming never takes a prefix that appears meanwhile for the
-file: it drops the prefix and streams again, or returns `EAGAIN` while
-another descriptor holds it. A prefix already cached when the file is
-opened is currently served as the file even while its member is
-reachable; that is a known limit, tracked as ditz
-`streaming-prefix-served-online`. Recomputing a file moves such a prefix
+prefix it fetched in the cache for files that were never cached whole.
+A canonical read-only open can read an already cached prefix while all
+members report unavailable. When a member is available, the open refills
+the file through streaming or a whole-file copy. An open that needs to
+replace a prefix returns `EAGAIN` while another descriptor holds it.
+A missing or failing source goes through the usual recompute and open
+error handling. Recomputing a file moves such a prefix
 aside while the command runs and puts it back if the command produces no
 file. A prefix that cannot be put back stays beside its path, counts
 toward the cache size, and is removed by the restart sweep. Losing it
