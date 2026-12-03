@@ -978,6 +978,9 @@ class SSHBackend(Backend):
             remote_error = exc
 
         if not allow_download:
+            # Both forms come from a failed connect before exec was asked.
+            if isinstance(remote_error, (ConnectionRefusedError, paramiko.ssh_exception.NoValidConnectionsError)):
+                raise MemberUnavailable(f"SSH member {self.name}: no transport for checksum") from remote_error
             # An error that kept the member from being asked (a connect or
             # channel open that failed or timed out, the transport dropped,
             # no exec channel free or the server refused one) may pass and
