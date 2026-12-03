@@ -3719,6 +3719,94 @@ class TestRefreshRound5(RevalidateTestBase):
 
         return patch.object(os, "setxattr", side_effect=refuse_marker)
 
+    def test_read_denial_persistence_writes_the_witnessed_inode(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        real_setxattr = os.setxattr
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                cached = self.cache_dir / f"denied-{retry}"
+                alias = self.cache_dir / f"alias-{retry}"
+                replacement = self.cache_dir / f"replacement-{retry}"
+                cached.write_bytes(b"original")
+                os.link(cached, alias)
+                replacement.write_bytes(b"new bytes")
+
+                def publish_before_write(target, key, value, *args, **kwargs):
+                    if key == STALE_LAST_GOOD_XATTR:
+                        os.replace(replacement, cached)
+                    return real_setxattr(target, key, value, *args, **kwargs)
+
+                if retry:
+                    with self.fs._reserve_stale_witness(cached, cached.stat()) as witness, \
+                            self.unwritable_access_marker():
+                        self.assertFalse(self.fs._mark_last_good_stale(cached, witness, read_denied=True))
+                    with patch.object(os, "setxattr", side_effect=publish_before_write):
+                        self.assertEqual(self.fs._last_good_mark(cached), STALE_READ_DENIED)
+                else:
+                    with self.fs._reserve_stale_witness(cached, cached.stat()) as witness, \
+                            patch.object(os, "setxattr", side_effect=publish_before_write):
+                        self.assertTrue(self.fs._mark_last_good_stale(cached, witness, read_denied=True))
+
+                self.assertEqual(cached.read_bytes(), b"new bytes")
+                self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+                self.assertEqual(alias.read_bytes(), b"original")
+                self.assertEqual(os.getxattr(alias, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+    def test_write_denial_persistence_writes_the_witnessed_inode(self):
+        from storage.cache_metadata import imported_mode_denies_write
+
+        cached = self.cache_dir / "write-denied"
+        alias = self.cache_dir / "write-alias"
+        replacement = self.cache_dir / "write-replacement"
+        cached.write_bytes(b"original")
+        cached.chmod(0o644)
+        os.link(cached, alias)
+        replacement.write_bytes(b"new bytes")
+        real_setxattr = os.setxattr
+
+        def publish_before_write(target, key, value, *args, **kwargs):
+            if key == MEMBER_ATTRS_XATTR:
+                os.replace(replacement, cached)
+            return real_setxattr(target, key, value, *args, **kwargs)
+
+        with self.fs._reserve_stale_witness(cached, cached.stat()) as witness, \
+                patch.object(os, "setxattr", side_effect=publish_before_write), \
+                self.fs._member_checks_lock:
+            self.fs._persist_member_write_denial(cached, witness)
+
+        self.assertEqual(cached.read_bytes(), b"new bytes")
+        self.assertNotIn(MEMBER_ATTRS_XATTR, os.listxattr(cached))
+        self.assertEqual(alias.read_bytes(), b"original")
+        self.assertTrue(imported_mode_denies_write(alias, alias.stat()))
+
+    def test_clearing_stale_mark_never_clears_replacement_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        alias = self.cache_dir / "clear-alias"
+        replacement = self.cache_dir / "clear-replacement"
+        os.link(cached, alias)
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, b"1")
+        replacement.write_bytes(b"new bytes")
+        os.setxattr(replacement, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.age_checks()
+        real_removexattr = os.removexattr
+
+        def publish_before_clear(target, key, *args, **kwargs):
+            if key == STALE_LAST_GOOD_XATTR:
+                os.replace(replacement, cached)
+            return real_removexattr(target, key, *args, **kwargs)
+
+        with patch.object(os, "removexattr", side_effect=publish_before_clear):
+            self.assert_errno(errno.EACCES, self.read_through, path)
+        self.assertEqual(cached.read_bytes(), b"new bytes")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(alias))
+
     def deny_read_with_unwritable_marker(self, path):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR
 
