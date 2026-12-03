@@ -361,6 +361,56 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(self.fs.read("/derived.bin", 4096, 0, fd), b"recomputed")
         self.fs.release("/derived.bin", fd)
 
+    def test_whole_file_discovery_failure_still_allows_recompute(self):
+        path = "/derived-whole.bin"
+        with patch.object(self.backend, "is_available", return_value=False), \
+                patch.object(self.backend, "supports_reconnect_probe", return_value=True), \
+                patch.object(self.backend, "exists_or_raise",
+                             side_effect=OSError(errno.EHOSTUNREACH, "retry failed")) as probe:
+            with self.assertRaises(FuseOSError) as unreachable:
+                self.fs.open(path, os.O_RDWR)
+            self.assertEqual(unreachable.exception.errno, errno.EHOSTUNREACH)
+            with self._recompute_into_cache(b"recomputed"):
+                fd = self.fs.open(path, os.O_RDWR)
+                try:
+                    self.recompute.assert_called_once()
+                    self.assertEqual(self.fs.read(path, 4096, 0, fd), b"recomputed")
+                finally:
+                    self.fs.release(path, fd)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_whole_file_discovery_continues_after_a_backend_probe_exception(self):
+        path = "/later-member.bin"
+        other_dir = self.temp_dir / "other-whole"
+        other_dir.mkdir()
+        (other_dir / path.lstrip("/")).write_bytes(b"alternate member")
+        other = LocalBackend("other", str(other_dir), speed_priority=99)
+        self.fs.backends[other.name] = other
+
+        with patch.object(self.backend, "exists_or_raise",
+                          side_effect=RuntimeError("backend probe failed")) as probe:
+            fd = self.fs.open(path, os.O_RDWR)
+            try:
+                self.assertEqual(self.fs.read(path, 4096, 0, fd), b"alternate member")
+            finally:
+                self.fs.release(path, fd)
+        probe.assert_called_once_with(path)
+
+    def test_whole_file_discovery_does_not_recompute_after_a_member_denial(self):
+        path = "/denied-whole.bin"
+        other_dir = self.temp_dir / "other-denied"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir), speed_priority=99)
+        self.fs.backends[other.name] = other
+
+        with patch.object(self.backend, "exists_or_raise", side_effect=OSError(errno.EIO, "probe failed")), \
+                patch.object(other, "exists_or_raise", side_effect=PermissionError(errno.EACCES, "denied")), \
+                self._recompute_into_cache(b"recomputed"):
+            with self.assertRaises(PermissionError) as denied:
+                self.fs.open(path, os.O_RDWR)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            self.recompute.assert_not_called()
+
     def test_failed_source_probe_still_recomputes_a_recomputable_file(self):
         (self.backend_dir / "probe.bin").write_bytes(b"member")
         with patch.object(self.backend, "stat", side_effect=OSError(errno.EACCES, "denied")):
