@@ -12,7 +12,9 @@ import time
 
 import paramiko
 
-from .base import current_capacity_cancel_probe, is_interactive_request
+from .base import (
+    current_capacity_cancel_probe, current_interactive_cancel_probe, is_interactive_request,
+)
 from .openssh import MasterLost, OpenSSHMaster, SessionRefused
 from .ssh_pool import (
     BulkCapacityCancelled, BulkCapacityTimeout, CommandTimeout,
@@ -48,6 +50,8 @@ class _Budget:
 class _Reservation:
     generation: object
     client: object = None
+    wait_token: object = None
+    channel_waited: float = 0.0
 
 
 class OpenSSHSessionPool:
@@ -166,10 +170,18 @@ class OpenSSHSessionPool:
         return True
 
     @contextmanager
-    def _permit(self, kind, *, root=None, cancel=None, sftp=False):
+    def _permit(self, kind, *, root=None, cancel=None, sftp=False, wait_probe=None):
         wait = self.connect_timeout if kind != "bulk" else self.capacity_wait
         ticket = object()
         idle = None
+        channel_waited = 0.0
+
+        def check_interactive_wait(waited):
+            if wait_probe is not None:
+                reason = wait_probe(ticket, waited)
+                if reason:
+                    raise BulkCapacityCancelled(f"OpenSSH {self.name}: {reason} ended during channel wait")
+
         with self._cond:
             self._waiters[kind].append(ticket)
         try:
@@ -183,6 +195,9 @@ class OpenSSHSessionPool:
                         message = f"No OpenSSH session available on {self.name}"
                         if kind == "bulk":
                             raise BulkCapacityTimeout(message)
+                        # Give an interactive probe its full budget at the
+                        # capacity deadline, even when less was spent asleep.
+                        check_interactive_wait(max(channel_waited, self.connect_timeout))
                         raise MemberUnavailable(message)
                     if self._budget is not budget or not budget.generation.is_active():
                         raise MemberUnavailable(
@@ -206,12 +221,19 @@ class OpenSSHSessionPool:
                         if sftp or used >= budget.limit:
                             idle, budget.idle = budget.idle, None
                         break
+                    check_interactive_wait(channel_waited)
+                    started = time.monotonic()
                     self._cond.wait(min(remaining, _POLL_INTERVAL))
+                    if wait_probe is not None:
+                        channel_waited += time.monotonic() - started
         finally:
             with self._cond:
                 self._waiters[kind].remove(ticket)
                 self._cond.notify_all()
-        reservation = _Reservation(budget.generation, client=idle if sftp else None)
+        reservation = _Reservation(
+            budget.generation, client=idle if sftp else None,
+            wait_token=ticket, channel_waited=channel_waited,
+        )
         try:
             if idle is not None and not sftp:
                 idle.close()
@@ -259,8 +281,10 @@ class OpenSSHSessionPool:
                 lease.depth += 1
                 return lease
         interactive = is_interactive_request()
+        wait_probe = current_interactive_cancel_probe() if interactive else None
+        cancel = None if interactive else current_capacity_cancel_probe()
         permit = self._permit("interactive" if interactive else "bulk",
-                              root=root, cancel=current_capacity_cancel_probe())
+                              root=root, cancel=cancel, sftp=True, wait_probe=wait_probe)
         reservation = permit.__enter__()
         generation = reservation.generation
         client, reservation.client = reservation.client, None
@@ -279,6 +303,14 @@ class OpenSSHSessionPool:
             raise
         with self._cond:
             self._held[owner] = lease, permit, reservation
+        # The lease is now usable. Record its last waiting interval without
+        # letting a diagnostic result or exception change admission.
+        if wait_probe is not None and reservation.channel_waited > 0:
+            try:
+                wait_probe(reservation.wait_token, reservation.channel_waited, granted=True)
+            except Exception:
+                logger.debug("OpenSSH %s: a granted channel-wait report failed",
+                             self.name, exc_info=True)
         return lease
 
     def release(self, lease, exc=None, *, root=None):
@@ -357,7 +389,7 @@ class OpenSSHSessionPool:
     def command(self, cmd, stdin_fd, stdout_fd, stderr_fd, *, root=None, watcher_stop=None):
         kind = ("watcher" if watcher_stop is not None else
                 "interactive" if is_interactive_request() else "bulk")
-        cancel = watcher_stop if watcher_stop is not None else current_capacity_cancel_probe()
+        cancel = current_capacity_cancel_probe() if kind == "bulk" else watcher_stop
         with self._permit(kind, root=root, cancel=cancel) as reservation:
             generation = reservation.generation
             session = self._open(generation.open_command, generation, cmd,
