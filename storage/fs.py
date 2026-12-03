@@ -2301,6 +2301,36 @@ class StorageFS(Operations):
                 discard = StaleDiscard(witness, witness.mark_revision, marks)
             yield discard
 
+    def _check_discard_inode(self, local: os.stat_result, discard: Optional[StaleDiscard]):
+        if discard is None:
+            return
+        witness = discard.witness
+        with self._member_checks_lock:
+            if ((local.st_dev, local.st_ino) != witness.key
+                    or self._stale_witnesses.get(witness.key) is not witness
+                    or witness.mark_revision != discard.mark_revision):
+                raise FuseOSError(errno.EAGAIN)
+
+    def _open_cache_descriptor(self, cache_path: Path, flags: int,
+                               discard: Optional[StaleDiscard], mode: int = 0o777) -> int:
+        if discard is None:
+            return os.open(str(cache_path), flags, mode)
+        # Bind the discard to the ordinary descriptor before truncation.
+        # Linux also permits O_RDONLY | O_TRUNC on a writable file. Its
+        # descriptor needs write access internally for ftruncate.
+        local_flags = flags & ~os.O_TRUNC
+        if flags & os.O_ACCMODE == os.O_RDONLY:
+            local_flags |= os.O_RDWR
+        fd = os.open(str(cache_path), local_flags, mode)
+        try:
+            self._check_discard_inode(os.fstat(fd), discard)
+            os.ftruncate(fd, 0)
+            self._complete_stale_discard(fd, discard)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
     def _complete_stale_discard(self, fd: int, discard: Optional[StaleDiscard]):
         if discard is None or not discard.marks:
             return
@@ -2309,11 +2339,8 @@ class StorageFS(Operations):
             if (self._stale_witnesses.get(witness.key) is not witness
                     or witness.mark_revision != discard.mark_revision):
                 return
+            witness.discarded_marks = discard.marks
             try:
-                local = os.fstat(fd)
-                if (local.st_dev, local.st_ino) != witness.key:
-                    return
-                witness.discarded_marks = discard.marks
                 self._retry_discarded_marks(fd, witness)
             except OSError as exc:
                 self.logger.warning("could not retire discarded marker on %s: %s", witness.key, exc)
@@ -3005,6 +3032,7 @@ class StorageFS(Operations):
             with self._reserve_stale_discard(cache_path, enabled=length == 0) as discard, \
                     open(cache_path, 'r+b') as f:
                 truncated = os.fstat(f.fileno())
+                self._check_discard_inode(truncated, discard)
                 resized = truncated.st_size != length
                 # A no-op truncate of a view changes no content.
                 if resized or not resolved.backend_name:
@@ -3230,7 +3258,7 @@ class StorageFS(Operations):
             with self._fd_lock, self._reserve_stale_discard(
                     cache_path, enabled=bool(flags & os.O_TRUNC)) as discard:
                 try:
-                    real_fd = os.open(str(cache_path), flags)
+                    real_fd = self._open_cache_descriptor(cache_path, flags, discard)
                 except FileNotFoundError:
                     if prefetch_session is not None and prefetch_session.final_cache_path.exists():
                         cache_path = prefetch_session.final_cache_path
@@ -3238,7 +3266,6 @@ class StorageFS(Operations):
                         real_fd = os.open(str(cache_path), flags)
                     else:
                         raise
-                self._complete_stale_discard(real_fd, discard)
 
                 vfd = self._fd_counter
                 self._fd_counter += 1
@@ -3282,8 +3309,8 @@ class StorageFS(Operations):
             with self._reserve_stale_discard(resolved.cache_path) as discard:
                 cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
                 with self._fd_lock:
-                    real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-                    self._complete_stale_discard(real_fd, discard)
+                    real_fd = self._open_cache_descriptor(
+                        cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, discard, mode)
                     vfd = self._fd_counter
                     self._fd_counter += 1
                     self._fd_map[vfd] = FDEntry(
@@ -3374,6 +3401,8 @@ class StorageFS(Operations):
 
         if entry.prefetch_session is not None:
             raise FuseOSError(errno.EROFS)
+        if entry.flags & os.O_ACCMODE == os.O_RDONLY:
+            raise FuseOSError(errno.EBADF)
 
         if entry.backend_name is not None:
             return self._write_view(entry, data, offset)

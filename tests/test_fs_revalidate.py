@@ -3559,7 +3559,7 @@ class TestRefreshRound5(RevalidateTestBase):
             self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
         with refuse_open(os.O_PATH, errno.EMFILE):
             self.assert_errno(errno.EMFILE, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
-        with refuse_open(os.O_TRUNC, errno.EIO):
+        with patch.object(os, "ftruncate", side_effect=OSError(errno.EIO, "discard failed")):
             self.assert_errno(errno.EIO, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
 
         self.assertEqual(self.fs._stale_witnesses, {})
@@ -3591,6 +3591,24 @@ class TestRefreshRound5(RevalidateTestBase):
         finally:
             self.fs.release(path, fh)
         self.assertEqual(self.read_through(path), b"new bytes")
+        self.assertEqual(self.fs._stale_witnesses, {})
+
+    def test_read_only_discard_still_returns_a_read_only_handle(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, b"1")
+        self.member.set_available(False)
+        fh = self.fs.open(path, os.O_RDONLY | os.O_TRUNC)
+        try:
+            self.assertEqual(self.fs.read(path, 9, 0, fh), b"")
+            self.assert_errno(errno.EBADF, self.fs.write, path, b"bad", 0, fh)
+        finally:
+            self.fs.release(path, fh)
+        self.assertEqual(cached.read_bytes(), b"")
         self.assertEqual(self.fs._stale_witnesses, {})
 
     def test_pending_discard_does_not_authorize_a_reopen_after_remount(self):

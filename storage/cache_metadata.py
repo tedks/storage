@@ -335,9 +335,12 @@ def record_native_attributes(fd: int) -> None:
             raise
 
 
-def _read_record(path: Path, *, strict: bool = False) -> Optional[dict]:
+def _read_record(path: Path | int, *, strict: bool = False) -> Optional[dict]:
     try:
-        data = os.getxattr(path, MEMBER_ATTRS_XATTR, follow_symlinks=False)
+        if isinstance(path, int):
+            data = os.getxattr(path, MEMBER_ATTRS_XATTR)
+        else:
+            data = os.getxattr(path, MEMBER_ATTRS_XATTR, follow_symlinks=False)
     except OSError as exc:
         if strict and exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
             raise
@@ -384,7 +387,7 @@ def _stale_record_mode(record: Optional[dict], local: os.stat_result) -> Optiona
     return None
 
 
-def imported_mode_denies(path: Path, local: os.stat_result, bit: int) -> bool:
+def imported_mode_denies(path: Path | int, local: os.stat_result, bit: int) -> bool:
     """Whether a recorded member mode withholds an owner bit (S_IRUSR or
     S_IWUSR) from this file, as stat reports it (cached_member_attributes,
     else stale_record_mode). The backing inode always has owner read and
