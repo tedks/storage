@@ -1695,10 +1695,13 @@ class TestCacheAccounting(unittest.TestCase):
 
     def test_a_stream_defers_when_both_allowance_walks_change_order(self):
         stamps = iter((1.5, 2.0))
+        visits = 0
 
         @contextmanager
         def guard(path):
+            nonlocal visits
             if path == "/victim":
+                visits += 1
                 stamp = next(stamps, None)
                 if stamp is not None:
                     self.cache_manager.mark_accessed(path, accessed_at=stamp)
@@ -1706,6 +1709,7 @@ class TestCacheAccounting(unittest.TestCase):
 
         self._check_stream_allowance_recency(
             patch.object(self.cache_manager, "path_guard", guard), oldest_stays_oldest=True,
+            before_settlement=lambda: self.assertEqual(visits, 2),
         )
 
     def test_a_stream_takes_the_new_oldest_when_it_covers_the_allowance(self):
@@ -1741,7 +1745,8 @@ class TestCacheAccounting(unittest.TestCase):
             patch.object(self.cache_manager, "path_guard", guard), oldest_stays_oldest=True,
         )
 
-    def _check_stream_allowance_recency(self, access_change, *, oldest_stays_oldest=False):
+    def _check_stream_allowance_recency(self, access_change, *, oldest_stays_oldest=False,
+                                       before_settlement=None):
         manager = self.cache_manager
         victim_blocks, second_blocks = (1, 2) if oldest_stays_oldest else (2, 1)
         victim, writer, gate, errors = self._full_with_victim(
@@ -1754,6 +1759,8 @@ class TestCacheAccounting(unittest.TestCase):
                 self.assertTrue(victim.exists())
                 self.assertTrue(second.exists())
                 self.assertIsNone(manager._shortfall)
+                if before_settlement is not None:
+                    before_settlement()
                 gate.set()
                 writer.join(timeout=5.0)
                 self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
@@ -1772,7 +1779,13 @@ class TestCacheAccounting(unittest.TestCase):
             self._touch_victim_on_visit(1, accessed_at=2.0), oldest_stays_oldest=True,
         )
 
-    def _check_grown_copy_allowance_recency(self, access_change, *, oldest_stays_oldest=False):
+    def test_a_grown_copy_takes_the_new_oldest_when_it_covers_the_allowance(self):
+        self._check_grown_copy_allowance_recency(
+            self._touch_victim_on_visit(1, accessed_at=4.0), reordered_covers=True,
+        )
+
+    def _check_grown_copy_allowance_recency(self, access_change, *, oldest_stays_oldest=False,
+                                           reordered_covers=False):
         manager = self.cache_manager
         manager.ALLOWANCE_WAIT_SECONDS = 5.0
         block = manager.block_size
@@ -1801,7 +1814,7 @@ class TestCacheAccounting(unittest.TestCase):
             return real_wait(seconds)
 
         fetching = threading.Thread(target=fetch)
-        victim_blocks, second_blocks = (1, 2) if oldest_stays_oldest else (2, 1)
+        victim_blocks, second_blocks = (1, 2) if oldest_stays_oldest or reordered_covers else (2, 1)
         victim, writer, gate, errors = self._full_with_victim(
             victim_blocks, second_victim=True, second_blocks=second_blocks, second_access=3.0,
             before_write=lambda: (fetching.start(), self.assertTrue(copying.wait(5.0))),
@@ -1810,9 +1823,18 @@ class TestCacheAccounting(unittest.TestCase):
         with access_change, patch.object(manager._settled, "wait", side_effect=wait):
             grow.set()
             try:
-                self.assertTrue(waiting.wait(5.0))
-                self.assertTrue(victim.exists())
-                self.assertTrue(second.exists())
+                if reordered_covers:
+                    fetching.join(timeout=3.0)
+                    self.assertFalse(fetching.is_alive())
+                    self.assertFalse(waiting.is_set())
+                    self.assertFalse(gate.is_set())
+                    self.assertTrue(victim.exists())
+                    self.assertFalse(second.exists())
+                    self.assertEqual(destination.read_bytes(), b"g" * block)
+                else:
+                    self.assertTrue(waiting.wait(5.0))
+                    self.assertTrue(victim.exists())
+                    self.assertTrue(second.exists())
                 self.assertIsNone(manager._shortfall)
             finally:
                 gate.set()

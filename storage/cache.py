@@ -1091,10 +1091,13 @@ class CacheManager:
         self, pending: int, needed_with_pending: Callable[[], int], *,
         eviction_limit: Optional[int] = None,
     ) -> bool:
-        """Admit an allocation that needs `needed` bytes freed while direct
-        changes in flight hold back their allowances; caller holds the lock.
+        """Admit an allocation while direct changes hold back `pending` bytes.
 
-        Victims are chosen for `needed` alone, never for an allowance (bytes
+        Measure total shortfall with `needed_with_pending`, subtract the
+        allowance to derive actual need, and cap that need at `eviction_limit`
+        for a whole copy's own excess. Caller holds the allocation lock.
+
+        Victims are chosen for actual need alone, never for an allowance (bytes
         a write may not have put on disk). The exact victims that eviction
         would take for it (the dry run's prefix in access order) must also
         cover the allowance: otherwise the allocation is refused with
