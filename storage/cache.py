@@ -1199,8 +1199,12 @@ class CacheManager:
         freeable = (self._freeable_bytes(needed) if victims is None
                     else self._freeable_bytes(needed, victims=victims))
         self._shortfall = None
-        if freeable is None or freeable < needed:
-            if freeable is not None and changes == self.state_manager.content_change_count():
+        if freeable is None:
+            if victims is not None:
+                self._refused_for_allowance = True  # a whole copy can wait within its deadline
+            return None
+        if freeable < needed:
+            if changes == self.state_manager.content_change_count():
                 self._shortfall = (epoch, changes, time.monotonic(), freeable)
             return None
         return freeable
