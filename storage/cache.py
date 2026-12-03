@@ -593,7 +593,7 @@ class CacheManager:
     def cache_file_result(
         self, virtual_path: str, backend: Backend, source_virtual_path: str = None,
         *, member_stat=_STAT_NOT_PROBED, confirmed: Optional[list] = None,
-        replace_identity: Optional[tuple] = None,
+        replace_identity: Optional[tuple] = None, reads_bytes: bool = False,
     ) -> CacheFetch:
         """
         Download a file from backend into cache
@@ -611,34 +611,41 @@ class CacheManager:
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
             confirmed: A list that gets the member stat an installed copy was
                 confirmed against (see fetch_into_cache), for the caller's baseline.
+            reads_bytes: Prefer a known read denial if space cannot be reserved
+                for an open that would expose bytes.
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
         """
         source_virtual_path = source_virtual_path or virtual_path
         # Member probes: no lock, and their errors propagate as before.
-        if not backend.exists_or_raise(source_virtual_path):
-            self.note_fill_errno(errno.ENOENT)
-            self.note_fill_absent()
-            return CacheFetch.FAILED
-        if member_stat is _STAT_NOT_PROBED:
-            try:
-                member_stat = backend.stat(source_virtual_path)
-            except OSError as exc:
-                if exc.errno not in (errno.EIO, errno.ENOSYS, errno.ENOTSUP):
-                    raise
-                member_stat = None
-            except NotImplementedError:
-                member_stat = None
-        file_size = getattr(member_stat, "st_size", None)
-        if file_size is None:
-            file_size = backend.get_size(source_virtual_path)
+        with self.fill_member_probe():
+            if not backend.exists_or_raise(source_virtual_path):
+                self.note_fill_errno(errno.ENOENT)
+                self.note_fill_absent()
+                return CacheFetch.FAILED
+            if member_stat is _STAT_NOT_PROBED:
+                try:
+                    member_stat = backend.stat(source_virtual_path)
+                except OSError as exc:
+                    if exc.errno not in (errno.EIO, errno.ENOSYS, errno.ENOTSUP):
+                        raise
+                    member_stat = None
+                except NotImplementedError:
+                    member_stat = None
+            file_size = getattr(member_stat, "st_size", None)
+            if file_size is None:
+                file_size = backend.get_size(source_virtual_path)
 
         for attempt in range(2):
             with self._lock:
                 if self.ensure_space(file_size):
                     self._reserved_bytes += file_size
                     break
+            # A reader already known to lack access cannot use more space.
+            if reads_bytes and _denies_read(member_stat):
+                self.note_fill_read_denial(errno.EACCES)
+                return CacheFetch.FAILED
             # Outside self._lock (see reclaim_space), and once: what it
             # frees can be taken by another fill before the retry.
             reclaim = self.reclaim_space
@@ -671,12 +678,30 @@ class CacheManager:
         if getattr(self._fill_errno, "code", None) is None:
             self._fill_errno.code = code
 
+    @contextmanager
+    def fill_member_probe(self):
+        """Preserve permission provenance for a member-only lookup."""
+        try:
+            yield
+        except PermissionError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                self.note_fill_read_denial(exc.errno)
+            raise
+
+    def note_fill_read_denial(self, code: int) -> None:
+        self._fill_errno.read_denied = True
+        self._fill_errno.code = code
+
+    def fill_read_denied(self) -> bool:
+        return bool(getattr(self._fill_errno, "read_denied", False))
+
     def take_fill_errno(self) -> Optional[int]:
         """The errno this thread's last failed fill reported, once (cleared,
-        with the absence and installed notes below)."""
+        with the associated provenance and installation notes)."""
         code = getattr(self._fill_errno, "code", None)
         self._fill_errno.code = None
         self._fill_errno.absent = False
+        self._fill_errno.read_denied = False
         self._fill_errno.installed = None
         return code
 
@@ -728,14 +753,14 @@ class CacheManager:
         the link raised (FileExistsError when something other than a
         regular file is there), with the temp file removed.
         """
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = cache_path.parent / f".{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
         with self._lock:
             scans = self._scan_count
         extra_reserved = 0
         bound = None
-        read_denied = False
+        read_denied = _denies_read(member_stat)
         try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
             token_seen = has_version_token(member_stat)
             for attempt in range(2):
                 # Any stat of this attempt (the one whose bytes may be
@@ -789,7 +814,9 @@ class CacheManager:
                         read_denied = read_denied or _denies_read(newest)
                 except OSError as exc:
                     if read_denied:
-                        self.note_fill_errno(errno.EACCES)
+                        self.note_fill_read_denial(errno.EACCES)
+                    elif isinstance(exc, PermissionError) and exc.errno in (errno.EACCES, errno.EPERM):
+                        self.note_fill_read_denial(exc.errno)
                     # A stat of the member's name confirmed absence. An
                     # ENOENT from the transfer or staging file is still EIO.
                     elif isinstance(exc, FileNotFoundError):
@@ -848,7 +875,7 @@ class CacheManager:
                 if read_denied:
                     # A read denial seen in this attempt wins over any copy,
                     # the last good one included (the open reports EACCES).
-                    self._fill_errno.code = errno.EACCES
+                    self.note_fill_read_denial(errno.EACCES)
                     raise OSError(errno.EACCES, f"the member withheld read of {source_virtual_path}",
                                   source_virtual_path)
                 self._fill_errno.code = errno.EAGAIN
@@ -916,20 +943,21 @@ class CacheManager:
             # and a failure after the link leaves the sum unknown.
             with self._lock:
                 self._size_dirty = True
-            if getattr(self._fill_errno, "code", None) is None:
-                # A copy can collect descriptor evidence and then fail while
-                # applying attributes. Keep any read denial it observed.
-                if read_denied or (bound is not None and any(
-                        _denies_read(fd_st) for fd_st in bound.source_stats)):
-                    self._fill_errno.code = errno.EACCES
-                else:
-                    # The transfer's own errno, with ENOENT from a transfer
-                    # or a staging failure treated as I/O, never absence.
-                    self._fill_errno.code = (
-                        errno.EIO if isinstance(exc, FileNotFoundError)
-                        else exc.errno if isinstance(exc, OSError) and exc.errno
-                        else errno.EHOSTUNREACH if isinstance(exc, ConnectionError)
-                        else errno.EIO)
+            # A copy can collect descriptor evidence and then fail while
+            # applying attributes. Keep any read denial it observed.
+            if read_denied or (bound is not None and any(
+                    _denies_read(fd_st) for fd_st in bound.source_stats)):
+                self.note_fill_read_denial(errno.EACCES)
+            elif bound is not None and bound.source_read_denial is not None:
+                self.note_fill_read_denial(bound.source_read_denial)
+            else:
+                # The transfer's own errno, with ENOENT from a transfer
+                # or a staging failure treated as I/O, never absence.
+                self.note_fill_errno(
+                    errno.EIO if isinstance(exc, FileNotFoundError)
+                    else exc.errno if isinstance(exc, OSError) and exc.errno
+                    else errno.EHOSTUNREACH if isinstance(exc, ConnectionError)
+                    else errno.EIO)
             raise
         finally:
             if extra_reserved:

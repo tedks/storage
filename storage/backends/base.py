@@ -66,6 +66,16 @@ class CopyBound:
         # Stats of the open source itself (fstat), when the backend has them:
         # the version actually copied, whatever its pathname says later.
         self.source_stats: list = []
+        self.source_read_denial: Optional[int] = None
+
+    def source_call(self, operation, *args):
+        """Record permission errors from calls that act only on the member."""
+        try:
+            return operation(*args)
+        except PermissionError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                self.source_read_denial = exc.errno
+            raise
 
 
 _COPY_BOUND: contextvars.ContextVar = contextvars.ContextVar("copy_bound", default=None)
@@ -94,14 +104,14 @@ def copy_bounded_stream(read, write, bound: CopyBound) -> None:
     bound.cap bytes written, then one probe read for growth."""
     remaining = bound.cap
     while remaining > 0:
-        chunk = read(min(COPY_CHUNK, remaining))
+        chunk = bound.source_call(read, min(COPY_CHUNK, remaining))
         if not chunk:
             return
         bound.read += len(chunk)
         write(chunk)
         bound.written += len(chunk)
         remaining -= len(chunk)
-    extra = read(1)
+    extra = bound.source_call(read, 1)
     if extra:
         bound.read += len(extra)
         bound.grew = True

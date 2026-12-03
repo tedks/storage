@@ -120,9 +120,9 @@ def _copy_file(src: Path, dst: Path, *, download: bool = False):
 
     # Bound the read using one source open. O_NONBLOCK avoids hanging on a
     # substituted FIFO before fstat verifies the descriptor is regular.
-    fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK)
+    fd = bound.source_call(os.open, src, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        st = os.fstat(fd)
+        st = bound.source_call(os.fstat, fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(src))
         os.set_blocking(fd, True)
@@ -137,7 +137,7 @@ def _copy_file(src: Path, dst: Path, *, download: bool = False):
             copy_bounded_stream(fin.read, fout.write, bound)
             # Keep the closing evidence even if the receiver subsequently
             # fails to flush or apply metadata.
-            bound.source_stats.append(os.fstat(fin.fileno()))
+            bound.source_stats.append(bound.source_call(os.fstat, fin.fileno()))
         _copy_file_metadata(fin.fileno(), dst, st, download=download)
 
 

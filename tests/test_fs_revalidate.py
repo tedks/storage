@@ -2461,6 +2461,60 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertFalse((self.cache_dir / "live.log").exists())
         self.assertEqual(self.partials(), [])
 
+    def test_confirmation_denial_survives_an_invalidation_error(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        self.changed_v1()
+        new_stat = self.member.stat("/live.log")
+        with patch.object(self.member, "stat", side_effect=[
+                new_stat, PermissionError(errno.EACCES, "confirmation denied")]), \
+                patch.object(self.fs, "_invalidate_file_cache",
+                             side_effect=OSError(errno.EIO, "invalidation failed")):
+            self.assert_errno(errno.EACCES, self.fs.open, "/live.log", os.O_RDONLY)
+        cached = self.cache_dir / "live.log"
+        self.assertEqual(cached.read_bytes(), b"version 1")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.member.set_available(False)
+        self.assert_errno(errno.EACCES, self.read_through, "/live.log")
+        self.assertEqual(self.partials(), [])
+
+    def test_local_staging_permission_error_preserves_last_good(self):
+        self.changed_v1()
+        cached = self.cache_dir / "live.log"
+        inode = cached.stat().st_ino
+        denied = PermissionError(errno.EPERM, "local staging attributes")
+        with patch("storage.cache.copy_member_attributes", side_effect=denied):
+            self.assertEqual(self.read_through("/live.log"), b"version 1")
+            self.age_checks()
+            self.assert_errno(errno.EPERM, self.fs.open, "/live.log", os.O_RDWR)
+        self.assertEqual(cached.stat().st_ino, inode)
+        self.assertEqual(self.read_through("/live.log"), b"version 1")
+        self.assertEqual(self.partials(), [])
+
+    def test_cold_read_denial_wins_without_capacity(self):
+        self.rewrite_member("f.txt", b"secret", mtime=1_000_000_000).chmod(0o200)
+        with patch.object(self.fs.cache_manager, "ensure_space", return_value=False), \
+                self.count_fetches() as copies:
+            self.assert_errno(errno.EACCES, self.fs.open, "/f.txt", os.O_RDONLY)
+            self.assert_errno(errno.ENOSPC, self.fs.open, "/f.txt", os.O_WRONLY)
+        copies.assert_not_called()
+        self.assertFalse((self.cache_dir / "f.txt").exists())
+
+    def test_source_open_permission_error_cannot_serve_last_good(self):
+        self.changed_v1()
+        real_open = os.open
+        source = self.member_dir / "live.log"
+
+        def open_source(path, *args, **kwargs):
+            if Path(path) == source:
+                raise PermissionError(errno.EACCES, "source open denied")
+            return real_open(path, *args, **kwargs)
+
+        with patch("storage.backends.local.os.open", side_effect=open_source):
+            self.assert_errno(errno.EACCES, self.read_through, "/live.log")
+        self.assertFalse((self.cache_dir / "live.log").exists())
+        self.assertEqual(self.partials(), [])
+
     def test_descriptor_denial_survives_metadata_copy_error(self):
         from storage.backends import local
 

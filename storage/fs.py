@@ -69,6 +69,10 @@ from .streaming import (
 )
 
 
+class _MemberProbeDenied(PermissionError):
+    """A member-only discovery probe refused access to the source."""
+
+
 def _full_fill_errno(exc: BaseException) -> int:
     """The errno an open gets when its full fill raises."""
     if isinstance(exc, BulkCapacityTimeout):
@@ -1464,6 +1468,8 @@ class StorageFS(Operations):
                 if error is None:
                     error = exc
         if error is not None:
+            if isinstance(error, PermissionError) and error.errno in (errno.EACCES, errno.EPERM):
+                raise _MemberProbeDenied(error.errno, error.strerror, error.filename) from error
             if error.errno:
                 raise error
             raise FuseOSError(_full_fill_errno(error)) from error
@@ -2107,8 +2113,12 @@ class StorageFS(Operations):
     def _invalidate_read_denied(self, resolved: ResolvedPath, witness: StaleWitness) -> None:
         # A refused invalidation can retain the bytes, so record the read
         # denial before trying to unlink them.
-        self._mark_last_good_stale(resolved.cache_path, witness, read_denied=True)
-        self._invalidate_file_cache(resolved.requested_path)
+        try:
+            self._mark_last_good_stale(resolved.cache_path, witness, read_denied=True)
+            self._invalidate_file_cache(resolved.requested_path)
+        except Exception as exc:
+            self.logger.warning("could not invalidate read-denied copy %s: %s",
+                                resolved.cache_path, exc)
 
     @contextlib.contextmanager
     def _reserve_stale_witness(self, cache_path: Path, expected: os.stat_result):
@@ -2395,7 +2405,8 @@ class StorageFS(Operations):
         return removed
 
     def _ensure_file_in_cache(self, resolved: ResolvedPath,
-                              replace_identity: Optional[tuple] = None) -> bool:
+                              replace_identity: Optional[tuple] = None, *,
+                              reads_bytes: bool = False) -> bool:
         """
         Ensure a file is in the cache, downloading or recomputing if necessary
 
@@ -2420,11 +2431,14 @@ class StorageFS(Operations):
 
             # The probe stays outside the try: its errors propagate, as
             # they always have; only a failed transfer falls back below.
-            if backend and backend.exists_or_raise(canonical_path):
+            with self.cache_manager.fill_member_probe():
+                exists = backend and backend.exists_or_raise(canonical_path)
+            if exists:
                 try:
-                    if self.cache_manager.cache_file(
+                    if self.cache_manager.cache_file_result(
                         resolved.requested_path, backend, source_virtual_path=canonical_path,
-                    ):
+                        reads_bytes=reads_bytes,
+                    ) != CacheFetch.FAILED:
                         return True
                 except (BulkCapacityCancelled, BulkCapacityTimeout):
                     raise
@@ -2433,6 +2447,8 @@ class StorageFS(Operations):
             elif backend:
                 self.cache_manager.note_fill_errno(errno.ENOENT)
 
+            if self.cache_manager.fill_read_denied():
+                return False
             # Graceful fallback when a cached copy already exists locally.
             if regular_file_stat(cache_path) is not None:
                 return True
@@ -2453,7 +2469,8 @@ class StorageFS(Operations):
             member_stat = self._pinned_stat(canonical_path, backend)
             if member_stat is None:
                 try:
-                    member_stat = backend.stat(canonical_path)
+                    with self.cache_manager.fill_member_probe():
+                        member_stat = backend.stat(canonical_path)
                 except (BulkCapacityCancelled, BulkCapacityTimeout):
                     raise
                 except OSError as exc:
@@ -2468,14 +2485,14 @@ class StorageFS(Operations):
                 pinned = self._refetch_pins.get(canonical_path)
             outcome = self.cache_manager.cache_file_result(
                 resolved.requested_path, backend, canonical_path, member_stat=member_stat,
-                confirmed=confirmed, replace_identity=replace_identity,
+                confirmed=confirmed, replace_identity=replace_identity, reads_bytes=reads_bytes,
             )
             if outcome == CacheFetch.ALREADY_CACHED and self._drop_unindexed_prefix(canonical_path, cache_path):
                 # A failed stream's prefix was installed before this copy
                 # (whose link then found it): once more, for the whole file.
                 outcome = self.cache_manager.cache_file_result(
                     resolved.requested_path, backend, canonical_path, member_stat=member_stat,
-                    confirmed=confirmed,
+                    confirmed=confirmed, reads_bytes=reads_bytes,
                 )
             if outcome == CacheFetch.ALREADY_CACHED:
                 # A stream or a writer won. Their inode, source baseline
@@ -3064,7 +3081,8 @@ class StorageFS(Operations):
             pending_refresh = self._refresh_pending.pop(resolved.canonical_path, None)
             refresh, witness = pending_refresh if pending_refresh is not None else (None, None)
             try:
-                installed = self._ensure_file_in_cache(resolved, replace_identity=refresh)
+                installed = self._ensure_file_in_cache(
+                    resolved, replace_identity=refresh, reads_bytes=reads_bytes)
             except BulkCapacityCancelled:
                 raise
             except Exception as exc:
@@ -3076,8 +3094,10 @@ class StorageFS(Operations):
                 # a transfer error) fails as one that returned: the last
                 # good copy stays, marked, for readers.
                 installed = False
-                self.cache_manager.take_fill_errno()
-                self.cache_manager.note_fill_errno(_full_fill_errno(exc))
+                if isinstance(exc, _MemberProbeDenied):
+                    self.cache_manager.note_fill_read_denial(exc.errno)
+                else:
+                    self.cache_manager.note_fill_errno(_full_fill_errno(exc))
             if installed:
                 cache_path = resolved.cache_path
             else:
@@ -3087,15 +3107,15 @@ class StorageFS(Operations):
                 # good copy named: a read-only opener keeps reading it, and
                 # it is marked stale for writers.
                 absent = self.cache_manager.fill_absent()
+                read_denied = self.cache_manager.fill_read_denied()
                 code = self.cache_manager.take_fill_errno() or errno.EIO
                 kept = refresh is not None and self.cache_manager.is_cached(
                     resolved.requested_path)
-                if kept and code in (errno.EACCES, errno.EPERM):
-                    # The member now withholds read: the copy goes (a CLEAN
-                    # one, the member holds its bytes), so later opens ask
-                    # the member again rather than read it.
-                    self._invalidate_read_denied(resolved, witness)
-                elif kept:
+                if read_denied:
+                    if kept:
+                        self._invalidate_read_denied(resolved, witness)
+                    raise FuseOSError(code)
+                if kept:
                     if code == errno.ENOENT and absent:
                         # The member it was pinned to no longer has the file:
                         # no newer version can replace the copy, the one left
@@ -3107,10 +3127,6 @@ class StorageFS(Operations):
                                              refresh, {})
                 if kept and code == errno.ENOENT and absent:
                     cache_path = resolved.cache_path
-                elif code in (errno.EACCES, errno.EPERM):
-                    # A read denial seen by the refresh: no copy is served,
-                    # the last good one included.
-                    raise FuseOSError(code)
                 elif read_only and kept:
                     cache_path = resolved.cache_path
                 else:

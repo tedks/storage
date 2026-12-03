@@ -595,15 +595,16 @@ class SSHBackend(Backend):
             # bounded; the probe at cap is an ordinary request afterwards.
             # Without prefetch, paramiko 4 dispatches each read as synchronous
             # 32 KiB SFTP requests (one round trip each).
-            with sftp.open(remote_path, "rb") as fin, open(local_path, "wb") as fout:
-                fin.prefetch(bound.cap)
+            with bound.source_call(sftp.open, remote_path, "rb") as fin, \
+                    open(local_path, "wb") as fout:
+                bound.source_call(fin.prefetch, bound.cap)
                 copy_bounded_stream(fin.read, fout.write, bound)
                 # The open handle's own attributes (one SFTP fstat round
                 # trip): the version the bytes came from, whatever the path
                 # names by the confirmation. A server without handle stat
                 # gives no such evidence; any other error fails the copy.
                 try:
-                    bound.source_stats.append(fin.stat())
+                    bound.source_stats.append(bound.source_call(fin.stat))
                 except OSError as exc:
                     if not _handle_stat_unsupported(exc):
                         raise
