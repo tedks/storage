@@ -1,0 +1,20 @@
+id: streaming-prefix-deletion-retirement
+title: Choose retirement semantics for an offline streaming prefix after confirmed
+  member deletion
+desc: 'PR #190 preserves known-clean prefixes on watcher events and can return online
+  ENOENT while the cached name remains visible. Confirm the intended retention and
+  namespace policy for definitive source deletion before adding any removal; keep
+  unknown and unreadable legacy data recoverable.'
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T01:35:56-00:00
+references: []
+log_events:
+- time: 2026-12-03T01:35:56-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
