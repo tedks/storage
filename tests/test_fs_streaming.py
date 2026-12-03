@@ -6593,6 +6593,66 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     self.backend.set_available(True)
                 self.assertEqual(self._read_whole(resolved.requested_path, 64), payload)
 
+    def test_range_retry_hands_its_saved_prefix_to_the_whole_copy(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        other_dir = self.temp_dir / "prefix-nonrange-replacement"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        manager = self.fs._streaming_manager
+        select = manager.select_stream_source
+        restore = self.fs._put_back_prefix
+
+        for durable_denial in (False, True):
+            with self.subTest(durable_denial=durable_denial):
+                name = f"prefix-range-switch-{durable_denial}.bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                initial_inode = cache_path.stat().st_ino
+                (self.backend_dir / name).write_bytes(b"prefix and remainder")
+                (other_dir / name).write_bytes(b"prefix and remainder")
+                if durable_denial:
+                    os.setxattr(cache_path, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+                probes = 0
+
+                def switch_to_nonrange(canonical_path):
+                    nonlocal probes
+                    probes += 1
+                    if probes == 2:
+                        self.backend.set_available(False)
+                    return select(canonical_path)
+
+                def restore_after_copy(*args):
+                    if durable_denial and not copy.called:
+                        return False  # An unnecessary, intermediate restore failed.
+                    return restore(*args)
+
+                path = resolved.requested_path
+                try:
+                    with patch.object(manager, "select_stream_source", side_effect=switch_to_nonrange), \
+                            patch.object(other, "supports_range_reads", return_value=False), \
+                            patch.object(other, "copy_to_local", side_effect=OSError(errno.EIO, "copy failed")) as copy, \
+                            patch.object(self.fs, "_set_aside_unindexed_prefix",
+                                         wraps=self.fs._set_aside_unindexed_prefix) as move, \
+                            patch.object(self.fs, "_put_back_prefix", side_effect=restore_after_copy), \
+                            self.assertRaises(FuseOSError) as failed:
+                        self._read_whole(path, 64)
+                    self.assertEqual(failed.exception.errno, errno.EIO)
+                    self.assertEqual(probes, 2)
+                    copy.assert_called_once()
+                    move.assert_called_once()
+                    self._assert_prefix_restored(cache_path)
+                    self.assertEqual(cache_path.stat().st_ino, initial_inode)
+                    if durable_denial:
+                        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+                        with self.assertRaises(FuseOSError) as denied:
+                            self._read_whole(path, 64)
+                        self.assertEqual(denied.exception.errno, errno.EACCES)
+                    else:
+                        self.assertEqual(self._read_whole(path, 64), b"prefix")
+                finally:
+                    self.backend.set_available(True)
+
     def test_alternate_member_denial_preserves_the_original_offline_prefix(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR
 
