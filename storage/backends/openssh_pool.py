@@ -391,9 +391,11 @@ class OpenSSHSessionPool:
             self._closed = True
             budget, self._budget = self._budget, None
             self._cond.notify_all()
-        self._master.close()
-        if budget is not None and budget.idle is not None:
-            budget.idle.close()
+        try:
+            if budget is not None and budget.idle is not None:
+                budget.idle.close()
+        finally:
+            self._master.close()
 
     def check(self, _reason):
         with self._cond:

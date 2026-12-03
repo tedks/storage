@@ -64,6 +64,10 @@ class CommandChannelClosed(EOFError):
     """A command channel closed without EOF or an exit status."""
 
 
+class SSHTransportError(ConnectionError):
+    """A known failure to establish or retain the SSH transport."""
+
+
 class MemberUnavailable(ConnectionError):
     """The pool could not serve a request: the member is down, closed, its
     reconnect is in progress, or no channel came free in time.
@@ -133,7 +137,7 @@ def _verdict(exc: Optional[BaseException]) -> _Verdict:
         return _Verdict.HEALTHY
     if isinstance(exc, (socket.timeout, CommandChannelClosed)):
         return _Verdict.PROBE
-    if isinstance(exc, EOFError):
+    if isinstance(exc, (EOFError, SSHTransportError)):
         return _Verdict.TRANSPORT
     if isinstance(exc, paramiko.SSHException):
         # paramiko's SFTP client reports a lost connection this way too

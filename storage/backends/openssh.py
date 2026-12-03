@@ -19,6 +19,7 @@ import paramiko
 
 from ._openssh_supervisor import open_pidfd, signal_pidfd
 from .ssh_mux import _MAX_CONTROL_PATH, _private_base, default_base_dirs
+from .ssh_pool import SSHTransportError
 
 # OpenSSH PROTOCOL.mux version 4. Passenger clients pass three local file
 # descriptors and keep their control socket open for the session's lifetime.
@@ -37,11 +38,11 @@ _SHUTDOWN_TIMEOUT = 2.0
 _SFTP_CLOSE_TIMEOUT = 0.5
 
 
-class MasterLost(ConnectionError):
+class MasterLost(SSHTransportError):
     """The generation's control socket no longer answers."""
 
 
-class MasterStartError(ConnectionError):
+class MasterStartError(SSHTransportError):
     """OpenSSH did not establish a usable authenticated master."""
 
 

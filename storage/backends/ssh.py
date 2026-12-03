@@ -278,6 +278,8 @@ class _SharedTransport:
     def attach(self, name: str) -> Optional[RootAvailability]:
         with self._lock:
             if self._retired:
+                if self._roots:
+                    raise MemberUnavailable("SSH transport teardown is incomplete")
                 return None
             root = RootAvailability(name)
             self._roots.add(root)
@@ -288,10 +290,11 @@ class _SharedTransport:
             if root not in self._roots:
                 return
             self.pool.close_root(root)
-            self._roots.remove(root)
-            if not self._roots:
+            if len(self._roots) == 1:
                 self._retired = True
+                # Keep the last root responsible for retrying a failed close.
                 self.pool.close()
+            self._roots.remove(root)
 
 
 class SSHTransportRegistry:
