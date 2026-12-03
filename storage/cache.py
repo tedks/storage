@@ -243,6 +243,8 @@ class CacheManager:
         self._whole_file_temps: dict[Path, int] = {}
         self._streaming_fds: dict[int, _PartialCharge] = {}
         self._cached_streaming_descriptors: dict[int, _PartialCharge] = {}
+        self._ungranted_streaming_fds: dict[int, Tuple[int, int]] = {}
+        self._scanned_untracked_partials: dict[Tuple[int, int], int] = {}
         # Serialize opening an ordinary handle with settling its session's
         # charge. Allocation itself does not wait for this lock.
         self.descriptor_accounting_lock = threading.Lock()
@@ -422,6 +424,13 @@ class CacheManager:
         that overlaps writes does not make each of them rescan again."""
         total = sum(charge.bytes for charge in self._streaming_fds.values())
         seen = self._held_identities()
+        # Ungranted descriptors can hold a positive fallback measurement.
+        # If a name disappears during a scan, keep that last measurement
+        # until the descriptor closes or takes a tracked grant.
+        ungranted = {
+            identity: self._scanned_untracked_partials.get(identity, 0)
+            for identity in self._ungranted_streaming_fds.values()
+        }
         keyed = {}
         for record in self._in_flight.values():
             record.scan_base = None
@@ -441,14 +450,19 @@ class CacheManager:
                 if st.st_nlink > 1:
                     seen.add(identity)
                 record = keyed.get(identity)
-                if record is None:
+                if record is None and identity not in ungranted:
                     total += self._path_data_bytes(path, st)
                     continue
                 measured, exact = self._path_measure(path, st)
-                total += measured
-                if exact and st.st_nlink == 1:
+                if record is not None and exact and st.st_nlink == 1:
                     record.scan_base = measured
-        return total
+                if identity in ungranted:
+                    if exact or measured:
+                        ungranted[identity] = measured
+                else:
+                    total += measured
+        self._scanned_untracked_partials = {identity: charge for identity, charge in ungranted.items() if charge}
+        return total + sum(self._scanned_untracked_partials.values())
 
     def _ensure_size_current_locked(self):
         """Refresh tracked size if it has been marked dirty by direct writes.
@@ -623,6 +637,20 @@ class CacheManager:
         atomic under the GIL.
         """
         self._size_dirty = True
+
+    def replace_streaming_orphan(self, staging_path: Path, partial_path: Path):
+        """Replace an orphan with a sparse staging file and invalidate its tree charge.
+
+        The caller holds the streaming registry lock before the cache lock.
+        Grants hold the cache lock so
+        they see either the old inode's charge or the need to reconcile it.
+        A descriptor that still holds the old inode keeps its charge.
+        """
+        with self._lock:
+            try:
+                os.replace(staging_path, partial_path)
+            finally:
+                self._size_dirty = True
 
     def note_evictable_change(self):
         """Forget a remembered victim shortfall: a copy may be evictable now
@@ -1291,6 +1319,12 @@ class CacheManager:
             )
         return False
 
+    def register_ungranted_streaming_fd(self, fd: int):
+        """Remember a session inode before its first tracked grant."""
+        with self._lock:
+            st = os.fstat(fd)
+            self._ungranted_streaming_fds[fd] = (st.st_dev, st.st_ino)
+
     def write_streaming_chunk(self, fd: int, offset: int, data: bytes) -> bool:
         """Keep a chunk when its new data blocks fit, else leave the inode alone.
 
@@ -1338,8 +1372,12 @@ class CacheManager:
                 if charge.bytes > st.st_blocks * 512:
                     return self._grants_unavailable("the filesystem reports sparse holes as data")
                 # The tree scan counted this inode at its path; from here it
-                # is counted through the descriptor, at the same bytes.
+                # is counted through the descriptor. A prior conservative
+                # count of an untracked partial may include other sectors.
                 self._streaming_fds[fd] = charge
+                self._ungranted_streaming_fds.pop(fd, None)
+                if charge.identity in self._scanned_untracked_partials:
+                    self._size_dirty = True
             if charge.direct:
                 return False
             self._ensure_size_current_locked()
@@ -1401,17 +1439,22 @@ class CacheManager:
         same published inode can outlive the session. Transfer its one charge
         to a remaining ordinary descriptor until the last one closes.
 
-        An unlinked inode's charge is released. A named one moves into tree
-        accounting: with one name, the charge becomes what the scan counts
-        for it; otherwise, or while a direct change to it is in flight
-        (whose settlement then rescans), the next allocation rescans. Either way a copy may
-        be evictable now, so a remembered shortfall is forgotten.
+        An unlinked inode's charge is released. A named inode, including an
+        orphan left by a failed unlink, moves into tree accounting. With one
+        name and no direct change in flight, use the tree scan's measure for
+        that inode. If the total is already stale or that measure is unsafe,
+        the next allocation rescans. A copy may be evictable now, so forget
+        a remembered shortfall.
         """
         with self.descriptor_accounting_lock, self._lock:
             self._cached_streaming_descriptors.pop(fd, None)
+            ungranted = self._ungranted_streaming_fds.pop(fd, None)
             charge = self._streaming_fds.pop(fd, None)
             try:
                 if charge is None:
+                    measured = self._scanned_untracked_partials.pop(ungranted, 0)
+                    if measured and os.fstat(fd).st_nlink == 0:
+                        self._current_size_bytes = max(0, self._current_size_bytes - measured)
                     return
                 successor = next((other for other, held in self._cached_streaming_descriptors.items()
                                   if held is charge), None)

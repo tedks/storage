@@ -1541,6 +1541,7 @@ class StreamingReadManager:
 
     def _discard_staging_file(self, io_fd: int, path: Path):
         # Best effort cleanup must preserve the failure which brought us here.
+        # Staging only sets the sparse length, so there are no data blocks.
         try:
             os.close(io_fd)
         except OSError:
@@ -1550,18 +1551,17 @@ class StreamingReadManager:
             path.unlink(missing_ok=True)
         except OSError:
             pass
-        self.cache_manager.mark_cache_size_dirty()
 
     def _discard_unregistered_prefetch_session(self, session: PrefetchSession):
-        self._close_streaming_session_resources(session)
-        with session.lock:
-            if session.detached:
-                return
         try:
+            with session.lock:
+                if session.detached:
+                    return
             session.partial_cache_path.unlink(missing_ok=True)
         except OSError:
             pass
-        self.cache_manager.mark_cache_size_dirty()
+        finally:
+            self._close_streaming_session_resources(session)
 
     @staticmethod
     def _claim_detach(session: PrefetchSession) -> bool:
@@ -1592,8 +1592,9 @@ class StreamingReadManager:
         short of finalizing; destroy refuses every open from its start, so
         no successor owns the path and the unlink is still ours.
 
-        Mark the scan stale for a removed name. A held inode remains
-        charged through its descriptor, including after replacement.
+        The cache keeps charging materialized blocks through the session
+        descriptor until it closes. If unlink fails, the named inode then
+        stays charged in the tree until replacement or startup cleanup.
         """
         self._remove_prefetch_session_locked(session)
         cleanup_error = None
@@ -1606,7 +1607,6 @@ class StreamingReadManager:
             self.logger.warning(
                 "streaming could not remove partial %s: %r", session.partial_cache_path, exc,
             )
-        self.cache_manager.mark_cache_size_dirty()
         return cleanup_error
 
     def _cleanup_prefetch_session(self, session: PrefetchSession, status: str):
@@ -1621,7 +1621,6 @@ class StreamingReadManager:
             if claimed:
                 self._unregister_and_unlink(session)
         self._close_streaming_session_resources(session)
-        self.cache_manager.mark_cache_size_dirty()
 
     def _install_partial(self, session: PrefetchSession) -> str:
         """Move the session's partial to the final cache path unless that path is taken.
@@ -1710,7 +1709,6 @@ class StreamingReadManager:
             session.condition.notify_all()
         self._log_streaming_state_change(session, self._snapshot_streaming_state(
             session, "superseded" if outcome == "taken" else outcome))
-        self.cache_manager.mark_cache_size_dirty()
         if should_close:
             self._close_streaming_session_resources(session)
 
@@ -2620,6 +2618,7 @@ class StreamingReadManager:
                 refcount=1,
                 member_stat=member_stat,
             )
+            self.cache_manager.register_ungranted_streaming_fd(io_fd)
         except BaseException as exc:
             self._discard_staging_file(io_fd, staging_path)
             if isinstance(exc, MemoryError):
@@ -2631,7 +2630,6 @@ class StreamingReadManager:
         # file) is this open's: every way out below that does not register
         # it discards it, whatever was raised.
         registered = False
-        replaced_orphan = False
         try:
             with self.prefetch_sessions_lock:
                 if self._destroying:
@@ -2646,10 +2644,13 @@ class StreamingReadManager:
                     # A concurrent fill or local writer already owns the final path.
                     return self._final_path_outcome(canonical_path, final_cache_path)
                 # No registered session owns the name. An orphan left by an
-                # earlier unlink failure can be replaced safely here.
+                # earlier unlink failure can be replaced safely here. Only
+                # replacing a name can change the tree's data-block charge.
                 try:
-                    replaced_orphan = os.path.lexists(partial_cache_path)
-                    os.replace(staging_path, partial_cache_path)
+                    if os.path.lexists(partial_cache_path):
+                        self.cache_manager.replace_streaming_orphan(staging_path, partial_cache_path)
+                    else:
+                        os.replace(staging_path, partial_cache_path)
                 except OSError as exc:
                     self.report_open_error("cache_register", exc)
                     raise
@@ -2662,10 +2663,6 @@ class StreamingReadManager:
 
         # Registered: the caller owns the ref, and bookkeeping does not fail the open.
         try:
-            # A new sparse partial holds no blocks; only an orphan it
-            # replaced changes what the tree holds.
-            if replaced_orphan:
-                self.cache_manager.mark_cache_size_dirty()
             self._record_streaming_stat("streaming_sessions_started", 1)
             self.logger.info(
                 "streaming session started for %s via backend %s (size=%d, chunk=%d)",
@@ -2741,7 +2738,6 @@ class StreamingReadManager:
 
     def _complete_cancellation(self, session: PrefetchSession, idle: bool):
         self._log_streaming_state_change(session, self._snapshot_streaming_state(session, "cancelled"))
-        self.cache_manager.mark_cache_size_dirty()
         if idle:
             self._cleanup_cancelled_session(session)
             self._close_cancelled_download(session)
