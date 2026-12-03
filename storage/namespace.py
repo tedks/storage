@@ -196,8 +196,10 @@ class NamespaceService:
         # and where both are taken listing_lock nests inside dir_cache_lock:
         # forget_listed_attrs runs under the cache, index and descriptor
         # locks (eviction and invalidation) or the index lock (a write).
-        # listing_lock is a leaf: it is held only for dictionary
-        # updates, never across I/O or while taking another lock.
+        # listing_lock is held only for dictionary operations. Choosing a
+        # progressive owner also takes _listing_executors_lock inside it to
+        # transfer member receivers. No code takes those locks in reverse
+        # order, and receiver callbacks run outside both locks.
         self.listing_lock = Lock()
         # Per-directory member attributes from the last listing:
         # getattr answers from it while the listing is fresh or stale (see
@@ -1041,7 +1043,7 @@ class NamespaceService:
         parent = resolved.parent_dir
         name = Path(resolved.canonical_path).name
         # Availability first: is_available() may do more than read a flag,
-        # and the walk below runs under listing_lock, which is a leaf.
+        # and the walk below runs under listing_lock without taking other locks.
         available = [
             backend_name for backend_name, backend in backend_iter
             if backend and backend.is_available()
@@ -1364,7 +1366,7 @@ class NamespaceService:
 
         The refresh counts as a listing in flight from now, so an
         invalidation while it waits or runs keeps its result unpublished.
-        Takes listing_lock and then _listing_executors_lock, never nested.
+        Registers under listing_lock, then acquires the executor separately.
         """
         with self.listing_lock:
             if path in self._background_refreshes or path in self._first_publications:
