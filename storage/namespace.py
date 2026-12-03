@@ -1643,7 +1643,10 @@ class NamespaceService:
             # moved is set) keeps the intent.
             attempted = moved = False
             try:
-                with self.state_manager.metadata_lock:
+                with self.state_manager.access_lock, self.state_manager.metadata_lock:
+                    # Flush against the old rows and keep demand marks out
+                    # until the cache, metadata and descriptors all move.
+                    self.state_manager.flush_access_times()
                     # A directory whose files were all evicted is empty in the
                     # cache, so the cache rename of a directory would replace
                     # it; its rows are the only record of those files. (A file

@@ -716,15 +716,16 @@ Configuration is hierarchical - child directories inherit from parents, with the
 7. Limits of a missed-rename repair: a file that was not cached when its rename was missed can be readable on that member only under the old name; every rename with a member target first writes an intent record, so one fails, with nothing changed, if the cache refuses it (full, no `user.*` xattrs, or a record over 1 MiB, far beyond two PATH_MAX paths, ENAMETOOLONG); a rename interrupted before it settles leaves its intent fencing every target member until resolved
 
 **Cache Management:**
-1. Track file access times for LRU
+1. Track file access order for LRU. The index's access stamp keeps advancing through wall-clock corrections and is used only for ordering.
 2. Evict clean files when space needed
-3. Prefer evicting recomputable files
+3. Evict the least recently accessed non-recomputable files first. Reclaim recomputable files in the same access order by truncating them in place to preserve their xattrs.
 4. Never evict dirty (unsynced) files
 
 **Metadata and Recovery:**
 1. File/directory policy remains xattr-defined via `user.storage.config`
 2. Cached files persist cache-local metadata in `user.storage.metadata`
 3. SQLite stores rebuildable acceleration state such as cache locations and LRU ordering
+   - The first open by a build with demand-access eviction adds an eviction hint to the index (the `cache_absent` column, the `idx_cache_eviction_candidates` index and the `files_cache_absent_clear` trigger); each mount clears the hints at startup. Before running an older build on that index again, stop the mount and drop all three; the SQL is next to the migration in `storage/state.py`.
 4. `storage debug rebuild-index` reconstructs cache-backed rows quickly from cache files plus xattrs
 5. `storage debug reprobe-locations` explicitly repopulates non-cache member rows for the rebuilt file set using the cache root to keep `user.storage.metadata` authoritative
 6. `storage debug verify-index` audits the cache/index boundary without mutating state

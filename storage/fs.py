@@ -307,11 +307,15 @@ class StorageFS(Operations):
             if max_foreground_operations is not None else None
         )
         self.state_manager = StateManager(str(state_db))
+        # Eviction hints never outlive the process that set them (see
+        # StateManager.reset_cache_absent). Clearing a mark is always safe:
+        # it only costs a rescan of that row, whoever else uses the index.
+        self.state_manager.reset_cache_absent()
         self.cache_manager = CacheManager(
             cache_root, self.state_manager, cache_size,
             bulk_cold_copies=bulk_cold_copies,
         )
-        self.cache_manager.descriptor_guard = self._descriptor_guard
+        self.cache_manager.descriptor_guard = self._eviction_descriptor_guard
         # Before any worker, eviction or FUSE request (docs/member-rename-repairs.md).
         self.cache_manager.recover_views(list(backends))
         self.replication_manager = ReplicationManager(self.state_manager, backends)
@@ -555,8 +559,8 @@ class StorageFS(Operations):
                 yield held
 
     @contextlib.contextmanager
-    def _descriptor_guard(self, virtual_path: str):
-        """Hold _fd_lock and yield whether a non-prefetch descriptor is open on the path.
+    def _descriptor_guard(self, virtual_path: str, *, include_prefetch: bool = False):
+        """Hold _fd_lock and yield whether a descriptor is open on the path.
 
         Eviction stats and unlinks the cache file inside this, so no open()
         can slip a descriptor onto the file in between: open() takes
@@ -569,9 +573,22 @@ class StorageFS(Operations):
         """
         with self._fd_lock:
             yield any(
-                entry.canonical_path == virtual_path and entry.prefetch_session is None
+                entry.canonical_path == virtual_path and (include_prefetch or entry.prefetch_session is None)
                 for entry in self._fd_map.values()
             )
+
+    def _eviction_descriptor_guard(self, virtual_path: str):
+        """The descriptor guard eviction uses: prefetch descriptors pin the path too.
+
+        Differs on purpose from _has_open_descriptor and this guard's
+        default, which do not count a prefetch session's descriptor as
+        open (_invalidate_file_cache skips them too: a member change
+        unlinks the copy, and the reader keeps its inode). Eviction must
+        count them: a streaming descriptor can still be open after its
+        inode is installed in the cache, and its reads are demand
+        accesses, so the path stays pinned until release.
+        """
+        return self._descriptor_guard(virtual_path, include_prefetch=True)
 
     def _has_open_descriptor(self, virtual_path: str) -> bool:
         """Whether any descriptor other than a prefetch session is open on the path."""
@@ -2017,7 +2034,6 @@ class StorageFS(Operations):
         # Check if already cached
         if self.cache_manager.is_cached(resolved.requested_path):
             if not resolved.backend_name:
-                self.cache_manager.mark_accessed(resolved.requested_path)
                 # A CLEAN row older than the file means a write's row update
                 # was lost; the file is dirty whatever the row says.
                 self.cache_manager.heal_stale_clean(canonical_path, cache_path)
@@ -2108,11 +2124,13 @@ class StorageFS(Operations):
                     if not metadata:
                         if config is None:  # the row went meanwhile
                             config = self._get_config(canonical_path)
+                        # A fill alone does not count. _open records access
+                        # once it actually has a descriptor.
                         metadata = FileMetadata(
                             virtual_path=canonical_path,
                             size=st.st_size,
                             checksum=None,
-                            last_access=time.time(),
+                            last_access=0.0,
                             last_modified=st.st_mtime,
                             sync_status=SyncStatus.CLEAN,
                             replica_count=config.replica_count,
@@ -2139,7 +2157,6 @@ class StorageFS(Operations):
                             metadata.dirty_generation,
                             size=st.st_size,
                             last_modified=st.st_mtime,
-                            last_access=time.time(),
                         )
                         metadata = self.state_manager.get_file_metadata(canonical_path) or metadata
                         self.cache_manager.sync_cache_metadata(
@@ -2184,8 +2201,10 @@ class StorageFS(Operations):
             )
 
             if result.success:
-                # File was recomputed successfully
-                self.cache_manager.mark_accessed(resolved.requested_path)
+                # A recipe can produce different bytes from the members'
+                # copies. Leave the existing content record alone on the
+                # first open. A later cached open heals a mismatching CLEAN
+                # row. A member fetch records its new cached stat immediately.
                 return True
 
         available_backends, _ = self._backend_availability()
@@ -2568,7 +2587,7 @@ class StorageFS(Operations):
 
                 vfd = self._fd_counter
                 self._fd_counter += 1
-                self._fd_map[vfd] = FDEntry(
+                entry = FDEntry(
                     virtual_path=resolved.requested_path,
                     cache_path=cache_path,
                     real_fd=real_fd,
@@ -2578,11 +2597,12 @@ class StorageFS(Operations):
                     prefetch_session=prefetch_session,
                     view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
                 )
+                self._fd_map[vfd] = entry
             if resolved.backend_name and flags & os.O_TRUNC:
-                self._mark_view_changed(cache_path, self._fd_map[vfd].view_ino)
+                self._mark_view_changed(cache_path, entry.view_ino)
 
             if resolved.backend_name is None:
-                self.cache_manager.mark_accessed(resolved.requested_path)
+                self._mark_demand_access(entry)
 
             return vfd
 
@@ -2633,7 +2653,7 @@ class StorageFS(Operations):
                 virtual_path=resolved.canonical_path,
                 size=0,
                 checksum=None,
-                last_access=time.time(),
+                last_access=self.state_manager.access_stamp(),
                 last_modified=time.time(),
                 sync_status=SyncStatus.DIRTY,
                 replica_count=config.replica_count,
@@ -2653,6 +2673,20 @@ class StorageFS(Operations):
 
         except OSError as e:
             raise FuseOSError(e.errno)
+
+    def _mark_demand_access(self, entry: FDEntry):
+        accessed_at = self.state_manager.access_stamp()
+        session = entry.prefetch_session
+        if session is not None:
+            with session.lock:
+                session.last_access = max(session.last_access, accessed_at)
+        # Finalize can take session.lock under the index lock, so release
+        # it before entering the access batch. Rename excludes that batch
+        # from the flush through descriptor repointing.
+        with self.state_manager.access_lock:
+            with self._fd_lock:
+                canonical_path = entry.canonical_path
+            self.cache_manager.mark_accessed(canonical_path, accessed_at=accessed_at)
 
     def read(self, path, size, offset, fh):
         """Read from a file"""
@@ -2680,7 +2714,7 @@ class StorageFS(Operations):
                 data = os.read(entry.real_fd, size)
 
             if entry.backend_name is None:
-                self.cache_manager.mark_accessed(path)
+                self._mark_demand_access(entry)
 
             return data
 
@@ -2707,15 +2741,14 @@ class StorageFS(Operations):
             self.cache_manager.mark_cache_size_dirty()
 
             if entry.backend_name is None:
-                self.cache_manager.mark_accessed(path)
-                # The path is read under the index lock, which a rename
-                # holds from the cache move until it has re-pointed the
-                # descriptors: the mark lands on the row that describes
-                # this file now, never on a path whose row has moved.
-                with self.state_manager.metadata_lock:
-                    with self._fd_lock:
-                        canonical_path, cache_path = entry.canonical_path, entry.cache_path
-                    self._mark_cache_file_dirty(canonical_path, cache_path)
+                # Keep the write's row update and access mark at the same
+                # name. Rename takes these locks before it moves either.
+                with self.state_manager.access_lock:
+                    with self.state_manager.metadata_lock:
+                        with self._fd_lock:
+                            canonical_path, cache_path = entry.canonical_path, entry.cache_path
+                        self._mark_cache_file_dirty(canonical_path, cache_path)
+                    self.cache_manager.mark_accessed(canonical_path)
 
             return written
 
@@ -3254,7 +3287,7 @@ class StorageFS(Operations):
                 virtual_path=link_path,
                 size=st.st_size,
                 checksum=None,
-                last_access=time.time(),
+                last_access=self.state_manager.access_stamp(),
                 last_modified=st.st_mtime,
                 sync_status=SyncStatus.DIRTY,
                 replica_count=config.replica_count,
