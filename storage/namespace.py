@@ -848,8 +848,12 @@ class NamespaceService:
                 backend_iter = list(self.backends.items())
 
             listed = self._listed_attrs(resolved, backend_iter, read_lookup=read_lookup)
+            read_hints = None
             if listed is LISTED_MISSING:
-                if not read_lookup or not self.read_source_hints(resolved)[0]:
+                if not read_lookup:
+                    raise FuseOSError(errno.ENOENT)
+                read_hints = self.read_source_hints(resolved)
+                if not read_hints[0]:
                     raise FuseOSError(errno.ENOENT)
                 listed = None  # a newer stat saw a copy after the listing
             if listed is not None:
@@ -872,24 +876,22 @@ class NamespaceService:
             # _stat_memo): a directory reached by path, whose parent was never
             # listed, would otherwise cost a member stat at every getattr.
             remembered, epoch = self._stat_memo_get(resolved.canonical_path, resolved.backend_name)
+            present, missing = (read_hints or self.read_source_hints(resolved)) if read_lookup else ({}, set())
             if remembered is not None:
-                # Not for a member that is down, as a listing's attributes
-                # are not (see _listed_attrs): the answer is the answering
-                # member's.
-                answered_by = self.backends.get(remembered.pop("_answered_by"))
-                if answered_by is not None and answered_by.is_available():
+                # A newer successful listing can displace this member's
+                # memo while another member's result is still unknown.
+                member = remembered.pop("_answered_by")
+                answered_by = self.backends.get(member)
+                if member not in missing and answered_by is not None and answered_by.is_available():
                     return remembered
 
-            missing = set()
-            if read_lookup:
-                present, missing = self.read_source_hints(resolved)
-                if len(present) == 1:
-                    (known, mode), = present.items()
-                    if mode is not None and stat.S_ISREG(mode):
-                        # Try a known regular file before a member that has
-                        # not listed. Multiple visible copies still use the
-                        # configured member order. Links keep readlink's order.
-                        backend_iter.sort(key=lambda item: item[0] != known)
+            if len(present) == 1:
+                (known, mode), = present.items()
+                if mode is not None and stat.S_ISREG(mode):
+                    # Try a known regular file before a member that has
+                    # not listed. Multiple visible copies still use the
+                    # configured member order. Links keep readlink's order.
+                    backend_iter.sort(key=lambda item: item[0] != known)
             failures = []
             unavailable = False
             for backend_name, backend in backend_iter:
