@@ -413,7 +413,15 @@ class RootAvailability:
         self.last_stall_at = float("-inf")
 
 
-def run_channel_command(chan, command: str, remaining) -> Tuple[Optional[int], bytes]:
+class _TransportProbe:
+    """One generation's liveness probe, shared by callers waiting for it."""
+
+    def __init__(self, generation: int):
+        self.generation = generation
+        self.answered: Optional[bool] = None
+
+
+def run_channel_command(chan, command: str, remaining) -> Tuple[int, bytes]:
     """Run a bounded command on an open exec channel and collect stdout."""
     run_bounded(chan, remaining(), lambda: chan.exec_command(command))
     transport = chan.get_transport()
@@ -430,12 +438,14 @@ def run_channel_command(chan, command: str, remaining) -> Tuple[Optional[int], b
                 raise RuntimeError(
                     f"command output exceeds {MAX_COMMAND_OUTPUT} bytes")
             chunks.append(data)
-        status = chan.exit_status if chan.status_event.wait(remaining()) else None
+        if not chan.status_event.wait(remaining()):
+            raise socket.timeout("no exit status before the command deadline")
+        status = chan.exit_status
     except socket.timeout as exc:
         # The command was started; a timeout from here on is the
         # command's unless the transport is gone (a connect or channel
-        # open that timed out never gets this far; run_command rechecks
-        # after the pool's probe, for a transport that only looked alive).
+        # open that timed out never gets this far; the pool probes to
+        # check whether an apparently active connection still answers).
         if transport is not None and transport.is_active():
             raise CommandTimeout(str(exc)) from exc
         raise
@@ -537,7 +547,7 @@ class MemberConnection:
         # was sent after that, so a burst of concurrent timeouts is one).
         self._stalls = 0
         self._last_stall_at = float("-inf")
-        self._probe_generation: Optional[int] = None
+        self._probe_in_flight: Optional[_TransportProbe] = None
         # The transport generation the lost-reserve warning was last logged
         # for, so it is said once per transport, not per refused channel.
         self._reserve_warned_generation = -1
@@ -786,8 +796,8 @@ class MemberConnection:
 
     def _probe(self, generation: int, exc: BaseException,
                stalled_since: Optional[float] = None,
-               root: Optional[RootAvailability] = None) -> None:
-        """Decide whether a timeout or channel error means the transport is dead.
+               root: Optional[RootAvailability] = None) -> bool:
+        """Return whether the current transport answered a liveness probe.
 
         stalled_since, for an SFTP request that timed out, is when that
         request was sent: if the transport answers, the request counts as a stall,
@@ -795,41 +805,46 @@ class MemberConnection:
         """
         with self._cond:
             if generation != self._generation or self._state is not _State.CONNECTED:
-                return
+                return False
             transport = self._transport
-            already_probing = self._probe_generation == generation
+            probe = self._probe_in_flight
+            already_probing = probe is not None and probe.generation == generation
             if already_probing:
-                finished = self._cond.wait_for(
-                    lambda: generation != self._generation or self._probe_generation != generation,
+                self._cond.wait_for(
+                    lambda: generation != self._generation or probe.answered is not None,
                     timeout=self.connect_timeout,
                 )
-                if not finished or generation != self._generation:
-                    return
+                if not probe.answered:
+                    return False
             else:
-                self._probe_generation = generation
+                probe = _TransportProbe(generation)
+                self._probe_in_flight = probe
         if not already_probing:
+            answered = False
             try:
                 chan = transport.open_session(timeout=self.connect_timeout)
             except paramiko.ChannelException:
-                pass  # refused, but the server answered
+                answered = True  # refused, but the server answered
             except Exception as probe_exc:
                 self._fail_transport(generation, probe_exc)
-                return
+                return False
             else:
                 _close_quietly(chan)
+                answered = True
             finally:
                 with self._cond:
-                    if self._probe_generation == generation:
-                        self._probe_generation = None
-                        self._cond.notify_all()
-        if stalled_since is None:
-            return
+                    probe.answered = answered
+                    if self._probe_in_flight is probe:
+                        self._probe_in_flight = None
+                    self._cond.notify_all()
         closables = None
         with self._cond:
             # The transport may have been replaced while the probe ran; a
             # stall on the old one says nothing about the new one.
             if generation != self._generation or self._state is not _State.CONNECTED:
-                return
+                return False
+            if stalled_since is None:
+                return True
             if root is not None:
                 if root.generation != generation:
                     root.generation = generation
@@ -844,9 +859,9 @@ class MemberConnection:
                         self.logger.warning(
                             "SSH member %s: requests timed out on a live connection; "
                             "backing off this root", root.name)
-                return
+                return True
             if stalled_since <= self._last_stall_at:
-                return  # part of a burst already counted
+                return True  # part of a burst already counted
             self._stalls += 1
             self._last_stall_at = time.monotonic()
             stalls = self._stalls
@@ -858,12 +873,13 @@ class MemberConnection:
         if closables is None:
             self.logger.debug("SSH member %s: transport answered a probe after %r",
                               self.name, exc)
-            return
+            return True
         self.logger.warning(
             "SSH member %s: %d requests in a row timed out while the connection "
             "answered (last: %r); marking it unavailable", self.name, stalls, exc)
         self._close_all(closables)
         self._notify_availability(False)
+        return False
 
     def check(self, reason: BaseException) -> None:
         """Probe the current transport; close it if it does not answer.
@@ -878,11 +894,11 @@ class MemberConnection:
 
     def _after_error(self, generation: int, verdict: _Verdict, exc: BaseException,
                      stalled_since: Optional[float] = None,
-                     root: Optional[RootAvailability] = None) -> None:
+                     root: Optional[RootAvailability] = None) -> bool:
         if verdict is _Verdict.TRANSPORT:
             self._fail_transport(generation, exc)
-        elif verdict is _Verdict.PROBE:
-            self._probe(generation, exc, stalled_since, root)
+            return False
+        return self._probe(generation, exc, stalled_since, root)
 
     def _shrink_locked(self, generation: int, kind: str, pending: int = 0) -> None:
         """A channel was refused: cap the pool at what the server allowed.
@@ -1328,11 +1344,13 @@ class MemberConnection:
                     # The open itself got no reply or found the transport gone.
                     verdict = _Verdict.TRANSPORT
                 if verdict >= _Verdict.PROBE:
-                    self._after_error(generation, verdict, body_error)
+                    answered = self._after_error(generation, verdict, body_error)
+                    if isinstance(body_error, CommandTimeout) and not answered:
+                        raise socket.timeout(str(body_error)) from body_error
 
     def run_command(self, command: str, timeout: float, *,
-                    root: Optional[RootAvailability] = None) -> Tuple[Optional[int], bytes]:
-        """Run command on an exec channel; return (exit status or None, stdout).
+                    root: Optional[RootAvailability] = None) -> Tuple[int, bytes]:
+        """Run command on an exec channel; return (exit status, stdout).
 
         The whole command, its output and its exit status are bounded by one
         timeout, and output above MAX_COMMAND_OUTPUT is refused. Stderr is not
@@ -1346,25 +1364,8 @@ class MemberConnection:
                 raise socket.timeout(f"command did not finish within {timeout}s")
             return left
 
-        transport = None
-        try:
-            with self.exec_channel(timeout, root=root) as chan:
-                transport = chan.get_transport()
-                return run_channel_command(chan, command, remaining)
-        except CommandTimeout as exc:
-            # exec_channel probed the transport on the way out; one the probe
-            # dropped (a half-open connection) was the cause, not the command.
-            if not self._is_current_transport(transport):
-                raise socket.timeout(str(exc)) from exc
-            raise
-
-    def _is_current_transport(self, transport) -> bool:
-        with self._cond:
-            return (
-                transport is not None
-                and self._state is _State.CONNECTED
-                and self._transport is transport
-            )
+        with self.exec_channel(timeout, root=root) as chan:
+            return run_channel_command(chan, command, remaining)
 
     # ------------------------------------------------------------------ #
     # Introspection for tests and diagnostics

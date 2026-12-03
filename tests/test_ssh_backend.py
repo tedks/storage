@@ -2652,6 +2652,63 @@ class TestSSHBackendOnThePool(_BackendTestCase):
                 backend._pool.run_command("xxh128sum /data/movie.bin", 5.0)
         self.assertNotIsInstance(raised.exception, CommandTimeout)
 
+    def test_checksum_stays_retryable_when_joined_probe_is_inconclusive(self):
+        backend = self._new_backend()
+        pool = backend._pool
+        pool.run_command("true", 5.0)  # connected
+        sessions_opened = self.server.transport.sessions_opened
+
+        def stalled(chan, size):
+            raise socket.timeout("timed out")
+
+        started = threading.Event()
+        release = threading.Event()
+        caller = threading.current_thread()
+
+        def hold_sibling_probe(_timeout):
+            if threading.current_thread() is not caller:
+                started.set()
+                if not release.wait(5):
+                    raise AssertionError("test did not release sibling probe")
+
+        self.server.transport.open_hook = hold_sibling_probe
+        sibling = _InThread(lambda: pool.check(socket.timeout("sibling timed out")))
+        try:
+            self.assertTrue(started.wait(5))
+            with patch.object(pool._cond, "wait_for", return_value=False) as wait, \
+                    patch.object(_FakeChannel, "recv", stalled):
+                with self.assertRaises(socket.timeout) as raised:
+                    backend.get_fast_checksum("/movie.bin", allow_download=False)
+            self.assertNotIsInstance(raised.exception, CommandTimeout)
+            wait.assert_called_once()
+            self.assertEqual(self.server.transport.sessions_opened, sessions_opened + 1)
+        finally:
+            release.set()
+            self.assertTrue(sibling.join(5))
+        self.assertIsNone(sibling.error)
+        self.assertEqual(self.server.transport.sessions_opened, sessions_opened + 2)
+        self.assertEqual(pool.snapshot()["connects"], 1)
+
+    def test_checksum_probes_transport_when_exit_status_deadline_expires(self):
+        backend = self._new_backend()
+        backend._pool.run_command("true", 5.0)  # connected
+
+        def eof_before_link_stalls(chan, size):
+            # EOF arrived but the status deadline did not yield an answer.
+            chan.eof_received = True
+            chan.status_event = SimpleNamespace(wait=lambda _timeout: False)
+
+            def half_open(_timeout):
+                raise socket.timeout("probe")
+
+            chan.transport.open_hook = half_open
+            return b""
+
+        with patch.object(_FakeChannel, "recv", eof_before_link_stalls):
+            with self.assertRaises(socket.timeout) as raised:
+                backend.get_fast_checksum("/movie.bin", allow_download=False)
+        self.assertNotIsInstance(raised.exception, CommandTimeout)
+
     def test_run_command_on_a_transport_that_died_is_not_an_answer(self):
         backend = self._new_backend()
 
