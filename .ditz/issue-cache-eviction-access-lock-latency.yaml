@@ -1,12 +1,12 @@
 id: cache-eviction-access-lock-latency
-title: Keep unrelated read completion responsive during reclamation
-desc: 'PR #187''s Opus review at 495c97c observed that the access lock spans per-victim
-  unlink/truncate and index work, so a completed read on another path can wait on
-  reclaim I/O. Audit and measure with an unrelated-reader regression. The lock currently
-  keeps a pending or committed access visible through victim selection. A change must
-  retain protection for a victim read and released before revalidation, and preserve
-  the access/index/descriptor lock order. This per-victim read boundary is distinct
-  from the first pressure walk''s cache-lock duration.'
+title: Keep unrelated reads responsive during cache reclamation, writes and rename
+desc: 'PR #187''s Opus review found that the access lock spans local per-victim unlink/truncate
+  and index work, local ordinary write publication, and local rename from flush through
+  descriptor repoint. Thus an unrelated read or open can wait on local I/O and a directory
+  rename''s metadata loop. Audit these paths and measure with unrelated-reader regressions.
+  Preserve the pending and committed victim access recheck, source recency through
+  rename, and the access/index/descriptor lock order. Member I/O is outside the added
+  access lock. This work is distinct from the first pressure walk''s cache-lock duration.'
 type: task
 component: cache
 release:
@@ -19,4 +19,12 @@ log_events:
 - time: 2026-12-03T00:34:13-00:00
   who: Ted Smith
   what: created
+  comment: ""
+- time: 2026-12-03T00:45:04-00:00
+  who: Ted Smith
+  what: changed title
+  comment: ""
+- time: 2026-12-03T00:45:04-00:00
+  who: Ted Smith
+  what: updated description
   comment: ""
