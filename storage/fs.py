@@ -2346,8 +2346,6 @@ class StorageFS(Operations):
         if resolved.backend_name:
             backend = self.backends.get(resolved.backend_name)
 
-            # The probe stays outside the try: its errors propagate, as
-            # they always have; only a failed transfer falls back below.
             if backend:
                 try:
                     outcome = self.cache_manager.cache_file_result(
@@ -2358,7 +2356,11 @@ class StorageFS(Operations):
                         return True
                 except (BulkCapacityCancelled, BulkCapacityTimeout):
                     raise
+                except FileNotFoundError:
+                    pass
                 except Exception as exc:
+                    if regular_file_stat(cache_path) is not None:
+                        return True
                     raise FuseOSError(member_failure_errno(exc)) from exc
 
             # Graceful fallback when a cached copy already exists locally.
@@ -2759,8 +2761,10 @@ class StorageFS(Operations):
                 raise FuseOSError(errno.EINTR) from exc
             except BulkCapacityTimeout as exc:
                 raise FuseOSError(errno.EAGAIN) from exc
+            except FuseOSError:
+                raise
             except Exception as exc:
-                if isinstance(exc, (PermissionError, ConnectionError)) or is_connection_error(exc):
+                if isinstance(exc, OSError) or is_connection_error(exc):
                     raise FuseOSError(member_failure_errno(exc)) from exc
                 raise
             finally:

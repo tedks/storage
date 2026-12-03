@@ -18,7 +18,7 @@ from enum import Enum
 from typing import Callable, ContextManager, Optional, List, Set
 
 from .backends.base import Backend, bulk_request
-from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error
+from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, member_failure_errno
 from .cache_metadata import (
     PARTIAL_SUFFIX, PREFIX_XATTR, copy_member_attributes, regular_file_stat, write_cache_metadata,
 )
@@ -535,7 +535,7 @@ class CacheManager:
             backend: Backend to download from
             source_virtual_path: Virtual path to read from backend (defaults to virtual_path)
             member_stat: Pre-transfer probe, or None for a failed probe. If omitted, probe here.
-            strict_source: Preserve permission and connection errors for an open.
+            strict_source: Preserve transfer failures other than disappearance.
 
         Returns:
             Whether this copy was installed, another copy won, or the fetch failed.
@@ -563,8 +563,8 @@ class CacheManager:
         except (BulkCapacityCancelled, BulkCapacityTimeout):
             raise
         except Exception as e:
-            if strict_source and (isinstance(e, (PermissionError, ConnectionError)) or is_connection_error(e)):
-                raise
+            if strict_source and not isinstance(e, FileNotFoundError):
+                raise OSError(member_failure_errno(e), str(e)) from e
             print(f"Error caching {virtual_path} from {backend.name}: {e}")
             return CacheFetch.FAILED
 

@@ -314,34 +314,32 @@ class NamespaceService:
             self.entry_attrs[path] = (float("-inf"), attrs, set(unknown) | invalidated)
             self._fresh_members[path] = set()
 
-    def _persist_observation(self, path, snapshot, names):
+    def _persist_observation(self, path, names):
+        """Write a published base while child invalidations are excluded."""
         if not names or self._listing_shut_down:
             return
         try:
-            with self._observation_lock:
-                with self.listing_lock:
-                    if self.readdir_snapshot.get(path) is not snapshot:
-                        return
-                    listing = self.entry_attrs.get(path)
-                    if listing is None:
-                        return
-                    _, attrs, unknown = listing
-                    attrs = {member: dict(entries) for member, entries in attrs.items()}
-                    unknown = set(unknown)
-                # A mutation can leave an unconfirmed name in the memory
-                # view. Only usable positives should survive a restart.
-                names = {member: sorted(entries - unknown) for member, entries in names.items()}
-                record = json.dumps([self._observation_identity, names, attrs, sorted(unknown)])
-                self.state_manager.store_directory_observation(path, record, self.listing_limit)
+            with self.listing_lock:
+                listing = self.entry_attrs.get(path)
+                if listing is None:
+                    return
+                _, attrs, unknown = listing
+                attrs = {member: dict(entries) for member, entries in attrs.items()}
+                unknown = set(unknown)
+            # A mutation can leave an unconfirmed name in the memory
+            # view. Only usable positives should survive a restart.
+            names = {member: sorted(entries - unknown) for member, entries in names.items()}
+            record = json.dumps([self._observation_identity, names, attrs, sorted(unknown)])
+            self.state_manager.store_directory_observation(path, record, self.listing_limit)
         except (OSError, sqlite3.Error, TypeError) as exc:
             self.logger.debug("Could not save directory observation: %r", exc)
 
     def _drop_observations(self, *paths, subtree=None, all_paths=False):
+        """Drop durable views with the observation lock held."""
         try:
-            with self._observation_lock:
-                self.state_manager.delete_directory_observations(
-                    paths, subtree=subtree, all_paths=all_paths,
-                )
+            self.state_manager.delete_directory_observations(
+                paths, subtree=subtree, all_paths=all_paths,
+            )
         except (OSError, sqlite3.Error) as exc:
             self.logger.debug("Could not discard directory observation: %r", exc)
 
@@ -513,10 +511,10 @@ class NamespaceService:
         def under(key: str) -> bool:
             return key == canonical or key.startswith(prefix)
 
-        with self.dir_cache_lock:
-            for key in [k for k in self.dir_cache if under(k)]:
-                del self.dir_cache[key]
-            with self.listing_lock:
+        with self._observation_lock:
+            with self.dir_cache_lock, self.listing_lock:
+                for key in [k for k in self.dir_cache if under(k)]:
+                    del self.dir_cache[key]
                 for key in self._listings_in_flight:
                     if under(key):
                         self._listing_generation[key] += 1
@@ -527,7 +525,7 @@ class NamespaceService:
                 self._drop_stat_memo_locked(
                     {k for k in self._stat_memo if under(k)} | {canonical},
                     everything_below=True)
-        self._drop_observations(subtree=canonical)
+            self._drop_observations(subtree=canonical)
 
     def invalidate_all_listings(self):
         """Drop every listing and remembered stat (a watcher's events may
@@ -535,9 +533,9 @@ class NamespaceService:
 
         A listing in flight began before now, so it is not published.
         """
-        with self.dir_cache_lock:
-            self.dir_cache.clear()
-            with self.listing_lock:
+        with self._observation_lock:
+            with self.dir_cache_lock, self.listing_lock:
+                self.dir_cache.clear()
                 for key in self._listings_in_flight:
                     self._listing_generation[key] += 1
                 for table in (self.readdir_snapshot, self._view_inputs,
@@ -548,7 +546,7 @@ class NamespaceService:
                 self._stat_dropped.clear()
                 self._stat_epoch += 1
                 self._stat_floor = self._stat_epoch
-        self._drop_observations(all_paths=True)
+            self._drop_observations(all_paths=True)
 
     def expire_parent_observation(self, parent):
         with self.listing_lock:
@@ -1937,8 +1935,10 @@ class NamespaceService:
         # published listing. Checked and stored under listing_lock, so
         # forget_listed_attrs (which takes only listing_lock) cannot bump
         # in between.
-        with self.dir_cache_lock:
-            with self.listing_lock:
+        # Hold the observation lock from publication through writing the
+        # base. A later child mutation must edit that base via its delta.
+        with self._observation_lock:
+            with self.dir_cache_lock, self.listing_lock:
                 if (
                     self._listing_generation[path] == ticket.generation
                     # Manual checksum verification may scan concurrently,
@@ -2038,9 +2038,9 @@ class NamespaceService:
                     for dir_path in unlisted[:excess]:
                         del self.dir_cache[dir_path]
 
-        if published_snapshot is not None:
-            self._persist_observation(path, published_snapshot, member_entries)
-            return ordered_entries
+            if published_snapshot is not None:
+                self._persist_observation(path, member_entries)
+                return ordered_entries
         if current_snapshot is not None:
             return self._served_snapshot(path, current_snapshot)
         raise _SupersededListing()

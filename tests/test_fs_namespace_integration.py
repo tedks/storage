@@ -232,6 +232,20 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
             self.assertEqual(errno.EACCES, failure.exception.errno)
             self.assertFalse((self.cache / "here/conflict.second").exists())
 
+    def test_whole_file_transfer_preserves_nonabsence_failure(self):
+        first, second = self.members
+        (first / "here/both").write_bytes(b"one")
+        (second / "here/both").write_bytes(b"four")
+        self.assertIn("both.first", self.fs.readdir("/here", 0))
+        for target in ("/here/both", "/here/both.first"):
+            for failure, expected in ((OSError("remote read failed"), errno.EIO),
+                                      (OSError(errno.ENOSPC, "cannot stage the file"), errno.ENOSPC)):
+                with self.subTest(target=target, error=expected), \
+                     patch.object(self.backends["first"], "copy_to_local", side_effect=failure):
+                    with self.assertRaises(FuseOSError) as opened:
+                        self.fs.open(target, os.O_RDONLY)
+                    self.assertEqual(expected, opened.exception.errno)
+
     def test_whole_file_open_does_not_treat_partial_outage_as_absence(self):
         (self.members[1] / "here/retained").write_bytes(b"prior observation")
         self.assertIn("retained", self.fs.readdir("/here", 0))
@@ -550,6 +564,40 @@ class TestExplicitDirectoryRefresh(unittest.TestCase):
             namespace._fresh_members["/here"].remove("second")
             self.assertEqual("ok", namespace.poll_desktop_additions(request)["status"])
             schedule.assert_called_once_with("/here")
+
+    def test_explicit_observation_survives_a_racing_local_child_update(self):
+        self.assertEqual({".", "..", "nested"}, set(self.fs.readdir("/here", 0)))
+        (self.members[0] / "here/new-member-child").touch()
+        namespace = self.fs.namespace
+        persist = namespace._persist_observation
+        entered, release, mutation_called = (threading.Event() for _ in range(3))
+
+        def hold(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return persist(*args)
+
+        def create():
+            mutation_called.set()
+            return self.fs.create("/here/local-child", 0o644)
+
+        with patch.object(namespace, "_persist_observation", side_effect=hold), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            job = self.start()
+            self.assertTrue(entered.wait(5))
+            created = pool.submit(create)
+            try:
+                self.assertTrue(mutation_called.wait(5))
+                with self.assertRaises(concurrent.futures.TimeoutError):
+                    created.result(timeout=0.3)
+            finally:
+                release.set()
+                self.fs.release("/here/local-child", created.result(timeout=5))
+            self.assertEqual("ok", self.finish(job))
+        _, payload, invalidations = next(row for row in self.fs.state_manager.load_directory_observations(16)
+                                         if row[0] == "/here")
+        self.assertIn("new-member-child", json.loads(payload)[1]["first"])
+        self.assertIn("local-child", invalidations)
 
     def test_verify_finishing_before_refresh_leaves_the_explicit_scan_authoritative(self):
         self.check_overlapping_verify(verify_first=True)
