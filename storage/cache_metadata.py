@@ -457,7 +457,7 @@ def forget_cached_member_fields(path: Path, local: os.stat_result, *fields: str)
     """Retire synthetic fields explicitly replaced by chmod, chown or utime."""
     if not stat.S_ISREG(local.st_mode):
         return
-    existing = _read_record(path)
+    existing = _read_record(path, strict="st_mode" not in fields)
     record = _record_for_inode(existing, local)
     stale_mode = _stale_record_mode(existing, local) if record is None else None
     if stale_mode is not None:

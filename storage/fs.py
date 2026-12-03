@@ -136,6 +136,15 @@ class StaleWitness:
     checks: int = 0
     mark: Optional[bytes] = None
     write_denied: bool = False
+    mark_revision: int = 0
+    discarded_marks: tuple[bytes, ...] = ()
+
+
+@dataclass(frozen=True)
+class StaleDiscard:
+    witness: StaleWitness
+    mark_revision: int
+    marks: tuple[bytes, ...]
 
 
 class StorageFS(Operations):
@@ -2159,7 +2168,8 @@ class StorageFS(Operations):
         if self._stale_witnesses.get(witness.key) is not witness:
             return  # publication may have already closed it
         try:
-            idle = not witness.checks and witness.mark is None and not witness.write_denied
+            idle = (not witness.checks and witness.mark is None
+                    and not witness.write_denied and not witness.discarded_marks)
             if idle or os.fstat(witness.fd).st_nlink == 0:
                 del self._stale_witnesses[witness.key]
                 os.close(witness.fd)
@@ -2191,6 +2201,8 @@ class StorageFS(Operations):
         with self._member_checks_lock:
             if self._stale_witnesses.get(witness.key) is not witness:
                 raise FuseOSError(errno.EAGAIN)
+            witness.mark_revision += 1
+            witness.discarded_marks = ()
             if read_denied or witness.mark == STALE_READ_DENIED:
                 witness.mark = STALE_READ_DENIED
             else:
@@ -2237,6 +2249,17 @@ class StorageFS(Operations):
             if key is None:
                 return None
             witness = self._stale_witnesses.get(key)
+            if witness is not None and witness.discarded_marks:
+                # A short metadata handle binds removal to the discarded
+                # inode even if the path is replaced during cleanup.
+                fd = os.open(cache_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    local = os.fstat(fd)
+                    if (local.st_dev, local.st_ino) != witness.key:
+                        raise FuseOSError(errno.EAGAIN)
+                    return self._retry_discarded_marks(fd, witness)
+                finally:
+                    os.close(fd)
             durable = self._read_stale_mark(cache_path)
             if witness is None or witness.mark is None:
                 return durable
@@ -2250,9 +2273,11 @@ class StorageFS(Operations):
             return mark
 
     @staticmethod
-    def _read_stale_mark(cache_path: Path) -> Optional[bytes]:
+    def _read_stale_mark(target: Path | int) -> Optional[bytes]:
         try:
-            return os.getxattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
+            if isinstance(target, int):
+                return os.getxattr(target, STALE_LAST_GOOD_XATTR)
+            return os.getxattr(str(target), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
         except OSError as exc:
             if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
                 raise FuseOSError(exc.errno or errno.EIO) from exc
@@ -2261,21 +2286,61 @@ class StorageFS(Operations):
     def _is_stale_last_good(self, cache_path: Path) -> bool:
         return self._last_good_mark(cache_path) is not None
 
-    def _clear_stale_last_good(self, cache_path: Path, *, discarded: bool = False) -> None:
-        with self._member_checks_lock:
-            try:
-                key = self._stale_inode_key(cache_path)
-                if key is None:
-                    return
+    @contextlib.contextmanager
+    def _reserve_stale_discard(self, cache_path: Path, *, enabled: bool = True):
+        if not enabled or self._last_good_mark(cache_path) is None:
+            yield None
+            return
+        original = regular_file_stat(cache_path)
+        if original is None:
+            raise FuseOSError(errno.EAGAIN)
+        with self._reserve_stale_witness(cache_path, original) as witness:
+            with self._member_checks_lock:
                 durable = self._read_stale_mark(cache_path)
-            except FuseOSError as exc:
-                if not discarded:
-                    raise
-                self.logger.warning("could not read marker of discarded copy %s: %s", cache_path, exc)
+                marks = tuple(mark for mark in (durable, witness.mark) if mark is not None)
+                discard = StaleDiscard(witness, witness.mark_revision, marks)
+            yield discard
+
+    def _complete_stale_discard(self, fd: int, discard: Optional[StaleDiscard]):
+        if discard is None or not discard.marks:
+            return
+        witness = discard.witness
+        with self._member_checks_lock:
+            if (self._stale_witnesses.get(witness.key) is not witness
+                    or witness.mark_revision != discard.mark_revision):
                 return
+            try:
+                local = os.fstat(fd)
+                if (local.st_dev, local.st_ino) != witness.key:
+                    return
+                witness.discarded_marks = discard.marks
+                self._retry_discarded_marks(fd, witness)
+            except OSError as exc:
+                self.logger.warning("could not retire discarded marker on %s: %s", witness.key, exc)
+
+    def _retry_discarded_marks(self, fd: int, witness: StaleWitness) -> Optional[bytes]:
+        """Under the member-check lock, retire only superseded marks."""
+        durable = self._read_stale_mark(fd)
+        if durable in witness.discarded_marks:
+            try:
+                os.removexattr(fd, STALE_LAST_GOOD_XATTR)
+            except OSError as exc:
+                if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+                    raise FuseOSError(exc.errno or errno.EIO) from exc
+            durable = None
+        witness.discarded_marks = ()
+        self._forget_stale_witness(witness)
+        return durable
+
+    def _clear_stale_last_good(self, cache_path: Path) -> None:
+        with self._member_checks_lock:
+            key = self._stale_inode_key(cache_path)
+            if key is None:
+                return
+            durable = self._read_stale_mark(cache_path)
             witness = self._stale_witnesses.get(key)
             remembered = witness.mark if witness is not None else None
-            if not discarded and STALE_READ_DENIED in (durable, remembered):
+            if STALE_READ_DENIED in (durable, remembered):
                 return
             if durable is not None:
                 try:
@@ -2900,9 +2965,13 @@ class StorageFS(Operations):
         if os.geteuid() == 0:
             return
         local = regular_file_stat(cache_path)
-        if (local is not None and local.st_uid == os.geteuid()
-                and imported_mode_denies(cache_path, local, bit)):
-            raise FuseOSError(errno.EACCES)
+        if local is not None and local.st_uid == os.geteuid():
+            try:
+                denied = imported_mode_denies(cache_path, local, bit)
+            except OSError as exc:
+                raise FuseOSError(exc.errno or errno.EIO) from exc
+            if denied:
+                raise FuseOSError(errno.EACCES)
 
     def _mark_cache_file_dirty(self, canonical_path: str, cache_path: Path) -> None:
         """Record a modification of a cached file (see CacheManager.mark_file_dirty)."""
@@ -2933,16 +3002,15 @@ class StorageFS(Operations):
             raise FuseOSError(errno.EAGAIN)
         try:
             self._require_imported_write_permission(cache_path)
-            with open(cache_path, 'r+b') as f:
+            with self._reserve_stale_discard(cache_path, enabled=length == 0) as discard, \
+                    open(cache_path, 'r+b') as f:
                 truncated = os.fstat(f.fileno())
                 resized = truncated.st_size != length
                 # A no-op truncate of a view changes no content.
                 if resized or not resolved.backend_name:
                     f.truncate(length)
+                self._complete_stale_discard(f.fileno(), discard)
             self.cache_manager.mark_cache_size_dirty()
-
-            if stale:
-                self._clear_stale_last_good(cache_path, discarded=True)
 
             # Mark as dirty
             if not resolved.backend_name:
@@ -3038,14 +3106,10 @@ class StorageFS(Operations):
         reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
         if stale_mark == STALE_READ_DENIED and reads_bytes and not refresh_due:
             raise FuseOSError(errno.EACCES)
-        clear_stale = False
-        if not read_only and stale_mark is not None:
-            if flags & os.O_TRUNC:
-                clear_stale = True  # its bytes are discarded: once the open succeeds
-            elif not refresh_due:
-                # Known stale and no refresh due yet (within the age): no
-                # baseline to edit. A due refresh runs first and decides.
-                raise FuseOSError(errno.EAGAIN)
+        if not read_only and stale_mark is not None and not flags & os.O_TRUNC and not refresh_due:
+            # Known stale and no refresh due yet (within the age): no
+            # baseline to edit. A due refresh runs first and decides.
+            raise FuseOSError(errno.EAGAIN)
 
         # Streaming mode applies only to canonical read-only opens of uncached files.
         if (
@@ -3163,7 +3227,8 @@ class StorageFS(Operations):
             # Hold _fd_lock across os.open AND _fd_map registration so that
             # _invalidate_file_cache (which also holds _fd_lock) cannot
             # unlink the cache file between os.open and registration.
-            with self._fd_lock:
+            with self._fd_lock, self._reserve_stale_discard(
+                    cache_path, enabled=bool(flags & os.O_TRUNC)) as discard:
                 try:
                     real_fd = os.open(str(cache_path), flags)
                 except FileNotFoundError:
@@ -3173,6 +3238,7 @@ class StorageFS(Operations):
                         real_fd = os.open(str(cache_path), flags)
                     else:
                         raise
+                self._complete_stale_discard(real_fd, discard)
 
                 vfd = self._fd_counter
                 self._fd_counter += 1
@@ -3186,8 +3252,6 @@ class StorageFS(Operations):
                     prefetch_session=prefetch_session,
                     view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
                 )
-            if clear_stale:
-                self._clear_stale_last_good(cache_path, discarded=True)
             if resolved.backend_name and flags & os.O_TRUNC:
                 opened = self._fd_map[vfd]
                 self._mark_view_changed(cache_path, opened.view_ino, opened)
@@ -3213,30 +3277,29 @@ class StorageFS(Operations):
         self._refuse_fenced_view_write(resolved)
         # O_CREAT on an existing read-only member file is refused natively.
         self._require_imported_write_permission(resolved.cache_path)
-        cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
 
         try:
-            with self._fd_lock:
-                real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-                vfd = self._fd_counter
-                self._fd_counter += 1
-                self._fd_map[vfd] = FDEntry(
-                    virtual_path=resolved.requested_path,
-                    cache_path=cache_path,
-                    real_fd=real_fd,
-                    flags=os.O_WRONLY,
-                    backend_name=resolved.backend_name,
-                    canonical_path=resolved.canonical_path,
-                    prefetch_session=None,
-                    view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
-                )
+            with self._reserve_stale_discard(resolved.cache_path) as discard:
+                cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
+                with self._fd_lock:
+                    real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                    self._complete_stale_discard(real_fd, discard)
+                    vfd = self._fd_counter
+                    self._fd_counter += 1
+                    self._fd_map[vfd] = FDEntry(
+                        virtual_path=resolved.requested_path,
+                        cache_path=cache_path,
+                        real_fd=real_fd,
+                        flags=os.O_WRONLY,
+                        backend_name=resolved.backend_name,
+                        canonical_path=resolved.canonical_path,
+                        prefetch_session=None,
+                        view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
+                    )
             if resolved.backend_name:
                 # A create truncates or makes the view's copy: content to send.
                 created = self._fd_map[vfd]
                 self._mark_view_changed(cache_path, created.view_ino, created)
-            # Its bytes were replaced: a stale last good mark goes (once the
-            # create succeeded).
-            self._clear_stale_last_good(cache_path, discarded=True)
             try:
                 # No member fields: stat skips legacy recovery and its index read.
                 record_native_attributes(real_fd)

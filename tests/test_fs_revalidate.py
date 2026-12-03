@@ -3529,6 +3529,101 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(self.read_through(path), b"new bytes")
         self.assertEqual(self.fs._stale_witnesses, {})
 
+    def test_discard_reservation_failure_and_truncate_error_keep_marked_bytes(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.member.set_available(False)
+        real_open = os.open
+
+        def refuse_open(flag, error):
+            def fault(target, flags, *args, **kwargs):
+                if flags & flag:
+                    raise OSError(error, "discard open failed")
+                return real_open(target, flags, *args, **kwargs)
+            return patch.object(os, "open", side_effect=fault)
+
+        with patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0):
+            self.assert_errno(errno.EAGAIN, self.fs.truncate, path, 0)
+            self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+        with refuse_open(os.O_PATH, errno.EMFILE):
+            self.assert_errno(errno.EMFILE, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+        with refuse_open(os.O_TRUNC, errno.EIO):
+            self.assert_errno(errno.EIO, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assertEqual(cached.read_bytes(), b"original")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+    def test_pending_discard_does_not_authorize_a_reopen_after_remount(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.member.set_available(False)
+        with patch.object(os, "removexattr", side_effect=OSError(errno.EIO, "marker removal failed")):
+            fh = self.fs.open(path, os.O_WRONLY | os.O_TRUNC)
+            try:
+                self.assertEqual(self.fs.write(path, b"new bytes", 0, fh), 9)
+            finally:
+                self.fs.release(path, fh)
+        self.assertEqual(len(self.fs._stale_witnesses), 1)
+        self.restart()
+        self.member.set_available(False)
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        self.assertEqual(cached.read_bytes(), b"new bytes")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+    def test_pending_discard_cannot_clear_replacement_or_a_new_read_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                name = f"{replace}.log"
+                path = f"/{name}"
+                self.member.set_available(True)
+                self.rewrite_member(name, b"original")
+                self.assertEqual(self.read_through(path), b"original")
+                cached = self.cache_dir / name
+                os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+                self.member.set_available(False)
+                with patch.object(os, "removexattr",
+                                  side_effect=OSError(errno.EIO, "marker removal failed")):
+                    self.fs.truncate(path, 0)
+
+                local = cached.stat()
+                witness = self.fs._stale_witnesses[(local.st_dev, local.st_ino)]
+                if replace:
+                    replacement = cached.with_suffix(".replacement")
+                    replacement.write_bytes(b"replacement")
+                    os.setxattr(replacement, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+                    real_open = os.open
+
+                    def replace_before_cleanup(target, flags, *args, **kwargs):
+                        if Path(target) == cached:
+                            os.replace(replacement, cached)
+                        return real_open(target, flags, *args, **kwargs)
+
+                    with patch.object(os, "open", side_effect=replace_before_cleanup):
+                        self.assert_errno(errno.EAGAIN, self.read_through, path)
+                    self.assertEqual(cached.read_bytes(), b"replacement")
+                    self.fs._reap_stale_inode(local)
+                else:
+                    self.fs._mark_last_good_stale(cached, witness, read_denied=True)
+                    self.assertEqual(cached.read_bytes(), b"")
+
+                self.assert_errno(errno.EACCES, self.read_through, path)
+                self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+                self.assertEqual(self.fs._stale_witnesses, {})
+
     def test_witness_cleanup_after_eviction_and_unmount(self):
         path = "/live.log"
         cached = self.cache_dir / "live.log"
