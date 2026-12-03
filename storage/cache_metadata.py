@@ -214,8 +214,9 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
                 "st_mtime", "st_mtime_ns"):
         value = known(after, key)
         fields[key] = known(probe, key) if value is None else value
-    # Identify the confirmed pathname independently of the original probe.
+    # Keep descriptor comparison evidence from the confirmed pathname itself.
     fields["st_dev"], fields["st_ino"] = known(after, "st_dev"), known(after, "st_ino")
+    fields["st_ctime_ns"] = known(after, "st_ctime_ns")
     # The atime the member reported before the transfer read it, seconds
     # and nanoseconds from the same stat.
     atime_from = probe if (known(probe, "st_atime") is not None

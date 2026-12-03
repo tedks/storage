@@ -99,8 +99,12 @@ def _token_contradicts(fd_st, path_st) -> bool:
         fd_value, path_value = getattr(fd_st, field, None), getattr(path_st, field, None)
         if fd_value is not None and path_value is not None and fd_value != path_value:
             return True
+    fd_ctime_ns = getattr(fd_st, "st_ctime_ns", None)
+    path_ctime_ns = getattr(path_st, "st_ctime_ns", None)
     return (fd_st.st_size != path_st.st_size
-            or _member_mtime_ns(fd_st) != _member_mtime_ns(path_st))
+            or _member_mtime_ns(fd_st) != _member_mtime_ns(path_st)
+            or (type(fd_ctime_ns) is int and type(path_ctime_ns) is int
+                and fd_ctime_ns != path_ctime_ns))
 
 
 def _without_owner_read(st):
