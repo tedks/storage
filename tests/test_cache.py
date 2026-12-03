@@ -420,6 +420,64 @@ class TestBoundedCopy(unittest.TestCase):
             self.assertFalse(cache.cache_file("/f.log", backend))
         self.assertEqual(cache.take_fill_errno(), errno.EAGAIN)
 
+    def test_local_fill_rejects_a_ctime_only_change(self):
+        from storage.backends import local
+
+        state = StateManager(str(self.temp_dir / "state.db"))
+        self.addCleanup(state.close)
+        cache = CacheManager(self.temp_dir / "cache", state, 10_000)
+        backend = LocalBackend("m", str(self.temp_dir))
+        real_fstat, real_stat = os.fstat, backend.stat
+        real_stream, real_copy = local.copy_bounded_stream, backend.copy_to_local
+
+        for before_close in (True, False):
+            with self.subTest(before_closing_fstat=before_close):
+                path = f"/source-{before_close}.bin"
+                source = self.temp_dir / path.lstrip("/")
+                source.write_bytes(b"original")
+                initial = source.stat()
+                ctime_ns = 1_700_000_000_000_000_000
+
+                def versioned(st):
+                    # Keep the observations one nanosecond apart even on a
+                    # filesystem whose clock has not ticked during the test.
+                    return os.stat_result(st, {
+                        "st_atime_ns": st.st_atime_ns, "st_mtime_ns": st.st_mtime_ns,
+                        "st_ctime": 1_700_000_000.0, "st_ctime_ns": ctime_ns,
+                    })
+
+                def source_fstat(fd):
+                    st = real_fstat(fd)
+                    if (st.st_dev, st.st_ino) == (initial.st_dev, initial.st_ino):
+                        return versioned(st)
+                    return st
+
+                def rewrite():
+                    nonlocal ctime_ns
+                    source.write_bytes(b"newbytes")
+                    os.utime(source, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+                    ctime_ns += 1
+
+                def stream(read, write, bound):
+                    real_stream(read, write, bound)
+                    if before_close:
+                        rewrite()
+
+                def copy(source_path, dest):
+                    real_copy(source_path, dest)
+                    if not before_close:
+                        rewrite()
+
+                with patch.object(os, "fstat", side_effect=source_fstat), \
+                        patch.object(backend, "stat", side_effect=lambda p: versioned(real_stat(p))), \
+                        patch.object(local, "copy_bounded_stream", side_effect=stream), \
+                        patch.object(backend, "copy_to_local", side_effect=copy) as copies:
+                    self.assertFalse(cache.cache_file(path, backend))
+                self.assertEqual(cache.take_fill_errno(), errno.EAGAIN)
+                self.assertEqual(copies.call_count, 1)
+                self.assertEqual(source.read_bytes(), b"newbytes")
+                self.assertFalse(cache.get_cache_path(path).exists())
+
 
 class TestConfirmedLargerRetryBudget(unittest.TestCase):
     """A full fill whose member is confirmed to have grown is fetched again
