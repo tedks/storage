@@ -3267,6 +3267,100 @@ class TestOpenSSHCapacityWait(unittest.TestCase):
         self.pool._budget = self.budget
         self.now = 0.0
 
+    def test_standalone_openssh_backend_owns_and_closes_its_pool(self):
+        backend = SSHBackend(
+            "member", "synthetic.invalid", "/test", "synthetic", ssh_transport="openssh",
+        )
+        try:
+            pool = backend.io_capacity_scope()
+            self.assertIsInstance(pool, openssh_pool.OpenSSHSessionPool)
+            self.assertIs(backend.push_invalidation_spec().session_pool, pool)
+            self.assertTrue(pool.available())
+        finally:
+            backend.close()
+        self.assertFalse(pool.available())
+
+    def test_waiting_interactive_sftp_uses_its_probe_not_bulk_cancellation(self):
+        calls = []
+
+        def probe(token, waited, granted=False):
+            calls.append((token, waited, granted))
+            return "yielded" if waited else None
+
+        def advance_clock(_timeout):
+            self.now += 0.25
+
+        with interactive_request(), interactive_wait_cancellation(probe), \
+                capacity_wait_cancellation(lambda: self.fail("bulk probe called by SFTP reader")), \
+                patch.object(openssh_pool, "time", SimpleNamespace(monotonic=lambda: self.now)), \
+                patch.object(self.pool._cond, "wait", side_effect=advance_clock) as wait:
+            with self.assertRaisesRegex(BulkCapacityCancelled, "yielded"):
+                self.pool.acquire_sftp(1.0)
+
+        wait.assert_called_once()
+        token = calls[0][0]
+        self.assertEqual(calls, [(token, 0.0, False), (token, 0.25, False)])
+        self.assertFalse(self.pool._waiters["interactive"])
+
+    def test_interactive_sftp_reports_full_budget_at_capacity_deadline(self):
+        calls = []
+
+        def probe(token, waited, granted=False):
+            calls.append((token, waited, granted))
+            if waited >= self.pool.connect_timeout:
+                return "budget spent"
+            # Time outside Condition.wait must not count as channel waiting.
+            self.now += 4.0
+            return None
+
+        def advance_clock(_timeout):
+            self.now += 0.25
+
+        with interactive_request(), interactive_wait_cancellation(probe), \
+                patch.object(openssh_pool, "time", SimpleNamespace(monotonic=lambda: self.now)), \
+                patch.object(self.pool._cond, "wait", side_effect=advance_clock):
+            with self.assertRaisesRegex(BulkCapacityCancelled, "budget spent"):
+                self.pool.acquire_sftp(1.0)
+
+        token = calls[0][0]
+        self.assertEqual(calls, [(token, 0.0, False), (token, 0.25, False),
+                                 (token, 0.5, False), (token, 10.0, False)])
+        self.assertFalse(self.pool._waiters["interactive"])
+
+    def test_interactive_sftp_grant_reports_measured_wait_and_reuses_warm_session(self):
+        server = _FakeServer()
+        server.connect()
+        client = server.sftp_factory(server.transport.open_session(timeout=1.0))
+        self.budget.idle = client
+        calls = []
+
+        def probe(token, waited, granted=False):
+            calls.append((token, waited, granted, self.budget.interactive))
+            if granted:
+                raise RuntimeError("grant report failed")
+
+        def release_slot(_timeout):
+            self.now += 0.25
+            self.budget.bulk = 0
+
+        with interactive_request(), interactive_wait_cancellation(probe), \
+                patch.object(openssh_pool, "time", SimpleNamespace(monotonic=lambda: self.now)), \
+                patch.object(self.pool._cond, "wait", side_effect=release_slot) as wait:
+            lease = self.pool.acquire_sftp(1.0)
+            self.assertIs(lease.client, client)
+            self.pool.release(lease)
+            # With the cached channel immediately available there is no wait callback.
+            lease = self.pool.acquire_sftp(1.0)
+            self.assertIs(lease.client, client)
+            self.pool.release(lease)
+
+        wait.assert_called_once()
+        token = calls[0][0]
+        self.assertEqual(calls, [(token, 0.0, False, 0), (token, 0.25, True, 1)])
+        self.assertEqual(self.budget.interactive, 0)
+        self.assertIs(self.budget.idle, client)
+        self.assertFalse(client.closed)
+
     def test_expired_bulk_waiter_cannot_take_slot_released_after_deadline(self):
         def release_after_deadline(_timeout):
             self.now = 1.01
