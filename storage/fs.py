@@ -2021,9 +2021,6 @@ class StorageFS(Operations):
     def _close_streaming_session_resources(self, session: PrefetchSession):
         self._streaming_manager._close_streaming_session_resources(session)
 
-    def _remove_prefetch_session(self, session: PrefetchSession):
-        self._streaming_manager._remove_prefetch_session(session)
-
     def _discard_unregistered_prefetch_session(self, session: PrefetchSession):
         self._streaming_manager._discard_unregistered_prefetch_session(session)
 

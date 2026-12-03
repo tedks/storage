@@ -1162,6 +1162,9 @@ class CacheManager:
             applied = self._apply_eviction_plan(victims, stamp, pending_cover)
             if applied is not None:
                 return applied
+        # An unstable allowance plan can retry when the direct write
+        # settles, within the same whole-copy deadline.
+        self._refused_for_allowance = True
         return False
 
     def _eviction_stamp(self) -> Tuple[int, int]:
