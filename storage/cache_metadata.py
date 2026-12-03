@@ -334,19 +334,28 @@ def record_native_attributes(fd: int) -> None:
             raise
 
 
-def _read_record(path: Path) -> Optional[dict]:
+def _read_record(path: Path, *, strict: bool = False) -> Optional[dict]:
     try:
-        record = json.loads(os.getxattr(path, MEMBER_ATTRS_XATTR, follow_symlinks=False))
-        if (isinstance(record, dict) and isinstance(record.get("basis"), dict)
-                and isinstance(record.get("attrs"), dict)):
-            return record
-    except (OSError, ValueError, TypeError):
-        pass
+        data = os.getxattr(path, MEMBER_ATTRS_XATTR, follow_symlinks=False)
+    except OSError as exc:
+        if strict and exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+            raise
+        return None
+    try:
+        record = json.loads(data)
+    except (ValueError, TypeError) as exc:
+        if strict:
+            raise OSError(errno.EIO, "invalid source attributes record", path) from exc
+        return None
+    if (isinstance(record, dict) and isinstance(record.get("basis"), dict)
+            and isinstance(record.get("attrs"), dict)):
+        return record
+    if strict:
+        raise OSError(errno.EIO, "invalid source attributes record", path)
     return None
 
 
-def _read_source_attrs(path: Path, local: os.stat_result) -> Optional[dict]:
-    record = _read_record(path)
+def _record_for_inode(record: Optional[dict], local: os.stat_result) -> Optional[dict]:
     if record is not None and record.get("inode") == _inode(local):
         return record
     return None
@@ -362,8 +371,11 @@ def stale_record_mode(path: Path, local: os.stat_result) -> Optional[int]:
     read-only member's file. A chmod through the mount rebinds the record
     to this inode without it (forget_cached_member_fields).
     """
-    record = _read_record(path)
-    if record is None or record.get("inode") == _inode(local):
+    return _stale_record_mode(_read_record(path), local)
+
+
+def _stale_record_mode(record: Optional[dict], local: os.stat_result) -> Optional[int]:
+    if record is None or _record_for_inode(record, local) is not None:
         return None
     mode = record["attrs"].get("st_mode")
     if type(mode) is int and 0 <= mode < (1 << 32) and stat.S_ISREG(mode) and not mode & stat.S_IWUSR:
@@ -375,9 +387,11 @@ def imported_mode_denies(path: Path, local: os.stat_result, bit: int) -> bool:
     """Whether a recorded member mode withholds an owner bit (S_IRUSR or
     S_IWUSR) from this file, as stat reports it (cached_member_attributes,
     else stale_record_mode). The backing inode always has owner read and
-    write for Storage itself; those synthesized bits never decide."""
-    attrs = cached_member_attributes(path, local)
-    mode = attrs.get("st_mode") if attrs is not None else stale_record_mode(path, local)
+    write for Storage itself. Raise if the xattr cannot be read, since it
+    may hold the only copy of a restriction."""
+    record = _read_record(path, strict=True)
+    attrs = _cached_member_attributes(record, local)
+    mode = attrs.get("st_mode") if attrs is not None else _stale_record_mode(record, local)
     return type(mode) is int and not mode & bit
 
 
@@ -391,7 +405,11 @@ def cached_member_attributes(path: Path, local: os.stat_result) -> Optional[dict
     None allows legacy recovery. An empty dict is a new-format record
     without any field we can report. Native atime and mtime stay live.
     """
-    record = _read_source_attrs(path, local)
+    return _cached_member_attributes(_read_record(path), local)
+
+
+def _cached_member_attributes(record: Optional[dict], local: os.stat_result) -> Optional[dict]:
+    record = _record_for_inode(record, local)
     if record is None:
         return None
     attrs = {}
@@ -420,8 +438,9 @@ def restrict_cached_member_write(path: Path, local: os.stat_result) -> None:
 
     An explicit chmod retires the imported mode; leave that override on
     the inode in force. The physical mode remains usable by the daemon.
+    An unreadable record may already hold restrictions, so leave it intact.
     """
-    record = _read_source_attrs(path, local)
+    record = _record_for_inode(_read_record(path, strict=True), local)
     if record is None:
         record = {"inode": _inode(local), "basis": _source_attrs_basis(local),
                   "attrs": {"st_mode": reported_mode(local.st_mode)}}
@@ -437,8 +456,9 @@ def forget_cached_member_fields(path: Path, local: os.stat_result, *fields: str)
     """Retire synthetic fields explicitly replaced by chmod, chown or utime."""
     if not stat.S_ISREG(local.st_mode):
         return
-    record = _read_source_attrs(path, local)
-    stale_mode = stale_record_mode(path, local) if record is None else None
+    existing = _read_record(path)
+    record = _record_for_inode(existing, local)
+    stale_mode = _stale_record_mode(existing, local) if record is None else None
     if stale_mode is not None:
         # Rebind a copied record to this inode, keeping only what it still
         # imposed (the read-only mode) unless this change retires that too.
