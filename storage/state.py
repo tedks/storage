@@ -10,10 +10,12 @@ This module manages the state of all files in the Storage filesystem, including:
 """
 
 import errno
+import math
 import os
 import threading
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -32,7 +34,6 @@ class StateManager:
     """Manages file state in SQLite database"""
 
     XATTR_CONFIG_NAME = FILE_CONFIG_XATTR_NAME
-    ACCESS_DEBOUNCE_SECONDS = 0.25
     ACCESS_FLUSH_INTERVAL_SECONDS = 0.5
     ACCESS_FLUSH_BATCH_SIZE = 256
     WRITE_BATCH_SIZE = 1000
@@ -60,8 +61,10 @@ class StateManager:
     # (size, checksum, last_modified, sync_status) belong to the row's
     # dirty_generation: when the stored generation is newer than the one in
     # the incoming row, a write() landed after that row was read, and those
-    # columns keep the stored values. Policy columns and last_access always
-    # take the new values. Parameters are a _metadata_row tuple.
+    # columns keep the stored values. Policy columns take the new values;
+    # an older access stamp never replaces a newer one. These stamps
+    # order accesses and can stay ahead of wall time after a correction.
+    # Parameters are a _metadata_row tuple.
     _UPSERT_FILES_SQL = '''
         INSERT INTO files
         (virtual_path, size, checksum, last_access, last_modified,
@@ -80,7 +83,7 @@ class StateManager:
             link_target = CASE WHEN files.dirty_generation > excluded.dirty_generation
                                THEN files.link_target ELSE excluded.link_target END,
             dirty_generation = MAX(files.dirty_generation, excluded.dirty_generation),
-            last_access = excluded.last_access,
+            last_access = MAX(files.last_access, excluded.last_access),
             replica_count = excluded.replica_count,
             recomputable = excluded.recomputable,
             recompute_cmd = excluded.recompute_cmd,
@@ -94,11 +97,17 @@ class StateManager:
         self.conn.row_factory = sqlite3.Row
         self._db_lock = threading.RLock()
         self._access_lock = threading.RLock()
+        self._access_clock_lock = threading.Lock()  # Leaf lock, including under metadata_lock.
         self._pending_access_updates: Dict[str, float] = {}
-        self._recent_access_updates: Dict[str, float] = {}
         self._last_access_flush_mono = time.monotonic()
+        # Rows changed by access-time flushes alone (content_change_count).
+        self._access_flush_changes = 0
         self._configure_connection()
         self._init_db()
+        # The existing last_access index supplies the largest persisted stamp
+        # without a table scan, including indexes written by older versions.
+        latest = self.conn.execute('SELECT MAX(last_access) FROM files').fetchone()[0]
+        self._access_high_water = 0.0 if latest is None else latest
         # member_checksums has its own connection and lock: callers hold
         # StorageFS._checksum_lock across these statements, and readdir
         # takes that lock, so they must not wait behind the index lock
@@ -125,6 +134,27 @@ class StateManager:
         """Commit the current transaction while the caller holds _db_lock."""
         self.conn.commit()
 
+    def change_count(self) -> int:
+        """Rows inserted, updated or deleted through the index connection so far.
+
+        Monotonic for the life of this StateManager (sqlite3 total_changes),
+        so an unchanged count means no row of files or file_locations moved
+        in between: no CLEAN transition, new row, rename or delete. The
+        member_checksums connection is not counted. A caller that cached an
+        answer derived from the index compares counts to know it still holds.
+        """
+        with self._db_lock:
+            return self.conn.total_changes
+
+    def content_change_count(self) -> int:
+        """change_count less the direct access-time updates.
+
+        An access flush that also clears a cache_absent mark still moves
+        the count, since that can change which rows are eligible.
+        """
+        with self._db_lock:
+            return self.conn.total_changes - self._access_flush_changes
+
     @property
     def metadata_lock(self) -> threading.RLock:
         """The re-entrant lock that orders row writes.
@@ -135,6 +165,14 @@ class StateManager:
         the opposite order and leave the xattr describing the older one.
         """
         return self._db_lock
+
+    @property
+    def access_lock(self) -> threading.RLock:
+        """Order pending access marks with operations that change their paths.
+
+        Take this lock before metadata_lock and before a descriptor lock.
+        """
+        return self._access_lock
 
     def _configure_connection(self, conn: Optional[sqlite3.Connection] = None):
         """Configure SQLite pragmas for lower write amplification."""
@@ -216,6 +254,62 @@ class StateManager:
         # replicated.
         if 'link_target' not in columns:
             self.conn.execute('ALTER TABLE files ADD COLUMN link_target TEXT')
+        # cache_absent = 1: eviction found no regular cache file for the
+        # row, and nothing has written the row since. A hint for the
+        # eviction scan (iter_lru_paths), never the record of anything: a
+        # rebuilt index starts every row at 0, which costs one full scan.
+        # Not part of FileMetadata (from_dict keeps only its own fields).
+        # To roll an index back to a build without the column:
+        #   DROP INDEX idx_cache_eviction_candidates;
+        #   DROP TRIGGER files_cache_absent_clear;
+        #   ALTER TABLE files DROP COLUMN cache_absent;
+        if 'cache_absent' not in columns:
+            self.conn.execute(
+                'ALTER TABLE files ADD COLUMN cache_absent INTEGER NOT NULL DEFAULT 0'
+            )
+        # The side table and the first eviction index of this branch, never
+        # released; dropped so an index opened by that build converges.
+        self.conn.executescript('''
+            DROP TRIGGER IF EXISTS cache_absent_on_insert;
+            DROP TRIGGER IF EXISTS cache_absent_on_update;
+            DROP TRIGGER IF EXISTS cache_absent_on_delete;
+            DROP TABLE IF EXISTS cache_absent;
+            DROP INDEX IF EXISTS idx_cache_eviction;
+        ''')
+        # The predicate is exactly the scan's filters, so the scan reads
+        # only live candidates: marked and size-0 rows are not in it.
+        self.conn.execute('''
+            CREATE INDEX IF NOT EXISTS idx_cache_eviction_candidates
+            ON files(sync_status, recomputable, last_access, virtual_path)
+            WHERE link_target IS NULL AND size > 0 AND cache_absent = 0
+        ''')
+        # Any write to a marked row clears the mark, except the marking
+        # write itself (0 to 1, which this WHEN excludes) and this
+        # trigger's own clear (1 to 0). That covers the upsert's ON
+        # CONFLICT DO UPDATE (which leaves the column alone), mark_dirty,
+        # publish_sync_status, record_cached_stat, a rename's rewrite of
+        # virtual_path and the access batch's UPDATE of last_access. An
+        # INSERT OR REPLACE re-inserts at the default 0. A fetch, a
+        # streaming finalize, a create, or a write updates the row after
+        # placing bytes in the cache.
+        # For a recompute, the access batch's UPDATE after a successful
+        # open clears the mark on any existing row. A mismatching CLEAN
+        # row's contents are healed on a subsequent open.
+        # The clear terminates whether or not recursive_triggers is on: its
+        # own 1-to-0 update fails the WHEN.
+        self.conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS files_cache_absent_clear
+            AFTER UPDATE ON files
+            WHEN OLD.cache_absent = 1 AND NEW.cache_absent = 1
+            BEGIN
+                UPDATE files SET cache_absent = 0 WHERE rowid = NEW.rowid;
+            END
+        ''')
+        self.conn.execute('''
+            CREATE INDEX IF NOT EXISTS idx_clean_cache_access
+            ON files(sync_status, last_access, virtual_path)
+            WHERE link_target IS NULL AND size > 0 AND cache_absent = 0
+        ''')
         self.conn.commit()
 
     def _flush_access_updates(self, force: bool = False):
@@ -235,11 +329,14 @@ class StateManager:
 
             rows = [(ts, path) for path, ts in self._pending_access_updates.items()]
             with self._db_lock:
-                self.conn.executemany(
-                    'UPDATE files SET last_access = ? WHERE virtual_path = ?',
+                updated = self.conn.executemany(
+                    'UPDATE files SET last_access = MAX(last_access, ?) WHERE virtual_path = ?',
                     rows
-                )
+                ).rowcount
                 self.conn.commit()
+                # Count just the direct updates. The cache_absent trigger
+                # can also make a row eligible, which is a content change.
+                self._access_flush_changes += updated
             self._pending_access_updates.clear()
             self._last_access_flush_mono = now_mono
 
@@ -329,14 +426,13 @@ class StateManager:
         *,
         size: int,
         last_modified: float,
-        last_access: float,
         clear_checksum: bool = False,
     ) -> bool:
         """Bring a row's recorded stat up to a cache file that holds synced content.
 
         For a refetch after eviction: the transfer does not keep the mtime,
         and the row's stat must describe the file on disk or the file looks
-        like a lost write. Touches only size, last_modified and last_access
+        like a lost write. Touches size and last_modified
         (and, with clear_checksum, drops the checksum: a refresh installed
         another version, which the old checksum never describes), and only
         WHERE dirty_generation = `generation`, so a write recorded since the
@@ -346,11 +442,11 @@ class StateManager:
             cursor = self.conn.execute(
                 '''
                 UPDATE files
-                SET size = ?, last_modified = ?, last_access = ?,
+                SET size = ?, last_modified = ?,
                     checksum = CASE WHEN ? THEN NULL ELSE checksum END
                 WHERE virtual_path = ? AND dirty_generation = ?
                 ''',
-                (size, last_modified, last_access, 1 if clear_checksum else 0,
+                (size, last_modified, 1 if clear_checksum else 0,
                  virtual_path, generation),
             )
             self.conn.commit()
@@ -547,8 +643,8 @@ class StateManager:
             int(location.is_cached)
         ))
 
-    @staticmethod
-    def _metadata_row(metadata: FileMetadata) -> tuple:
+    def _metadata_row(self, metadata: FileMetadata) -> tuple:
+        self._observe_access_stamp(metadata.last_access)
         return (
             metadata.virtual_path,
             metadata.size,
@@ -754,6 +850,10 @@ class StateManager:
         with self._db_lock:
             return self._has_rows_below(path, excluding)
 
+    def flush_access_times(self) -> None:
+        """Persist queued access times against the rows at their current names."""
+        self._flush_access_updates(force=True)
+
     def rename_path(self, old_virtual_path: str, new_virtual_path: str) -> List[Tuple[str, str]]:
         """Rename metadata entries from old path (and descendants) to new path.
 
@@ -936,39 +1036,171 @@ class StateManager:
                 return None
             offset += page
 
-    def update_access_time(self, virtual_path: str):
-        """Update last access time (for LRU)"""
-        now = time.time()
+    def _observe_access_stamp(self, stamp: float):
+        # Imported metadata and replayed stamps retain their original order.
+        # Only new accesses advance the clock past the observed high-water.
+        with self._access_clock_lock:
+            self._access_high_water = max(self._access_high_water, stamp)
+
+    def access_stamp(self) -> float:
+        """Capture a new access in index order, even at equal or earlier wall time."""
+        with self._access_clock_lock:
+            now = time.time()
+            self._access_high_water = max(now, math.nextafter(self._access_high_water, math.inf))
+            return self._access_high_water
+
+    def update_access_time(self, virtual_path: str, *, accessed_at: Optional[float] = None):
+        """Batch a demand access; an explicit stamp was captured earlier."""
+        if accessed_at is None:
+            accessed_at = self.access_stamp()
+        else:
+            self._observe_access_stamp(accessed_at)
         with self._access_lock:
-            recent = self._recent_access_updates.get(virtual_path)
-            if recent is not None and (now - recent) < self.ACCESS_DEBOUNCE_SECONDS:
-                return
-
-            self._recent_access_updates[virtual_path] = now
-            self._pending_access_updates[virtual_path] = now
-        self._flush_access_updates(force=False)
-
-    def get_lru_files(self, limit: int = 100) -> List[FileMetadata]:
-        """Get least recently used files"""
-        self._flush_access_updates(force=True)
-        with self._db_lock:
-            cursor = self.conn.execute('''
-                SELECT * FROM files
-                WHERE sync_status = ? AND link_target IS NULL
-                ORDER BY last_access ASC
-                LIMIT ?
-            ''', (SyncStatus.CLEAN.value, limit))
-            rows = cursor.fetchall()
-        return [FileMetadata.from_dict(dict(row)) for row in rows]
-
-    def get_recomputable_files(self) -> List[FileMetadata]:
-        """Get all recomputable files"""
-        with self._db_lock:
-            cursor = self.conn.execute(
-                'SELECT * FROM files WHERE recomputable = 1 ORDER BY size ASC'
+            self._pending_access_updates[virtual_path] = max(
+                self._pending_access_updates.get(virtual_path, accessed_at), accessed_at,
             )
-            rows = cursor.fetchall()
-        return [FileMetadata.from_dict(dict(row)) for row in rows]
+        self._flush_access_updates()
+
+    @contextmanager
+    def eviction_index_guard(self):
+        """Keep the rows and pending access marks stable across eviction."""
+        with self._access_lock, self._db_lock:
+            yield
+
+    @contextmanager
+    def eviction_metadata(self, virtual_path: str) -> Iterator[Optional[Tuple[FileMetadata, float]]]:
+        """Hold a candidate's row and effective access time stable during eviction.
+
+        Take the locks in flush order so a demand mark is visible either in
+        the pending batch or in the row, even if a flush just moved it.
+        """
+        with self.eviction_index_guard():
+            row = self.get_file_metadata(virtual_path)
+            if row is None:
+                yield None
+            else:
+                pending = self._pending_access_updates.get(virtual_path, row.last_access)
+                yield row, max(row.last_access, pending)
+
+    def mark_cache_absent(self, virtual_paths: Iterable[str]):
+        """Mark rows whose cache file eviction found missing, in one commit.
+
+        Only rows not marked already: re-marking a marked row would be a
+        1-to-1 write, which the clearing trigger treats as a row write.
+        """
+        with self._db_lock:
+            self.conn.executemany(
+                'UPDATE files SET cache_absent = 1 WHERE virtual_path = ? AND cache_absent = 0',
+                [(path,) for path in virtual_paths],
+            )
+            self.conn.commit()
+
+    def reset_cache_absent(self):
+        """Make every row an eviction candidate again; the mount calls it at startup.
+
+        A mark commits before eviction's second stat, so a crash between
+        them could keep a mark on a file a fill placed meanwhile, whose row
+        then matches the file and is never written again. Clearing every
+        mark when a mount starts means a hint never outlives the mount that
+        set it, at the cost of one full scan. Opening the index does not
+        call this, so diagnostic commands leave the marks as they are.
+        """
+        self._execute_write('UPDATE files SET cache_absent = 0 WHERE cache_absent = 1')
+
+    def clear_cache_absent(self, virtual_paths: Iterable[str]):
+        with self._db_lock:
+            self.conn.executemany(
+                'UPDATE files SET cache_absent = 0 WHERE virtual_path = ? AND cache_absent = 1',
+                [(path,) for path in virtual_paths],
+            )
+            self.conn.commit()
+
+    _LRU_CANDIDATES_SQL = '''
+        FROM files
+        WHERE sync_status = ? AND recomputable = ?
+          AND link_target IS NULL AND size > 0 AND cache_absent = 0
+    '''
+    _LRU_PAGE_SQL = f'''
+        SELECT virtual_path, last_access {_LRU_CANDIDATES_SQL}
+          AND (last_access, virtual_path) > (?, ?) AND last_access <= ?
+        ORDER BY last_access ASC, virtual_path ASC
+        LIMIT ?
+    '''
+    _LRU_NEWER_SQL = f'''
+        SELECT 1 {_LRU_CANDIDATES_SQL}
+          AND last_access > ?
+        LIMIT 1
+    '''
+
+    def iter_lru_paths(self, *, recomputable: Optional[bool] = False) -> Iterator[str]:
+        """Walk candidate paths in access order."""
+        for candidate in self.iter_lru_candidates(recomputable=recomputable):
+            if candidate is not None:
+                yield candidate[0]
+
+    def iter_lru_candidates(
+        self, *, recomputable: Optional[bool] = False, stop_on_reorder: bool = False,
+    ) -> Iterator[Optional[Tuple[str, float]]]:
+        """Walk CLEAN regular-file candidates as (path, selected access time).
+
+        Yield None at exhaustion if the same index has a candidate past
+        the bound. Its access may have advanced before we reached its page.
+        With stop_on_reorder, yield None after an intervening access flush.
+        An access stamped before the bound but published later can repeat
+        a candidate. The dry run retries instead of taking credit twice.
+
+        The cache tree is authoritative for whether the bytes are present,
+        so evicted rows are walked too, except rows whose file eviction
+        already found missing and that nothing has written since
+        (cache_absent; see the trigger in _init_db, which counts the
+        access batch's UPDATE as a write). Rows of size 0 free nothing: an
+        evicted recomputable placeholder, an invalidated copy, or an empty
+        file. A file that grew under a size-0 CLEAN row is a stale CLEAN,
+        which the open path and the post-crash sweep heal; eviction would
+        only mark it dirty and keep it. The WHERE matches the predicate of
+        idx_cache_eviction_candidates, so each page reads only live
+        candidates. Page past missing and pinned paths without loading the
+        whole index.
+
+        At the start of the pass, capture the access clock's high-water and
+        flush pending accesses. Newly stamped reads sort above the bound and
+        cannot keep refilling later pages, even if wall time goes backward.
+        The cursor advances in (last_access, virtual_path) order, keeping
+        memory bounded to a page. The caller rechecks recency after locking
+        the candidate and can retry once with a fresh bound.
+        """
+        with self._access_clock_lock:
+            bound = self._access_high_water
+        self._flush_access_updates(force=True)
+        cursor: Tuple[float, str] = (float('-inf'), '')
+        kind = (int(recomputable),) if recomputable is not None else ()
+        page_sql = self._LRU_PAGE_SQL if kind else self._LRU_PAGE_SQL.replace(' AND recomputable = ?', '')
+        newer_sql = self._LRU_NEWER_SQL if kind else self._LRU_NEWER_SQL.replace(' AND recomputable = ?', '')
+        access_changes = None
+        while True:
+            with self._db_lock:
+                reordered = (stop_on_reorder and access_changes is not None
+                             and access_changes != self._access_flush_changes)
+                if not reordered:
+                    rows = self.conn.execute(page_sql, (
+                        SyncStatus.CLEAN.value, *kind, cursor[0], cursor[1],
+                        bound, self.WRITE_BATCH_SIZE,
+                    )).fetchall()
+                    access_changes = self._access_flush_changes
+            if reordered:
+                yield None
+                return
+            for row in rows:
+                yield row['virtual_path'], row['last_access']
+            if len(rows) < self.WRITE_BATCH_SIZE:
+                with self._db_lock:
+                    newer = self.conn.execute(newer_sql, (
+                        SyncStatus.CLEAN.value, *kind, bound,
+                    )).fetchone()
+                if newer is not None:
+                    yield None
+                return
+            cursor = (rows[-1]['last_access'], rows[-1]['virtual_path'])
 
     def delete_file(self, virtual_path: str):
         """Delete file from state tracking"""
@@ -985,7 +1217,6 @@ class StateManager:
         """Replace the local index contents atomically."""
         with self._access_lock:
             self._pending_access_updates.clear()
-            self._recent_access_updates.clear()
 
         with self._db_lock:
             try:
@@ -1020,7 +1251,6 @@ class StateManager:
         """Replace the index from a streaming metadata/location entry source."""
         with self._access_lock:
             self._pending_access_updates.clear()
-            self._recent_access_updates.clear()
 
         with self._db_lock:
             try:

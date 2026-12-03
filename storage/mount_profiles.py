@@ -1,28 +1,26 @@
 import click
 import tomllib
 from dataclasses import dataclass
-from fractions import Fraction
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from .backends.local import LocalBackend
 from .backends.ssh import SSHBackend
-from .models import StreamingKeepAfterClose
 from .checksum_queue import DEFAULT_CHECKSUM_REVERIFY_INTERVAL
 from .foreground_admission import validate_cap
 from .namespace import DEFAULT_LISTING_MAX_STALE
 from .streaming import (
-    DEFAULT_MAX_DOWNLOAD_WORKERS, DEFAULT_MAX_RETAINED_STREAMING_SESSIONS,
+    OBSOLETE_STREAMING_LIMITS,
     validate_download_limits,
 )
+from .streaming_settings import parse_keep_after_close, parse_size
 
 
 DEFAULT_CACHE_SIZE = "10G"
 DEFAULT_SYNC_WORKERS = 2
 DEFAULT_STREAMING_CHUNK_SIZE = "1M"
-DEFAULT_MAX_STREAMING_SESSIONS = 8
 DEFAULT_REVALIDATE_AFTER = 60.0
 DEFAULT_MOUNT_CONFIG_NAME = "storage.toml"
 # Profile keys passed through to the kernel cache (storage.fs.fuse_mount_options).
@@ -44,13 +42,11 @@ class ResolvedMountConfig:
     debug: bool
     streaming_reads: bool
     streaming_chunk_size: str
-    max_streaming_sessions: int
     # Seconds a listing is fresh; None follows revalidate_after.
     readdir_ttl: Optional[float]
     enable_watchers: bool
     profile_name: Optional[str] = None
     profile_source: Optional[Path] = None
-    # None: the default, 4 chunks or 50% (see storage/streaming.py).
     streaming_keep_after_close: Optional[str] = None
     # Seconds after which opening a CLEAN cached file checks its member.
     revalidate_after: float = DEFAULT_REVALIDATE_AFTER
@@ -76,8 +72,11 @@ class ResolvedMountConfig:
     member_display_names: Tuple[Optional[str], ...] = ()
     # None keeps the historical fixed sync pool at `workers`.
     max_sync_workers: Optional[int] = None
-    max_download_workers: int = DEFAULT_MAX_DOWNLOAD_WORKERS
-    max_retained_streaming_sessions: int = DEFAULT_MAX_RETAINED_STREAMING_SESSIONS
+    max_download_workers: Optional[int] = None
+    obsolete_streaming_limits: Tuple[str, ...] = ()
+    # A size string, or a TOML integer of bytes; parse_read_ahead_window
+    # validates either form when the mount starts.
+    streaming_read_ahead_window: Optional[Union[str, int]] = None
 
     @property
     def member_specs(self) -> Tuple[str, ...]:
@@ -93,6 +92,8 @@ class ResolvedMemberConfig:
     profile_name: Optional[str] = None
     profile_source: Optional[Path] = None
     member_display_names: Tuple[Optional[str], ...] = ()
+    # The profile's mountpoint as configured; None without a profile.
+    mountpoint: Optional[str] = None
 
 
 def default_mount_config_paths() -> Tuple[Path, ...]:
@@ -100,66 +101,6 @@ def default_mount_config_paths() -> Tuple[Path, ...]:
         Path.home() / ".config" / "storage" / DEFAULT_MOUNT_CONFIG_NAME,
         Path("/etc/storage") / DEFAULT_MOUNT_CONFIG_NAME,
     )
-
-
-def parse_size(size_str: str) -> int:
-    """Parse size string to bytes."""
-    size_str = size_str.strip().upper()
-
-    multipliers = {
-        "K": 1024,
-        "M": 1024 ** 2,
-        "G": 1024 ** 3,
-        "T": 1024 ** 4,
-    }
-
-    for suffix, multiplier in multipliers.items():
-        if size_str.endswith(suffix):
-            try:
-                value = float(size_str[:-1])
-                return int(value * multiplier)
-            except ValueError as exc:
-                raise ValueError(f"Invalid size format: {size_str}") from exc
-
-    try:
-        return int(size_str)
-    except ValueError as exc:
-        raise ValueError(f"Invalid size format: {size_str}") from exc
-
-
-_KEEP_AFTER_CLOSE_SIZE = re.compile(r"\d+(\.\d+)?[KMGT]?", re.IGNORECASE | re.ASCII)
-_KEEP_AFTER_CLOSE_PERCENT = re.compile(r"(\d+(\.\d+)?)%", re.ASCII)
-
-
-def parse_keep_after_close(text: str) -> StreamingKeepAfterClose:
-    """Parse a streaming_keep_after_close value: comma-separated terms.
-
-    Each term is a size in parse_size's form ("4M", "512K", "4194304") or a
-    percentage of the file from 0 to 100 ("50%", "12.5%"). Read-ahead
-    continues after the last close once the readers' longest contiguous
-    span reaches any term. Raises ValueError on an empty value or term, a
-    negative or non-numeric size, an unknown suffix, or a percentage above
-    100.
-    """
-    terms = [term.strip() for term in text.split(",")]
-    if not any(terms) or not all(terms):
-        raise ValueError(f"expected comma-separated sizes or percentages, got {text!r}")
-
-    byte_thresholds = []
-    percent_thresholds = []
-    for term in terms:
-        percent = _KEEP_AFTER_CLOSE_PERCENT.fullmatch(term)
-        if percent:
-            value = Fraction(percent.group(1))
-            if value > 100:
-                raise ValueError(f"percentage above 100%: {term!r}")
-            percent_thresholds.append(value)
-        elif _KEEP_AFTER_CLOSE_SIZE.fullmatch(term):
-            byte_thresholds.append(parse_size(term))
-        else:
-            raise ValueError(f"not a size or percentage: {term!r}")
-
-    return StreamingKeepAfterClose(tuple(byte_thresholds), tuple(percent_thresholds))
 
 
 def _load_mount_profile(config_path: Path, profile_name: str) -> Dict[str, Any]:
@@ -207,6 +148,25 @@ def _optional_profile_string(profile: Dict[str, Any], key: str, profile_name: st
     if not isinstance(value, str) or not value.strip():
         raise click.ClickException(
             f"Mount profile '{profile_name}' must define '{key}' as a non-empty string when present"
+        )
+    return value
+
+
+def _optional_profile_size(
+    profile: Dict[str, Any], key: str, profile_name: str,
+) -> Optional[Union[str, int]]:
+    """A size string or an integer of bytes, checked only for its type here.
+
+    The value itself goes through the same parser as the flag of that name,
+    so the profile and the command line accept the same sizes.
+    """
+    value = profile.get(key)
+    if value is None or (isinstance(value, int) and not isinstance(value, bool)):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        raise click.ClickException(
+            f"Mount profile '{profile_name}' must define '{key}' as a non-empty "
+            "size string or an integer of bytes when present"
         )
     return value
 
@@ -488,6 +448,39 @@ def create_backends(backing_paths: Sequence[str], remote_specs: Sequence[str], k
     return create_storage_members(tuple(backing_paths) + tuple(remote_specs), key_file)
 
 
+def _find_mount_profile(
+    profile_name: str, config_path: Optional[Path],
+) -> Tuple[Path, Dict[str, Any]]:
+    if config_path is not None:
+        return config_path, _load_mount_profile(config_path, profile_name)
+
+    defaults = default_mount_config_paths()
+    available_configs = [candidate for candidate in defaults if candidate.exists()]
+    if not available_configs:
+        searched = ", ".join(str(path) for path in defaults)
+        raise click.ClickException(
+            f"No default mount config files found while looking for profile '{profile_name}': {searched}"
+        )
+    for candidate in available_configs:
+        try:
+            return candidate, _load_mount_profile(candidate, profile_name)
+        except click.ClickException as exc:
+            if f"Mount profile '{profile_name}' not found" not in str(exc):
+                raise
+    searched = ", ".join(str(path) for path in available_configs)
+    raise click.ClickException(
+        f"Mount profile '{profile_name}' not found in default config files: {searched}"
+    )
+
+
+def resolve_control_profile(profile_name: str, config_path: Optional[Path]) -> Tuple[Path, str]:
+    """Resolve the two profile fields that identify a control endpoint."""
+    _, profile = _find_mount_profile(profile_name, config_path)
+    mountpoint = _require_profile_string(profile, "mountpoint", profile_name)
+    cache = _require_profile_string(profile, "cache", profile_name)
+    return Path(cache).resolve(), mountpoint
+
+
 def resolve_member_configuration(
     profile_name: Optional[str],
     config_path: Optional[Path],
@@ -501,31 +494,8 @@ def resolve_member_configuration(
                 "Provide either a mount profile or explicit --member options, not both."
             )
 
-        profile_source = config_path
-        if profile_source is None:
-            available_configs = [candidate for candidate in default_mount_config_paths() if candidate.exists()]
-            if not available_configs:
-                searched = ", ".join(str(path) for path in default_mount_config_paths())
-                raise click.ClickException(
-                    f"No default mount config files found while looking for profile '{profile_name}': {searched}"
-                )
-
-            for candidate in available_configs:
-                try:
-                    settings = _load_mount_profile_settings(candidate, profile_name)
-                    profile_source = candidate
-                    break
-                except click.ClickException as exc:
-                    if f"Mount profile '{profile_name}' not found" in str(exc):
-                        continue
-                    raise
-            else:
-                searched = ", ".join(str(path) for path in available_configs)
-                raise click.ClickException(
-                    f"Mount profile '{profile_name}' not found in default config files: {searched}"
-                )
-        else:
-            settings = _load_mount_profile_settings(profile_source, profile_name)
+        profile_source, profile = _find_mount_profile(profile_name, config_path)
+        settings = _mount_profile_settings(profile, profile_name)
 
         resolved_specs = settings["backing_paths"] + settings["remote"]
         if not resolved_specs:
@@ -541,6 +511,7 @@ def resolve_member_configuration(
             profile_name=profile_name,
             profile_source=profile_source,
             member_display_names=settings["local_display_names"] + settings["remote_display_names"],
+            mountpoint=settings["mountpoint"],
         )
 
     if config_path is not None:
@@ -566,7 +537,10 @@ def resolve_member_configuration(
 
 
 def _load_mount_profile_settings(config_path: Path, profile_name: str) -> Dict[str, Any]:
-    config_profile = _load_mount_profile(config_path, profile_name)
+    return _mount_profile_settings(_load_mount_profile(config_path, profile_name), profile_name)
+
+
+def _mount_profile_settings(config_profile: Dict[str, Any], profile_name: str) -> Dict[str, Any]:
     entries = _profile_backends(config_profile, profile_name)
     local_entries = [(spec, label) for spec, label in entries if not spec.startswith(("ssh://", "rsync://"))]
     remote_entries = [(spec, label) for spec, label in entries if spec.startswith(("ssh://", "rsync://"))]
@@ -598,6 +572,9 @@ def _load_mount_profile_settings(config_path: Path, profile_name: str) -> Dict[s
         ),
         "streaming_keep_after_close": _optional_profile_string(
             config_profile, "streaming_keep_after_close", profile_name
+        ),
+        "streaming_read_ahead_window": _optional_profile_size(
+            config_profile, "streaming_read_ahead_window", profile_name
         ),
         "readdir_ttl": _optional_profile_float(config_profile, "readdir_ttl", profile_name),
         "enable_watchers": _optional_profile_bool(config_profile, "enable_watchers", profile_name),
@@ -658,6 +635,7 @@ def _can_auto_load_mount_profile(
     max_sync_workers: Optional[int] = None,
     max_download_workers: Optional[int] = None,
     max_retained_streaming_sessions: Optional[int] = None,
+    streaming_read_ahead_window: Optional[str] = None,
 ) -> bool:
     if not _target_looks_like_profile_name(mount_target):
         return False
@@ -686,6 +664,7 @@ def _can_auto_load_mount_profile(
         max_sync_workers is not None,
         max_download_workers is not None,
         max_retained_streaming_sessions is not None,
+        streaming_read_ahead_window is not None,
     ))
 
 
@@ -716,6 +695,7 @@ def resolve_mount_configuration(
     max_sync_workers: Optional[int] = None,
     max_download_workers: Optional[int] = None,
     max_retained_streaming_sessions: Optional[int] = None,
+    streaming_read_ahead_window: Optional[str] = None,
 ) -> ResolvedMountConfig:
     config_values = {
         "mountpoint": None,
@@ -734,6 +714,7 @@ def resolve_mount_configuration(
         "max_download_workers": None,
         "max_retained_streaming_sessions": None,
         "streaming_keep_after_close": None,
+        "streaming_read_ahead_window": None,
         "readdir_ttl": None,
         "enable_watchers": None,
         "revalidate_after": None,
@@ -781,6 +762,7 @@ def resolve_mount_configuration(
         max_sync_workers,
         max_download_workers,
         max_retained_streaming_sessions,
+        streaming_read_ahead_window,
     ):
         available_configs = [candidate for candidate in default_mount_config_paths() if candidate.exists()]
         if available_configs:
@@ -835,22 +817,21 @@ def resolve_mount_configuration(
         (None,) * len(resolved_remote) if remote else config_values["remote_display_names"]
     )
 
-    streaming_limits = {}
-    for name, override, default in (
-        ("max_streaming_sessions", max_streaming_sessions, DEFAULT_MAX_STREAMING_SESSIONS),
-        ("max_download_workers", max_download_workers, DEFAULT_MAX_DOWNLOAD_WORKERS),
-        ("max_retained_streaming_sessions", max_retained_streaming_sessions,
-         DEFAULT_MAX_RETAINED_STREAMING_SESSIONS),
-    ):
-        configured = config_values[name] if override is None else override
-        streaming_limits[name] = default if configured is None else configured
+    download_worker_limit = (config_values["max_download_workers"]
+                             if max_download_workers is None else max_download_workers)
     try:
-        validate_download_limits(streaming_limits)
+        validate_download_limits({"max_download_workers": download_worker_limit})
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    ignored = tuple(
+        name for name, override in zip(OBSOLETE_STREAMING_LIMITS, (
+            max_streaming_sessions, max_retained_streaming_sessions,
+        )) if override is not None or config_values[name] is not None
+    )
 
     return ResolvedMountConfig(
-        **streaming_limits,
+        max_download_workers=download_worker_limit,
+        obsolete_streaming_limits=ignored,
         mountpoint=mountpoint,
         backing_paths=resolved_local,
         remote=resolved_remote,
@@ -892,6 +873,11 @@ def resolve_mount_configuration(
             streaming_keep_after_close
             if streaming_keep_after_close is not None
             else config_values["streaming_keep_after_close"]
+        ),
+        streaming_read_ahead_window=(
+            streaming_read_ahead_window
+            if streaming_read_ahead_window is not None
+            else config_values["streaming_read_ahead_window"]
         ),
         revalidate_after=_validated_revalidate_after(
             revalidate_after if revalidate_after is not None else (

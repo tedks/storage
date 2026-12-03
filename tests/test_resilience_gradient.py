@@ -100,7 +100,6 @@ class TestResilienceGradient(unittest.TestCase):
             start_sync=False,
             streaming_reads=True,
             streaming_chunk_size=32 * 1024,
-            max_streaming_sessions=4,
         )
 
         return SimpleNamespace(
@@ -277,7 +276,10 @@ class TestResilienceGradient(unittest.TestCase):
 
                         if event == "offline_after_open_before_read":
                             runtime.backend.set_available(False)
-                            if state == "uncached":
+                            # An online open starts a fresh stream for both
+                            # cold files and promoted prefixes. The first
+                            # demand read still needs a member.
+                            if state in {"uncached", "partial"}:
                                 with self.assertRaises(FuseOSError):
                                     _ = runtime.fs.read(path, 4096, 0, fd)
                             else:

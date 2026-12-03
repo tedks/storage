@@ -15,8 +15,10 @@ import stat
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -28,7 +30,7 @@ from storage.backends.rsync import RsyncBackend, RsyncError
 from storage.cache_metadata import MEMBER_ATTRS_XATTR, read_cache_metadata, regular_file_stat
 from storage.checksums import fast_checksum_file
 from storage.fs import StorageFS
-from storage.models import FileMetadata, SyncStatus
+from storage.models import FileLocation, FileMetadata, SyncStatus
 from storage.sync_executor import SyncExecutor
 from storage.sync_tasks import SyncConfig, SyncTask
 
@@ -406,7 +408,6 @@ class TestMemberAttributes(RevalidateTestBase):
         row = self.fs.state_manager.get_file_metadata("/f.txt")
         self.assertTrue(self.fs.state_manager.record_cached_stat(
             "/f.txt", row.dirty_generation, size=local.st_size, last_modified=local.st_mtime,
-            last_access=local.st_atime,
         ))
         self.fs.cache_manager.sync_cache_metadata(
             "/f.txt", self.fs.state_manager.get_file_metadata("/f.txt"),
@@ -759,7 +760,6 @@ class TestCreatedAndChangedFiles(RevalidateTestBase):
         row = self.fs.state_manager.get_file_metadata("/f.txt")
         self.assertTrue(self.fs.state_manager.record_cached_stat(
             "/f.txt", row.dirty_generation, size=local.st_size, last_modified=local.st_mtime,
-            last_access=local.st_atime,
         ))
         self.fs._store_member_check("/f.txt", cached, self.fs._cache_identity(local),
                                     {"member": (8, 1_000_000_000)}, replace=True)
@@ -1269,7 +1269,7 @@ class TestLiveRead(RevalidateTestBase):
         self.assertEqual(raised.exception.errno, errno.EAGAIN)
         self.assertEqual(copies.call_count, 2)
         uploads.assert_not_called()
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
         self.assertFalse((self.cache_dir / "live.log").exists())
         self.assertIsNone(self.fs.state_manager.get_file_metadata("/live.log"))
         self.assertEqual(self.partials(), [])
@@ -1277,13 +1277,17 @@ class TestLiveRead(RevalidateTestBase):
     def test_retry_that_does_not_fit_reports_enospc_and_leaves_nothing(self):
         # The retry must reserve room for the larger version before copying.
         self.rewrite_member("live.log", b"line 1\n")
-        with self.growing_copy(), patch.object(self.fs.cache_manager, "_reserve_more",
-                                               return_value=False):
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = cache.block_size
+        with self.growing_copy(extra=b"+" * cache.block_size) as copies:
             with self.assertRaises(FuseOSError) as raised:
                 self.fs.open("/live.log", os.O_RDONLY)
         self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        copies.assert_called_once()
+        self.assertFalse((self.cache_dir / "live.log").exists())
+        self.assertIsNone(self.fs.state_manager.get_file_metadata("/live.log"))
         self.assertEqual(self.partials(), [])
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
     def appending_during_copy(self, guard=4096):
         """The member appends after every chunk the bounded copy reads (8-byte
@@ -1327,7 +1331,7 @@ class TestLiveRead(RevalidateTestBase):
         self.assertFalse((self.cache_dir / "live.log").exists())
         self.assertIsNone(self.fs.state_manager.get_file_metadata("/live.log"))
         self.assertEqual(self.partials(), [])
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
     def test_growth_the_stats_do_not_show_still_blocks_publication(self):
         # The member's stat keeps reporting the probed version (a lagging
@@ -1373,7 +1377,7 @@ class TestLiveRead(RevalidateTestBase):
                         self.fs.open("/live.log", os.O_RDONLY)
                 self.assertEqual(raised.exception.errno, errno.EACCES)
                 self.assertEqual(self.partials(), [])
-                self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+                self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
     def test_any_read_denial_of_the_fill_wins(self):
         # R5: a size-only probe, a confirmation with 0o200, then a size-only
@@ -1394,7 +1398,7 @@ class TestLiveRead(RevalidateTestBase):
                 self.fs.open("/live.log", os.O_RDONLY)
         self.assertEqual(raised.exception.errno, errno.EACCES)
         self.assertEqual(self.partials(), [])
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
     def test_enospc_when_the_reservation_does_not_fit(self):
         self.rewrite_member("live.log", b"line 1\n")
@@ -2428,6 +2432,355 @@ class TestRevalidateFromListing(RevalidateTestBase):
         self.assertEqual(1, stat.call_count)
 
 
+class TestRecomputeRecordsStat(RevalidateTestBase):
+    """Observe sync admission when a read-only open recomputes missing bytes."""
+
+    def _recompute(self, output, *, mtime=None):
+        cache_path = self.cache_dir / "derived.bin"
+
+        def run(virtual_path, path, timeout=None):
+            path.write_bytes(output)
+            if mtime is not None:  # like cp -p from a preserved copy
+                os.utime(path, (mtime, mtime))
+            return SimpleNamespace(success=True, output="", error="", duration=0.0, timed_out=False)
+
+        engine = self.fs.recompute_engine
+        with patch.object(engine, "can_recompute", return_value=True), \
+                patch.object(engine, "recompute_file", side_effect=run):
+            self.assertEqual(self.read_through("/derived.bin"), output)
+        return cache_path
+
+    def _row(self, **changes):
+        self.fs.state_manager.set_file_metadata(dataclasses.replace(FileMetadata(
+            virtual_path="/derived.bin", size=0, checksum=None, last_access=1.0,
+            last_modified=0.0, sync_status=SyncStatus.CLEAN, replica_count=1,
+            recomputable=True, recompute_cmd="make", encrypted=False, encryption_key_id=None,
+        ), **changes))
+
+    def test_recompute_heals_and_queues_sync_on_subsequent_cached_open(self):
+        self._row()
+        state = self.fs.state_manager
+        queue = self.fs.sync_manager
+        before = state.get_file_metadata("/derived.bin")
+        output = b"recomputed bytes"
+        cache_path = self._recompute(output)
+        first = state.get_file_metadata("/derived.bin")
+        self.assertEqual(
+            (first.sync_status, first.size, first.last_modified, first.dirty_generation),
+            (SyncStatus.CLEAN, before.size, before.last_modified, before.dirty_generation),
+        )
+        self.assertEqual(queue.get_queue_size(), 0)
+        # The size-0 row stays outside the eviction index until the
+        # cached open heals it and a sync publishes the new bytes as CLEAN.
+        self.assertEqual(list(state.iter_lru_paths(recomputable=True)), [])
+
+        self.assertEqual(self.read_through("/derived.bin"), output)
+        self.assertEqual(queue.get_queue_size(), 1)
+        task = queue.task_queue.get_nowait()
+        self.assertEqual((task.virtual_path, task.priority), ("/derived.bin", 100))
+        queue.task_queue.task_done()
+
+        st = cache_path.stat()
+        row = self.fs.state_manager.get_file_metadata("/derived.bin")
+        self.assertEqual((row.sync_status, row.size, row.last_modified),
+                         (SyncStatus.DIRTY, st.st_size, st.st_mtime))
+        self.assertEqual(row.dirty_generation, before.dirty_generation + 1)
+        record = read_cache_metadata(cache_path)
+        self.assertEqual((record.sync_status, record.size), (SyncStatus.DIRTY, st.st_size))
+        self.assertEqual(list(self.fs.state_manager.iter_lru_paths(recomputable=True)), [])
+
+        # Once the sync publishes CLEAN, the new size makes it a candidate.
+        self.assertTrue(self.fs.state_manager.publish_sync_status(
+            "/derived.bin", row.dirty_generation, SyncStatus.CLEAN, checksum="synced"))
+        self.assertEqual(list(self.fs.state_manager.iter_lru_paths(recomputable=True)), ["/derived.bin"])
+        self.assertFalse(self.fs.cache_manager.heal_stale_clean("/derived.bin", cache_path))
+
+    def test_recompute_that_restores_the_recorded_stat_stays_clean(self):
+        output = b"preserved output"
+        self._row(size=len(output), last_modified=1_600_000_000.0, checksum="synced")
+        before = self.fs.state_manager.get_file_metadata("/derived.bin")
+        cache_path = self._recompute(output, mtime=1_600_000_000.0)
+        row = self.fs.state_manager.get_file_metadata("/derived.bin")
+        self.assertEqual((row.sync_status, row.dirty_generation, row.size, row.checksum),
+                         (SyncStatus.CLEAN, before.dirty_generation, len(output), "synced"))
+        self.assertEqual(cache_path.stat().st_mtime, row.last_modified)
+        self.assertEqual(self.read_through("/derived.bin"), output)
+        self.assertEqual(self.fs.sync_manager.get_queue_size(), 0)
+        self.assertEqual(list(self.fs.state_manager.iter_lru_paths(recomputable=True)), ["/derived.bin"])
+
+    def test_recompute_leaves_a_dirty_row_alone(self):
+        self._row(sync_status=SyncStatus.DIRTY, size=5, last_modified=2.0)
+        before = self.fs.state_manager.get_file_metadata("/derived.bin")
+        self._recompute(b"recomputed bytes")
+        row = self.fs.state_manager.get_file_metadata("/derived.bin")
+        self.assertEqual((row.size, row.last_modified, row.sync_status, row.dirty_generation),
+                         (5, 2.0, SyncStatus.DIRTY, before.dirty_generation))
+        self.assertEqual(self.fs.sync_manager.get_queue_size(), 1)
+
+
+class TestEvictionAccessAfterRename(RevalidateTestBase):
+    def _read_at(self, path, timestamp, contents):
+        with patch("storage.fs.time.time", return_value=timestamp):
+            self.assertEqual(self.read_through(path), contents)
+
+    def _assert_rename_keeps_the_source_access(self, *, directory):
+        source = "/a/child" if directory else "/a"
+        destination = "/z/child" if directory else "/z"
+        (self.member_dir / source[1:]).parent.mkdir(parents=True, exist_ok=True)
+        self.rewrite_member(source[1:], b"hot")
+        self.rewrite_member("cold", b"cold")
+        if not directory:
+            self.rewrite_member("z", b"replaced")
+        state = self.fs.state_manager
+        self._read_at(source, 10.0, b"hot")
+        self._read_at("/cold", 20.0, b"cold")
+        state.flush_access_times()
+        previous = state.get_file_metadata(source).last_access
+        with patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")):
+            self._read_at(source, 30.0, b"hot")
+            if not directory:
+                self._read_at("/z", 40.0, b"replaced")
+            self.assertEqual(state.get_file_metadata(source).last_access, previous)
+            source_access = state._pending_access_updates[source]
+            self.fs.rename("/a", "/z")
+
+        with patch("storage.fs.time.time", return_value=50.0):
+            self.assertTrue(self.fs.cache_manager.evict_lru_files(1))
+        self.assertEqual(state.get_file_metadata(destination).last_access, source_access)
+        self.assertEqual((self.cache_dir / destination[1:]).read_bytes(), b"hot")
+        self.assertFalse((self.cache_dir / "cold").exists())
+
+    def test_completed_read_follows_file_rename_over_a_recent_destination(self):
+        self._assert_rename_keeps_the_source_access(directory=False)
+
+    def test_completed_read_follows_directory_rename(self):
+        self._assert_rename_keeps_the_source_access(directory=True)
+
+    def test_read_completing_at_the_local_move_marks_the_repointed_path(self):
+        self.rewrite_member("a", b"hot")
+        state = self.fs.state_manager
+        fh = self.fs.open("/a", os.O_RDONLY)
+        try:
+            state.flush_access_times()
+            previous = state.get_file_metadata("/a").last_access
+
+            local_move = threading.Event()
+            read_blocked_or_done = threading.Event()
+            real_lock = state._access_lock
+            real_rename = Path.rename
+
+            class ObservedAccessLock:
+                def __enter__(self):
+                    if not real_lock.acquire(blocking=False):
+                        read_blocked_or_done.set()
+                        real_lock.acquire()
+
+                def __exit__(self, *exc):
+                    real_lock.release()
+
+            def read_at_move():
+                try:
+                    if not local_move.wait(timeout=5):
+                        raise AssertionError("rename did not reach the local move")
+                    return self.fs.read("/a", 3, 0, fh)
+                finally:
+                    read_blocked_or_done.set()
+
+            def cache_rename(path, target):
+                if path == self.cache_dir / "a":
+                    local_move.set()
+                    self.assertTrue(read_blocked_or_done.wait(timeout=5),
+                                    "read neither reached the access lock nor finished")
+                return real_rename(path, target)
+
+            with patch.object(state, "_access_lock", ObservedAccessLock()), \
+                    patch.object(Path, "rename", cache_rename), \
+                    patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")), \
+                    ThreadPoolExecutor(max_workers=1) as executor:
+                read = executor.submit(read_at_move)
+                self.fs.rename("/a", "/z")
+                self.assertEqual(read.result(timeout=5), b"hot")
+                self.assertNotIn("/a", state._pending_access_updates)
+                self.assertGreater(state._pending_access_updates["/z"], previous)
+
+            state.flush_access_times()
+            self.assertGreater(state.get_file_metadata("/z").last_access, previous)
+        finally:
+            self.fs.release("/z", fh)
+
+    def test_refused_rename_keeps_accesses_at_each_original_name(self):
+        for name in ("a/child", "z/other"):
+            (self.member_dir / name).parent.mkdir()
+            self.rewrite_member(name, b"member bytes")
+        state = self.fs.state_manager
+        with patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")):
+            self._read_at("/a/child", 30.0, b"member bytes")
+            self._read_at("/z/other", 40.0, b"member bytes")
+            source_access = state._pending_access_updates["/a/child"]
+            target_access = state._pending_access_updates["/z/other"]
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.rename("/a", "/z")
+        self.assertEqual(raised.exception.errno, errno.ENOTEMPTY)
+
+        state.flush_access_times()
+        self.assertEqual(state.get_file_metadata("/a/child").last_access, source_access)
+        self.assertEqual(state.get_file_metadata("/z/other").last_access, target_access)
+        self.assertIsNone(state.get_file_metadata("/z/child"))
+
+
+class TestEvictionAccessRace(RevalidateTestBase):
+    def _assert_eviction_rechecks_recent_read(self, *, flush):
+        hot, cold = "/hot.txt", "/cold.txt"
+        self.rewrite_member(hot[1:], b"hot")
+        self.rewrite_member(cold[1:], b"cold")
+        with patch("storage.fs.time.time", return_value=10.0):
+            fh = self.fs.open(hot, os.O_RDONLY)
+        state = self.fs.state_manager
+        cache = self.fs.cache_manager
+        real_guard = cache.path_guard
+
+        def read_and_release_before_guard(path):
+            if path == hot:
+                self.assertEqual(state.get_file_metadata(hot).last_access, 10.0)
+                with patch("storage.fs.time.time", return_value=40.0):
+                    self.assertEqual(self.fs.read(hot, 3, 0, fh), b"hot")
+                self.fs.release(hot, fh)
+                if flush:
+                    state._flush_access_updates(force=True)
+                self.assertEqual(state.get_file_metadata(hot).last_access, 40.0 if flush else 10.0)
+            return real_guard(path)
+
+        try:
+            with patch("storage.fs.time.time", return_value=20.0):
+                self.assertEqual(self.read_through(cold), b"cold")
+            # A one-row page selects hot first. Its demand read and release
+            # happen after that selection, before the real path guard.
+            with patch.object(state, "WRITE_BATCH_SIZE", 1), \
+                    patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")), \
+                    patch.object(cache, "path_guard", side_effect=read_and_release_before_guard), \
+                    patch("storage.fs.time.time", return_value=30.0):
+                self.assertTrue(cache.evict_lru_files(1))
+        finally:
+            self.fs.release(hot, fh)
+
+        self.assertTrue((self.cache_dir / hot[1:]).is_file(), "evicted the newly accessed file")
+        self.assertFalse((self.cache_dir / cold[1:]).exists())
+
+    def test_eviction_rechecks_pending_access_after_selection(self):
+        self._assert_eviction_rechecks_recent_read(flush=False)
+
+    def test_eviction_rechecks_flushed_access_after_selection(self):
+        self._assert_eviction_rechecks_recent_read(flush=True)
+
+    def _evict_when_an_access_moves_past_the_page_bound(self, *, keep_touching):
+        pinned, hot = "/pinned.txt", "/hot.txt"
+        for path, content in ((pinned, b"pinned"), (hot, b"hot")):
+            self.rewrite_member(path[1:], content)
+        cache = self.fs.cache_manager
+        state = self.fs.state_manager
+        real_guard = cache.path_guard
+        pinned_visits = 0
+
+        def read_during_first_page(path):
+            nonlocal pinned_visits
+            if path == pinned:
+                pinned_visits += 1
+                self.assertLessEqual(pinned_visits, 2, "eviction retried more than once")
+                if pinned_visits == 1 or keep_touching:
+                    fh = hot_fh if pinned_visits == 1 else self.fs.open(hot, os.O_RDONLY)
+                    clock.return_value += 10.0
+                    try:
+                        self.assertEqual(self.fs.read(hot, 3, 0, fh), b"hot")
+                    finally:
+                        self.fs.release(hot, fh)
+                    state._flush_access_updates(force=True)
+                    self.assertEqual(state.get_file_metadata(hot).last_access, clock.return_value)
+            return real_guard(path)
+
+        with patch("storage.fs.time.time", return_value=10.0) as clock:
+            pinned_fh = self.fs.open(pinned, os.O_RDONLY)
+            try:
+                clock.return_value = 20.0
+                hot_fh = self.fs.open(hot, os.O_RDONLY)
+                try:
+                    # Only the pinned row fits on page one. The read advances
+                    # hot's committed timestamp before its page can be fetched.
+                    clock.return_value = 30.0
+                    with patch.object(state, "WRITE_BATCH_SIZE", 1), \
+                            patch.object(cache, "path_guard", side_effect=read_during_first_page):
+                        self.assertEqual(cache.evict_lru_files(cache.block_size), not keep_touching)
+                finally:
+                    self.fs.release(hot, hot_fh)
+            finally:
+                self.fs.release(pinned, pinned_fh)
+
+        self.assertEqual((self.cache_dir / hot[1:]).exists(), keep_touching)
+        self.assertEqual(pinned_visits, 2)
+
+    def test_later_page_access_refresh_reaches_the_only_reclaimable_copy(self):
+        self._evict_when_an_access_moves_past_the_page_bound(keep_touching=False)
+
+    def test_later_page_access_causes_at_most_one_retry(self):
+        self._evict_when_an_access_moves_past_the_page_bound(keep_touching=True)
+
+    def test_pinned_tier_without_newer_rows_is_walked_once(self):
+        pinned = "/pinned.txt"
+        self.rewrite_member(pinned[1:], b"pinned")
+        fh = self.fs.open(pinned, os.O_RDONLY)
+        cache = self.fs.cache_manager
+        try:
+            with patch.object(cache, "path_guard", wraps=cache.path_guard) as guard:
+                self.assertFalse(cache.evict_lru_files(1))
+            guard.assert_called_once_with(pinned)
+        finally:
+            self.fs.release(pinned, fh)
+
+
+class TestMountStartupClearsEvictionHints(unittest.TestCase):
+    """A mark left by a crashed mount does not survive into the next one."""
+
+    def test_storage_fs_startup_clears_marks_left_in_the_index(self):
+        from storage.state import StateManager
+
+        temp_dir = Path(tempfile.mkdtemp())
+        try:
+            cache_dir = temp_dir / "cache"
+            cache_dir.mkdir()
+            member_dir = temp_dir / "member"
+            member_dir.mkdir()
+            db = temp_dir / "state.db"
+            cached = cache_dir / "populated.bin"
+            cached.write_bytes(b"bytes")
+            (member_dir / "populated.bin").write_bytes(b"bytes")
+            st = cached.stat()
+            previous = StateManager(str(db))
+            previous.set_file_metadata(FileMetadata(
+                virtual_path="/populated.bin", size=st.st_size, checksum="c", last_access=1.0,
+                last_modified=st.st_mtime, sync_status=SyncStatus.CLEAN, replica_count=1,
+                recomputable=False, recompute_cmd=None, encrypted=False, encryption_key_id=None,
+            ))
+            previous.add_file_location(FileLocation("/populated.bin", "member", "c", 1.0, False))
+            # The crash: the mark committed, the second stat never ran.
+            previous.mark_cache_absent(["/populated.bin"])
+            previous.close()
+
+            fs = StorageFS(
+                cache_root=cache_dir, state_db=db,
+                backends={"member": LocalBackend("member", str(member_dir))},
+                cache_size=10 * 1024 * 1024, start_sync=False,
+            )
+            try:
+                self.assertEqual(list(fs.state_manager.iter_lru_paths()), ["/populated.bin"])
+                fs.cache_manager.max_size_bytes = fs.cache_manager.block_size
+                self.assertTrue(fs.cache_manager.ensure_space(1))
+                self.assertFalse(cached.exists())
+            finally:
+                fs.sync_manager.stop()
+                fs.state_manager.close()
+        finally:
+            shutil.rmtree(temp_dir)
+
+
 class TestRefreshRound5(RevalidateTestBase):
     """#208 round 5: the stale mark's coverage, a refreshed inode's own
     record, read denials, the copied descriptor's evidence, the refresh's
@@ -2653,39 +3006,49 @@ class TestRefreshRound5(RevalidateTestBase):
     def test_larger_confirmation_denial_precedes_retry_space(self):
         path = "/live.log"
         self.changed_v1()
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = cache.get_total_cache_size() + cache.block_size
         copy = self.member.copy_to_local
 
         def grow_and_revoke(virtual_path, staging):
             copy(virtual_path, staging)
-            self.rewrite_member("live.log", b"version 3 is larger", mtime=1_200_000_000).chmod(0o200)
+            self.rewrite_member("live.log", b"x" * (cache.block_size + 1),
+                                mtime=1_200_000_000).chmod(0o200)
 
         with patch.object(self.member, "copy_to_local", side_effect=grow_and_revoke) as copies, \
-                patch.object(self.fs.cache_manager, "_reserve_more", return_value=False) as reserve, \
+                patch.object(cache, "ensure_space", wraps=cache.ensure_space) as reserve, \
                 patch.object(self.fs, "_record_fetched") as publish, \
                 patch.object(self.member, "copy_from_local") as upload, \
                 patch.object(self.fs.sync_manager, "queue_sync") as queue:
             self.assert_errno(errno.EACCES, self.read_through, path)
         copies.assert_called_once()
-        reserve.assert_not_called()
+        reserve.assert_called_once_with(cache.block_size)
         publish.assert_not_called()
         upload.assert_not_called()
         queue.assert_not_called()
         self.assertFalse((self.cache_dir / "live.log").exists())
         self.assertEqual(self.partials(), [])
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
     def test_readable_larger_confirmation_preserves_retry_enospc(self):
         path = "/live.log"
         self.changed_v1()
-        with self.growing_copy(), patch.object(
-                self.fs.cache_manager, "_reserve_more", return_value=False) as reserve:
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = cache.get_total_cache_size() + cache.block_size
+        with self.growing_copy(extra=b"+" * cache.block_size) as copies, patch.object(
+                cache, "ensure_space", wraps=cache.ensure_space) as reserve:
             self.assert_errno(errno.ENOSPC, self.fs.open, path, os.O_RDWR)
+            # Put the member back at a version whose initial reservation fits,
+            # so the reader also reaches and fails the growth admission.
+            self.rewrite_member("live.log", b"version 2!", mtime=1_300_000_000)
             self.age_checks()
             self.assertEqual(self.read_through(path), b"version 1")
-        self.assertEqual(reserve.call_count, 2)
+        self.assertEqual(copies.call_count, 2)
+        self.assertEqual(
+            [args for args, _ in reserve.call_args_list], [(cache.block_size,)] * 4)
         self.assertTrue(self.stale_mark())
         self.assertEqual(self.partials(), [])
-        self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+        self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
     def test_aged_same_version_write_denial_survives_the_read_that_observed_it(self):
         src = self.rewrite_member("f.txt", b"original", mtime=1_000_000_000)
@@ -3724,7 +4087,8 @@ class TestRefreshRound5(RevalidateTestBase):
                     self.fs.release(path, fh)
                 witness, = self.fs._stale_witnesses.values()
                 if evict:
-                    self.assertEqual(self.fs.cache_manager._evict_if_still_clean(path, cached), 8)
+                    cache = self.fs.cache_manager
+                    self.assertEqual(cache._evict_if_still_clean(path, cached), cache.block_size)
                     self.assertFalse(cached.exists())
                 else:
                     self.fs.destroy("/")
@@ -4050,20 +4414,21 @@ class TestRefreshRound5(RevalidateTestBase):
 
     def test_a_conflict_view_that_does_not_fit_is_enospc(self):
         self.rewrite_member("f.txt", b"member bytes")
-        with patch.object(self.fs.cache_manager, "ensure_space", return_value=False), \
-                patch.object(self.fs.cache_manager, "reclaim_space", None):
-            self.assert_errno(errno.ENOSPC, self.fs.open, "/f.txt.member", os.O_RDONLY)
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = cache.block_size - 1
+        self.assert_errno(errno.ENOSPC, self.fs.open, "/f.txt.member", os.O_RDONLY)
 
     def test_an_access_time_update_failing_after_the_install_is_not_enospc(self):
         import sqlite3
         self.rewrite_member("f.txt", b"member bytes")
         real, calls = self.fs.state_manager.update_access_time, []
 
-        def once(path):
+        def once(path, *, accessed_at=None):
             calls.append(path)
-            if len(calls) == 1:  # the one in cache_file_result, after the install
+            if len(calls) == 1:  # the open records demand access after publishing
+                self.assertTrue((self.cache_dir / "f.txt").is_file())
                 raise sqlite3.OperationalError("database is locked")
-            return real(path)
+            return real(path, accessed_at=accessed_at)
 
         with patch.object(self.fs.state_manager, "update_access_time", side_effect=once):
             self.assertEqual(self.read_through("/f.txt"), b"member bytes")
@@ -4083,10 +4448,10 @@ class TestRefreshRound5(RevalidateTestBase):
             return False
 
         with patch.object(self.fs.cache_manager, "ensure_space", side_effect=concurrent_install), \
-                patch.object(self.fs.cache_manager, "reclaim_space", None), \
                 patch.object(self.fs, "_record_fetched") as record_fetched:
             self.assert_errno(errno.ENOSPC, self.fs.open, "/f.txt", os.O_RDWR)
         record_fetched.assert_not_called()
+        self.assertEqual(cached.read_bytes(), b"stream bytes")
         self.assertIsNone(self.fs.state_manager.get_file_metadata("/f.txt"))
 
     def refresh_raising(self, method, exc, writer_errno):

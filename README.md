@@ -203,8 +203,12 @@ cache. A read fetches only the bytes it asks for (the kernel asks for at
 most its readahead, 128K by default), and the worker starts only once the
 readers have read a contiguous span of one `streaming_chunk_size` (1M by
 default; the keep-after-close threshold below if that is smaller), then
-prefetches in chunks of that size. So a file manager sniffing a content
-type costs about what it reads, as on a plain sftp mount. A reader making
+prefetches in chunks of that size. The default `all:32M,30%` policy caps
+its threshold at the file size, so a file smaller than one chunk would
+reach it only once readers had requested all of it: under that policy
+such a file is fetched on demand, one kernel request at a time, with no
+read-ahead. So a file manager sniffing a content type costs about what
+it reads, as on a plain sftp mount. A reader making
 more than 1024 scattered reads of one file (a database, an archive index)
 gets whole-chunk fetches again: once a file's session is that fragmented,
 even a small read costs up to one chunk.
@@ -220,64 +224,123 @@ each), before and after this behaviour, at the default 1M chunk:
   requests (512 at a 128K chunk, which matters on a link with real
   latency; paramiko's SFTP, not the chunk size, limits the speed here).
 
-When the last reader closes before the file is complete, the
-prefetch continues only if the readers consumed the file: the longest
-contiguous span they read reached `streaming_keep_after_close`
-(`--streaming-keep-after-close`). Otherwise the partial download is
-discarded, so a file manager sniffing content types or making thumbnails
-does not pull whole files. The same threshold bounds read-ahead while the
-file is open: once it has started and until the readers have consumed it,
-the worker fetches forward from the latest read to at most that far past the span it belongs
-to (rounded up to a whole chunk), so a reader that reads the head and
-holds the file open does not pull the whole file either. A percentage
-threshold therefore also widens that window: `50%` lets a reader that
-holds a file open pull up to half of it. The value is a comma-separated list of sizes
-(`4M`, `512K`, plain bytes) and percentages of the file (`50%`, `12.5%`,
-rounded down to bytes), whichever is reached first. Spans count the
-read requests the kernel sends, which include its own readahead (up to
-128K by default), so a size at or below that can act like `0`. Unset, it is 4
-chunks or 50% (`4M,50%` at the default 1M `streaming_chunk_size`). `0`
-keeps prefetching after any read, the behaviour before this option, and
-leaves read-ahead unbounded while open. `100%` effectively never keeps
-prefetching after a close, and lets read-ahead while open run from the
-latest read to the end of the file. Empty terms,
-negative sizes, unknown suffixes and percentages above 100 are rejected
-when the mount configuration loads.
+When the last reader closes, an unfinished download continues once the
+longest contiguous span readers requested reaches
+`streaming_keep_after_close` (`--streaming-keep-after-close`). The default
+`all:32M,30%` requires the larger of 32 MiB and 30% of the file, capped at
+the file size. Percentages in an `all:` policy round up to the next byte.
+Existing comma-separated policies without `all:` still use the first
+threshold reached and round percentages down. For example, `4M,50%`
+qualifies at 4 MiB on a large file and halfway through a small one.
+To adopt the new default in a profile that sets the old rule explicitly,
+remove that setting or change it to `all:32M,30%`. Use `0` to qualify after
+any read or `100%` to require a full-file read. A percentage may have up to
+100 significant decimal places.
+Storage counts the spans requested by the kernel, including its readahead.
 
-Streaming read-ahead and retained fills share an adaptive pool of up to
-`max_download_workers` (`--max-download-workers`, default 4, range 1–32).
-Workers start when chunks are runnable and retire after 30 idle seconds.
+Before a file qualifies, its background worker may fetch ahead of the
+latest contiguous read span by up to `streaming_read_ahead_window`
+(`--streaming-read-ahead-window`). The default is 4 MiB, independent of
+file size and chunk size. In a profile it may be a size string or an
+integer of bytes (`streaming_read_ahead_window = 4194304`). Use `0` to
+disable speculative reads before qualification. Earlier builds used
+`streaming_keep_after_close` as this window too, so a profile that set,
+say, `100%` to read ahead to the end of a file while it is open now gets
+4 MiB; set `streaming_read_ahead_window` to restore a wider window. If
+the last reader closes before the file qualifies and the file is still
+incomplete, Storage discards the partial download. On
+a 2 GiB file, a 1 MiB contiguous read opens a speculative window of up to
+4 MiB after that span, while a contiguous read of about 614.4 MiB
+(644,245,095 bytes) qualifies the file to keep downloading after close.
+
+The cache budget charges data blocks as the partial download writes them.
+An open or a sparse seek reserves space only when bytes arrive and need
+new blocks. When the next write cannot fit after reclaiming eligible
+copies, foreground reads can return the fetched bytes directly and
+preloading pauses.
+
+Block charging needs a cache filesystem whose `SEEK_DATA`/`SEEK_HOLE`
+report allocated extents exactly: ext4, xfs, btrfs and tmpfs do. A
+download's first grant checks the reported extents against the blocks the
+file has allocated; later grants charge the blocks the download itself
+has written, with no extent query. A filesystem that reports holes as
+data, such as one with only the generic `lseek`, fails that check, and so
+can OpenZFS while a file has changes not yet synced (with
+`zfs_dmu_offset_next_sync=0`). Downloads that fail it are served without
+being cached, and the mount logs one warning. OpenZFS is not a supported
+cache filesystem.
+
+Streaming read-ahead and retained fills share an adaptive pool. Workers
+start as chunks become runnable and retire after 30 idle seconds. By
+default the pool grows with demand up to each member's own limit: bulk
+SFTP capacity for SSH and rsync members, and four workers for a local
+member, which sets no limit of its own. Set `max_download_workers`
+(`--max-download-workers`) to a positive integer to throttle background
+transfers across the mount instead; that number then bounds local
+members too.
 Each worker takes one chunk before checking the queue again. Files with
 open readers take precedence, with a turn for a waiting closed file
 after four reader turns. Reopening a retained fill gives it reader
 priority and reuses the bytes it already has.
 
-`max_streaming_sessions` (`--max-streaming-sessions`, default 8) limits new
-streaming sessions when that many distinct files have open readers. A new
-open above that limit uses the whole-file cache path. Opening a file that
-already has a session (a second reader, or reopening a retained fill)
-joins that session and is exempt from the limit, since it adds no partial. A separate
-`max_retained_streaming_sessions` (`--max-retained-streaming-sessions`,
-default 64) limits unfinished fills that continue after the last close.
-Each retains one partial inode and descriptor. The file's entire length
-counts against `cache_size`, even while the partial is sparse. When the
-retained limit is full, the newest close discards its incomplete partial.
-Set the retained limit to 0 to discard every incomplete fill on last close.
-Lowering the retained limit on a live mount lets the fills already retained
-finish. Readers come first: a new reader that would fit but for retained
-fills discards the one with the fewest bytes to get its session. If the
-cache cannot make enough space for a new reader, or for a whole-file fill
-(a write-open of an uncached file, an open that gets no streaming session),
-it discards unfinished retained fills to make room, fewest bytes first. If no
-download worker can start, a closed fill is discarded rather than retained,
-and so is a file that has every byte: only a worker confirms a file with
-its member before publishing it, so the next open fetches it again.
+No setting limits how many files stream at once or how many fills are
+retained. The old mount settings `max_streaming_sessions` and
+`max_retained_streaming_sessions` are obsolete; existing profiles still
+load and warn that the settings are ignored. Two resources bound
+streaming instead:
 
-All three limits are checked when the mount configuration loads: an
-integer from 1 to 1024 for `max_streaming_sessions`, 0 to 1024 for
-`max_retained_streaming_sessions` and 1 to 32 for `max_download_workers`.
-Values outside those ranges are rejected. Earlier versions silently raised
-a `max_streaming_sessions` of 0 or less to 1 and had no upper bound.
+- Cache space. A cold streaming open creates a sparse partial. Data
+  blocks count as they are written; cache pressure can pause read-ahead
+  and cause foreground reads to return transient member bytes. Retained
+  fills can occupy the budget until they finish or stop. A whole-file open
+  can return `ENOSPC` during that interval.
+- Descriptors. Each streaming file holds one descriptor on its partial
+  while it fills, with or without readers, and each open handle holds
+  another. At mount the soft `RLIMIT_NOFILE` is raised to the hard limit
+  (logged; a failure to raise it is logged and the mount continues).
+  Processes the mount starts (recompute commands, `ssh`, `rsync`) inherit
+  the raised limit; a program that still uses `select(2)` cannot handle
+  descriptors numbered 1024 or above. A fill is not retained after its
+  last close once streaming descriptors reach half the soft limit; it is
+  discarded as an unqualified one is. A mount that reaches the limit
+  anyway returns `EMFILE` from opens. A reader's descriptor is opened on
+  its download's own file through `/proc/self/fd`, so streaming needs
+  procfs mounted in the mount's namespace; without it streaming opens
+  fail with `EIO` (logged).
+
+On range-capable reads, a storage or member error returns its errno to
+the caller; a file that disappears from its member during a read returns
+`ESTALE`. A new open of a file whose streaming download failed starts a
+fresh download instead of returning the old error. Readers still holding
+the failed download keep its bytes and its error; its partial, unlinked,
+stays charged against `cache_size` and counted among streaming
+descriptors until they close. A failed download keeps the contiguous
+prefix it fetched in the cache for files that were never cached whole.
+A canonical read-only open can read an already cached prefix while its
+source member reports unavailable. When that member is available, the
+open refills the file through streaming or a whole-file copy. An open
+that needs to replace a prefix returns `EAGAIN` while another descriptor
+holds it. Write opens, truncation, and changes to timestamps, mode, or
+ownership return `EROFS` until a read-only open refills the file. Storage
+preserves prefixes whose marker predates
+write protection or whose recorded stat has changed. They remain
+readable while all members report unavailable. With an available member,
+opening one returns `EIO` and leaves the local bytes in place. Those bytes
+require a separate recovery decision about which content to keep. If a prefix
+marker cannot be read because of an I/O or permission error, a write
+open or truncate fails without changing the bytes.
+A missing or failing source goes through the usual recompute and open
+error handling. Recomputing a file moves such a prefix
+aside while the command runs and puts it back if the command produces no
+file. A prefix that cannot be put back stays beside its path, counts
+toward the cache size, and is removed by the restart sweep. Losing it
+loses no writes because only known-clean prefixes can be set aside.
+A recomputable file whose members cannot be reached is recomputed. A selected member without
+range support uses the whole-file cache path, as do write opens and opens
+with streaming disabled.
+
+When no worker can start, a readerless fill is discarded. A worker must
+confirm even a fully fetched file with its member before publishing it.
 
 SSH read-ahead and retained fills use bulk SFTP capacity, as do rsync
 members' range reads. A worker claims bytes only after getting a bulk
@@ -563,6 +626,112 @@ Show storage configuration for a path:
 storage info PATH
 ```
 
+### control
+
+Inspect and tune a running mount as the user who started it. Use the mount's
+cache directory or a profile name. Profile selection reads the configured
+cache path and mountpoint. It also works for profiles whose storage members
+were supplied on the mount command line. Use `--cache` when the mount used a cache
+override or the profile now points to a different cache.
+
+Two mounts configured with the same cache share one control socket, and only
+the first to start owns it. With `--profile`, every request names the
+profile's mountpoint and the mount refuses one that names another mount;
+`set` and `cancel` also check the mount's reported mountpoint before sending
+the change. `--cache` reaches whichever mount owns that cache's socket;
+`status` shows its mountpoint. With either option, every request also names
+the cache directory (by device and inode), and both the mount and the CLI
+refuse a socket that was published in a different cache and moved here. Mountpoints are compared as the directory
+mounted on: an absolute path with symlinks resolved, including a symlink as the
+last component, so a profile whose mountpoint link now points elsewhere no
+longer matches the mount made through its old target. A relative mountpoint
+matches only from the working directory the mount was started in. A mountpoint whose last
+component is `.` or `..` cannot be matched without looking inside the mount:
+such a mount still publishes its control socket but reports no mountpoint, so
+`--cache` and `storage debug streaming-stats` reach it while `--profile`
+refuses. Write the mountpoint as the path it resolves to instead (drop a
+final `.`; replace `dir/..` with the parent of `dir`, not with `dir`). A
+running mount keeps the identity it started with, so after editing the
+profile use `--cache` until the next mount. Both sides read the profile's
+mountpoint string as written, so they agree on such a spelling.
+
+```bash
+storage control --profile media
+storage control --profile media --config ./storage.toml get
+storage control --cache '/var/cache/my media' set --max-download-workers 2
+storage control --profile media set --streaming-keep-after-close 'all:32M,30%' --streaming-read-ahead-window 4M
+storage control --profile media downloads
+storage control --profile media cancel 474b595adc054281bced844067939d97
+```
+
+`status` is the default. It shows aggregate download activity and effective
+streaming settings. `downloads` explicitly shows each file's path, progress,
+reader count, and download ID. Pass `--json-output` before the command to
+consume its response programmatically.
+
+`get` shows the live limits. `set` applies all specified values together after
+validating them. Changes last until the mount stops. Use these limits to tune
+streaming downloads independently of background sync.
+
+| Live limit | Range | Effect |
+| --- | --- | --- |
+| `--max-download-workers` | Positive integer or `auto` | Optional background transfer throttle. In-progress chunks finish when the throttle is lowered. Use `auto` to restore demand-driven growth. |
+| `--streaming-keep-after-close` | Sizes and percentages | Re-evaluates open, unqualified files using the read spans already observed. Files that qualify stay qualified for that download. |
+| `--streaming-read-ahead-window` | Non-negative size | Speculative window before qualification. A background range request already in flight can finish under the previous window. |
+
+`get` reports chunk and window sizes in bytes and keep-after-close
+thresholds as an `any` or `all` rule with byte counts and percentages.
+A JSON client of the `streaming.set` request may send the window back as
+the integer `get` reported, or as a size string such as `4M`. The
+keep-after-close value accepts only the policy string (for example
+`all:32M,30%`), not the structure `get` reports.
+Changing `streaming_reads` or `streaming_chunk_size` requires a restart.
+Change the mount profile or startup flags to persist settings across restarts.
+
+To cancel, copy the exact ID from `downloads`. `cancelled` means the mount
+abandoned the download, including its partial cache file. A download with a
+reader, in finalization, or still cleaning up after a failure or an earlier
+cancel reports `busy` and says which (`reason` in the JSON: `readers`,
+`finalizing` or `stopping`). Close its readers, or wait, before retrying. A vanished ID reports `not-found`, including when a new
+download has started for the same path. If the mount stops the download but
+cannot remove its partial, it reports `cleanup-failed` and gives the path and
+error. The ID is retired. After the filesystem error is resolved, a new
+download can replace the partial or the next mount startup can remove it.
+`busy` exits with status 3, `not-found` with 4, and `cleanup-failed` and
+other errors with 1. Usage errors exit with 2.
+The endpoint is the private `.storage.control.sock` in the mount cache.
+The mount publishes it only when the cache directory is owned by the mount's
+user and is not writable by all users unless sticky (group write, as under umask
+002, is fine); otherwise the mount logs a warning and runs without a control
+socket.
+`storage debug streaming-stats` continues to query it.
+
+Storage creates a private `.storage.mount.<32 hex digits>` directory in the
+cache while publishing or withdrawing the socket. Older builds used 16 hex
+digits. Takeover of a dead socket uses an atomic exchange so the incoming
+socket is public and the displaced entry remains in the stage until it is
+verified or restored. If restoration would displace a public entry in a
+shared writable cache, Storage keeps the entry in the stage and logs its
+location. Without exchange support, startup leaves an occupied name in
+place and logs a warning. Without no-replace rename support, shutdown
+leaves its dead socket in place. Failure to start the control thread leaves
+the mount running without a control socket. Temporary accept errors are
+retried with a delay, and a fatal accept error retires the endpoint.
+
+An interrupted operation can leave a staging directory behind. A cache
+writable by other users can also retain empty stages after normal
+operation. Startup partial-file cleanup skips these directories so they
+remain available for manual recovery. A stage can contain `nonce`
+(the hex suffix), `socket` (the incoming or displaced entry), or `moved`
+(the entry moved during shutdown). Only the mount user should clean up,
+with no mount of that cache starting or stopping. Inspect each directory
+with `ls -la`. Preserve any unexpected entry for recovery, and verify that
+each socket is dead before removing it. `ss -xap` shows live sockets but
+may display their original bind paths after a rename. If in doubt,
+confirm a connection to the entry returns `ECONNREFUSED`. Check the public
+socket the same way before removing a dead one by hand. Leave
+`.storage.mount.<hash>.lock` mount-lock files in place.
+
 ### debug
 
 Inspect or repair local cache/index state:
@@ -615,15 +784,15 @@ Configuration is hierarchical - child directories inherit from parents, with the
 7. Limits of a missed-rename repair: a file that was not cached when its rename was missed can be readable on that member only under the old name; every rename with a member target first writes an intent record, so one fails, with nothing changed, if the cache refuses it (full, no `user.*` xattrs, or a record over 1 MiB, far beyond two PATH_MAX paths, ENAMETOOLONG); a rename interrupted before it settles leaves its intent fencing every target member until resolved
 
 **Cache Management:**
-1. Track file access times for LRU
-2. Evict clean files when space needed
-3. Prefer evicting recomputable files
-4. Never evict dirty (unsynced) files
+1. Track demand access order for LRU. The index's access stamp keeps advancing through wall-clock corrections and is used only for ordering.
+2. Reclaim clean, recoverable copies in access order as new data needs space
+3. Keep dirty, open, repair-pinned, and recompute-only files, and copies no member is recorded to hold, under cache pressure
 
 **Metadata and Recovery:**
 1. File/directory policy remains xattr-defined via `user.storage.config`
 2. Cached files persist cache-local metadata in `user.storage.metadata`
 3. SQLite stores rebuildable acceleration state such as cache locations and LRU ordering
+   - The first open by a build with demand-access eviction adds an eviction hint to the index (the `cache_absent` column, the `idx_cache_eviction_candidates` index and the `files_cache_absent_clear` trigger); each mount clears the hints at startup. Before running an older build on that index again, stop the mount and drop all three; the SQL is next to the migration in `storage/state.py`.
 4. `storage debug rebuild-index` reconstructs cache-backed rows quickly from cache files plus xattrs
 5. `storage debug reprobe-locations` explicitly repopulates non-cache member rows for the rebuilt file set using the cache root to keep `user.storage.metadata` authoritative
 6. `storage debug verify-index` audits the cache/index boundary without mutating state
@@ -688,6 +857,7 @@ Implemented:
 - On a threaded mount, whole-file SSH cache copies use bulk SFTP channel capacity while directory listing keeps the interactive reserve. `bulk_capacity_wait_timeout` optionally bounds that bulk-capacity queue (off by default); an existing cold open reports `EAGAIN` on its expiry, and an interrupted native FUSE request reports `EINTR`. Single-threaded foreground copies keep their interactive class.
 - An optional cap on admitted FUSE callbacks (`max_foreground_operations`, 4-128, off by default; setting it turns on `fuse_threads`). Two slots are reserved for reads, writes, fsync and flush on cached files (including an open of an already cached file), one for metadata reads (stat, listing, xattr reads, which may still ask a member) and one for everything else, such as cold opens, streaming reads of uncached files and namespace or metadata changes; the rest are shared. At the minimum cap a streaming read blocked on a slow member therefore holds the one ordinary slot, and cold opens and namespace changes wait behind it. A callback's class is fixed when it starts, so a cached open that turns out to refetch keeps its read slot until it finishes. Releasing a file (`release`, `releasedir`) never waits for a slot in Storage's gate and is not counted, though libfuse's own path locks can still hold closes, reads and stats behind a rename, unlink or rmdir of the file or a parent directory that is queued for a slot; `fsync` and `flush` (which `close()` sends, and which reports a conflict-view write refused by a member repair) are counted as demand, so a `close()` can wait for a demand slot, and one still waiting when the gate closes (unmount) fails with `EINTR`. The last close of a file unlinked while it was open is an exception: libfuse then removes its `.fuse_hidden` name with an unlink, which waits for an ordinary slot like any unlink. The cap bounds admitted callbacks only: callbacks in flight, counting exempt ones and waiters, and native threads can exceed it. A callback waiting for a slot keeps waiting when its caller is interrupted or the mount is unmounted, because one request can make several callbacks (a rename onto an open file hides that file first; mkdir and create look up what they made) and failing a later one would misreport a request whose first step already happened. So an interrupted caller, or an unmount, can wait for the queue to drain, which takes as many rounds as the cap needs and longer when a member stalls; there is no time limit. SSH channel capacity waits keep their own cancellation and `bulk_capacity_wait_timeout`. libfuse's own threads are not capped: a callback waiting for a slot still holds one.
 - Cache metadata xattrs, with `storage debug rebuild-index`, `reprobe-locations` and `verify-index`
+- `storage control` for a running mount, over a private socket in its cache: aggregate download status, the effective streaming settings, live streaming limits (`set`, lasting until unmount), and listing and cancelling background downloads; with `--profile` it refuses a socket that answers for another mount sharing the cache
 - File recomputation
 - Symbolic links: made through the mount, replicated to the members holding their target; links already on members show as links
 - Transparent encryption (implemented; one test covers `storage/crypto.py`, so treat it as unverified)

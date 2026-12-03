@@ -761,9 +761,15 @@ class TestKernelCacheRefetchThreaded(TestKernelCacheRefetch):
 # from read-only mappings. Keeping both descriptors open lets this reproduce
 # the page-cache contamination on the old private-fill implementation.
 _UNSTABLE_FILL_CLIENT = """
-import json, mmap, os, sys
+import ctypes, json, mmap, os, sys
 
 fds = {}
+mappings = {}
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                     ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mmap.restype = ctypes.c_void_p
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 for line in sys.stdin:
     cmd, name, arg = json.loads(line)
     try:
@@ -772,6 +778,22 @@ for line in sys.stdin:
             out = None
         elif cmd == "read":
             out = os.pread(fds[name], arg + 1, 0).hex()
+        elif cmd == "map_and_close":
+            # Python's mmap duplicates the fd on these Python versions.
+            # Calling mmap(2) directly leaves only the mapping's file pin.
+            fd = fds.pop(name)
+            try:
+                address = libc.mmap(None, arg, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
+                if address == ctypes.c_void_p(-1).value:
+                    raise OSError(ctypes.get_errno(), "mmap")
+            finally:
+                os.close(fd)
+            mappings[name] = (address, arg)
+            out = ctypes.string_at(address, arg).hex()
+        elif cmd == "unmap":
+            if libc.munmap(*mappings.pop(name)) != 0:
+                raise OSError(ctypes.get_errno(), "munmap")
+            out = None
         elif cmd == "mmap":
             with mmap.mmap(fds[name], arg, flags=mmap.MAP_PRIVATE,
                            prot=mmap.PROT_READ) as mapped:
@@ -794,6 +816,52 @@ class TestUnstableFullFillMounted(_MountedCase):
         reader.join(60)
         self.assertTrue(line and line[0], f"client gave no answer to {cmd!r}")
         return json.loads(line[0])
+
+    def test_replaced_buffered_inode_charged_while_mmap_survives_close(self):
+        self.assertTrue(os.path.ismount(self.mount_dir))
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = 2 * block
+        name = "mapped-retired.bin"
+        mounted = str(self.mount_dir / name)
+        source = self.backend1_dir / name
+        source.write_bytes(b"A" * block)
+        os.utime(source, (1_000_000_000, 1_000_000_000))
+        (self.backend1_dir / "third.bin").write_bytes(b"C" * block)
+
+        client = subprocess.Popen([sys.executable, "-c", _UNSTABLE_FILL_CLIENT],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertIsNone(self._call(client, "open", "old", mounted))
+            mapped = self._call(client, "map_and_close", "old", block)
+            self.assertEqual(bytes.fromhex(mapped), b"A" * block)
+            source.write_bytes(b"B" * block)
+            os.utime(source, (1_100_000_000, 1_100_000_000))
+            with self.fs._member_checks_lock:
+                from dataclasses import replace
+                path = "/" + name
+                check = self.fs._member_checks[path]
+                self.fs._member_checks[path] = replace(check, verified_at=check.verified_at - 10_000)
+
+            self.assertIsNone(self._call(client, "open", "new", mounted))
+            self.assertEqual(bytes.fromhex(self._call(client, "read", "new", block)), b"B" * block)
+            self.assertEqual(cache.get_total_cache_size(), 2 * block)
+            self.assertEqual(self._call(client, "open", "third", str(self.mount_dir / "third.bin")),
+                             {"errno": errno.ENOSPC})
+
+            self.assertIsNone(self._call(client, "unmap", "old", 0))
+            self.assertTrue(self._wait_for(lambda: cache.get_total_cache_size() == block))
+            self.assertIsNone(self._call(client, "open", "third", str(self.mount_dir / "third.bin")))
+            self.assertEqual(bytes.fromhex(self._call(client, "read", "third", block)), b"C" * block)
+        finally:
+            client.stdin.close()
+            try:
+                client.wait(timeout=15)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait()
+                client.stdout.close()
 
     def test_unstable_cold_fill_cannot_contaminate_buffered_replacement(self):
         self.assertTrue(os.path.ismount(self.mount_dir))
@@ -827,8 +895,7 @@ class TestUnstableFullFillMounted(_MountedCase):
             self.assertFalse((self.backend2_dir / name).exists())
             self.assertFalse((self.cache_dir / name).exists())
             self.assertEqual(list(self.cache_dir.rglob("*.storage.partial")), [])
-            if unstable is not None:
-                self.assertEqual(self.fs.cache_manager._reserved_bytes, 0)
+            self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
             self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
             self.assertEqual(self.fs.state_manager.get_file_locations(path), [])
 

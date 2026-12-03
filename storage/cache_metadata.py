@@ -230,24 +230,6 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
     return SimpleNamespace(**fields), verdict
 
 
-def verdict_without_confirmation(probe):
-    """(stat, verdict) for a transfer no stat could follow (confirm_member_stat's rules).
-
-    A probe with a version token is UNCONFIRMED: the token was never
-    confirmed. Without one it is NEVER_VERSIONED, with the probe's
-    attributes as conservatively as a confirmation without a mode: no
-    mtime, and its mode without write bits (CTO-VERSION-EVIDENCE).
-    """
-    if _has_token(probe):
-        return None, MemberVersion.UNCONFIRMED
-    fields = {key: getattr(probe, key, None) if probe is not None else None
-              for key in ("st_mode", "st_uid", "st_gid", "st_nlink", "st_ctime", "st_size",
-                          "st_atime", "st_atime_ns")}
-    fields["st_mtime"] = fields["st_mtime_ns"] = None
-    fields["mode_unconfirmed"] = fields["st_mode"] is not None
-    return SimpleNamespace(**fields), MemberVersion.NEVER_VERSIONED
-
-
 def copy_member_attributes(fd: int, source) -> None:
     """Apply the member's stat to a private, fully downloaded inode.
 
@@ -365,7 +347,7 @@ def _record_for_inode(record: Optional[dict], local: os.stat_result) -> Optional
     return None
 
 
-def stale_record_mode(path: Path, local: os.stat_result) -> Optional[int]:
+def stale_record_mode(path: Path | int, local: os.stat_result) -> Optional[int]:
     """The read-only mode a record for another inode still imposes, if any.
 
     A record whose inode no longer matches (its xattr was copied with the
@@ -403,7 +385,7 @@ def imported_mode_denies_write(path: Path, local: os.stat_result) -> bool:
     return imported_mode_denies(path, local, stat.S_IWUSR)
 
 
-def cached_member_attributes(path: Path, local: os.stat_result) -> Optional[dict]:
+def cached_member_attributes(path: Path | int, local: os.stat_result) -> Optional[dict]:
     """Report source fields that still describe this cached inode.
 
     None allows legacy recovery. An empty dict is a new-format record
@@ -570,6 +552,21 @@ PARTIAL_SUFFIX = ".storage.partial"
 # whole file. A whole-file fetch clears it from its copy (a member file may
 # carry it from an older copy that kept xattrs).
 PREFIX_XATTR = "user.storage.prefix"
+
+
+def streaming_prefix_marker(source: str, local: os.stat_result) -> bytes:
+    return f"2:{local.st_size}:{local.st_mtime_ns}:{source}".encode()
+
+
+def streaming_prefix_source(marker: bytes, local: os.stat_result) -> Optional[str]:
+    """Return the source of a known-clean prefix whose backing stat still matches."""
+    basis = f"2:{local.st_size}:{local.st_mtime_ns}:".encode()
+    if not marker.startswith(basis):
+        return None
+    try:
+        return marker[len(basis):].decode() or None
+    except UnicodeError:
+        return None
 _INTERNAL_CACHE_SUFFIXES = (
     PARTIAL_SUFFIX,
 )
