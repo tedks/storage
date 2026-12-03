@@ -2219,27 +2219,139 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertFalse(session.finalized)
         self.assertFalse((self.cache_dir / "unmounting.bin").exists())
 
-    def test_sparse_registration_releases_the_orphan_partials_charge(self):
+    def test_repeated_short_previews_do_not_query_unrelated_cache_extents(self):
         cache = self.fs.cache_manager
-        payload = os.urandom(384 * 1024)
-        (self.backend_dir / "replacing.bin").write_bytes(payload)
-        orphan = self.cache_dir / "replacing.bin.storage.partial"
-        orphan.write_bytes(b"o" * (128 * 1024))
+        block = cache.block_size
+        for index in range(2048):
+            (self.cache_dir / f"cached-{index}.bin").write_bytes(b"c")
         cache.mark_cache_size_dirty()
+        original_size = cache.get_total_cache_size()
+        self.assertEqual(original_size, 2048 * block)
+        cache.max_size_bytes = original_size + block
+        chunk = self.fs._streaming_chunk_size
+        preview_size = min(block, chunk // 2)
+        payload = b"p" * (4 * chunk)
+        for index in range(4):
+            (self.backend_dir / f"preview-{index}.bin").write_bytes(payload)
+
+        with patch.object(cache, "_scan_total_cache_size", wraps=cache._scan_total_cache_size) as scans, \
+                patch.object(cache, "_path_data_bytes", wraps=cache._path_data_bytes) as extents:
+            for index in range(4):
+                path = f"/preview-{index}.bin"
+                fd = self.fs.open(path, os.O_RDONLY)
+                try:
+                    session = self._session_for(fd)
+                    self.assertEqual(self.fs.read(path, preview_size, 0, fd), payload[:preview_size])
+                    self.assertEqual(session.available_ranges, [(0, preview_size)])
+                finally:
+                    self.fs.release(path, fd)
+                self.assertTrue(session.detached)
+                self.assertEqual(session.io_fd, -1)
+
+            self.assertEqual(cache.get_total_cache_size(), original_size)
+            self.assertEqual((scans.call_count, extents.call_count), (0, 0))
+
+    def test_cancelled_partial_keeps_its_charge_until_the_worker_releases_its_fd(self):
+        block = self.fs.cache_manager.block_size
+        chunk = max(32 * 1024, 2 * block)
+        self._remake_fs(chunk_size=chunk)
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = chunk + block
+        payload = b"s" * (16 * chunk)
+        path = "/held.bin"
+        (self.backend_dir / "held.bin").write_bytes(payload)
+        partial = self.cache_dir / "held.bin.storage.partial"
+        self.backend.worker_gate = threading.Event()
+
+        first = self.fs.open(path, os.O_RDONLY)
+        second = self.fs.open(path, os.O_RDONLY)
+        old = self._session_for(first)
+        self.assertIs(self._session_for(second), old)
+        self.assertEqual(self.fs.read(path, chunk, 0, first), payload[:chunk])
+        self.assertTrue(self.backend.worker_in_read.wait(timeout=3))
+        old_inode = partial.stat().st_ino
+        self.fs.release(path, first)
+        self.assertTrue(partial.exists())
+        self.assertEqual(self.fs.read(path, block, 0, second), payload[:block])
+        self.fs.release(path, second)
+        self.assertFalse(partial.exists())
+        self.assertGreaterEqual(old.io_fd, 0)
+        self.assertEqual(cache.get_total_cache_size(), chunk)
+
+        successor = self.fs.open(path, os.O_RDONLY)
+        try:
+            self.assertNotEqual(partial.stat().st_ino, old_inode)
+            self.assertEqual(self.fs.read(path, block, chunk, successor), payload[chunk:chunk + block])
+            self.assertEqual(cache.get_total_cache_size(), chunk + block)
+
+            self.backend.worker_gate.set()
+            self.assertTrue(old.background_finished.wait(timeout=3))
+            self.assertEqual(old.io_fd, -1)
+            self.assertTrue(partial.exists())
+            self.assertEqual(cache.get_total_cache_size(), block)
+        finally:
+            self.backend.worker_gate.set()
+            self.fs.release(path, successor)
+        self.assertEqual(cache.get_total_cache_size(), 0)
+
+    def test_replacing_a_named_orphan_releases_its_charge_before_the_next_read(self):
+        block = self.fs.cache_manager.block_size
+        chunk = max(32 * 1024, 2 * block)
+        self._remake_fs(chunk_size=chunk)
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = block
+        payload = b"o" * (4 * chunk)
+        path = "/orphan-accounting.bin"
+        partial = self.cache_dir / "orphan-accounting.bin.storage.partial"
+        (self.backend_dir / "orphan-accounting.bin").write_bytes(payload)
+        first = self.fs.open(path, os.O_RDONLY)
+        old = self._session_for(first)
+        self.assertEqual(self.fs.read(path, block, 0, first), payload[:block])
+        old_inode = partial.stat().st_ino
+
+        real_unlink = Path.unlink
+
+        def fail_partial_unlink(target, *args, **kwargs):
+            if target == partial:
+                raise PermissionError(errno.EACCES, "fixture leaves a named orphan")
+            return real_unlink(target, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=fail_partial_unlink):
+            self.fs.release(path, first)
+        self.assertEqual(old.io_fd, -1)
+        self.assertEqual(partial.stat().st_ino, old_inode)
+        self.assertEqual(cache.get_total_cache_size(), block)
+
         real_replace = os.replace
-        before = []
+        accounting_lock_available = []
+
+        def probe_cache_lock():
+            acquired = cache._lock.acquire(blocking=False)
+            if acquired:
+                cache._lock.release()
+            accounting_lock_available.append(acquired)
 
         def replace(src, dst):
-            if ".storage-staging-" in str(src):
-                before.append(cache.get_total_cache_size())
-            return real_replace(src, dst)
+            real_replace(src, dst)
+            if dst == partial:
+                # Probe from another thread because the lock is reentrant.
+                # A concurrent grant cannot observe the rename with the old total.
+                probe = threading.Thread(target=probe_cache_lock)
+                probe.start()
+                probe.join(timeout=3)
 
         with patch("storage.streaming.os.replace", side_effect=replace):
-            fd = self.fs.open("/replacing.bin", os.O_RDONLY)
-        self._session_for(fd)
-        self.assertEqual(before, [128 * 1024])
+            second = self.fs.open(path, os.O_RDONLY)
+        try:
+            self.assertEqual(accounting_lock_available, [False])
+            self.assertNotEqual(partial.stat().st_ino, old_inode)
+            self.assertEqual(cache.get_total_cache_size(), 0)
+            self.assertEqual(self.fs.read(path, block, 0, second), payload[:block])
+            self.assertEqual(self._session_for(second).available_ranges, [(0, block)])
+            self.assertEqual(cache.get_total_cache_size(), block)
+        finally:
+            self.fs.release(path, second)
         self.assertEqual(cache.get_total_cache_size(), 0)
-        self.fs.release("/replacing.bin", fd)
 
     def test_destroy_landing_after_a_confirmation_yield_cleans_up(self):
         manager = self.fs._streaming_manager

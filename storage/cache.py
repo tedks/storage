@@ -624,6 +624,19 @@ class CacheManager:
         """
         self._size_dirty = True
 
+    def replace_streaming_orphan(self, staging_path: Path, partial_path: Path):
+        """Replace an orphan with a sparse staging file and invalidate its tree charge.
+
+        The caller guards the partial name. Grants hold the cache lock so
+        they see either the old inode's charge or the need to reconcile it.
+        A descriptor that still holds the old inode keeps its charge.
+        """
+        with self._lock:
+            try:
+                os.replace(staging_path, partial_path)
+            finally:
+                self._size_dirty = True
+
     def note_evictable_change(self):
         """Forget a remembered victim shortfall: a copy may be evictable now
         (a descriptor closed, a copy was installed).
@@ -1401,11 +1414,12 @@ class CacheManager:
         same published inode can outlive the session. Transfer its one charge
         to a remaining ordinary descriptor until the last one closes.
 
-        An unlinked inode's charge is released. A named one moves into tree
-        accounting: with one name, the charge becomes what the scan counts
-        for it; otherwise, or while a direct change to it is in flight
-        (whose settlement then rescans), the next allocation rescans. Either way a copy may
-        be evictable now, so a remembered shortfall is forgotten.
+        An unlinked inode's charge is released. A named inode, including an
+        orphan left by a failed unlink, moves into tree accounting. With one
+        name and no direct change in flight, use the tree scan's measure for
+        that inode. If the total is already stale or that measure is unsafe,
+        the next allocation rescans. A copy may be evictable now, so forget
+        a remembered shortfall.
         """
         with self.descriptor_accounting_lock, self._lock:
             self._cached_streaming_descriptors.pop(fd, None)
