@@ -1,0 +1,22 @@
+id: gh-207-write-only-revalidation
+title: Reconcile write-only cold and aged cached admission
+desc: '#208 council review at a0edc7b reported that a member file verified as owner-write-only
+  can be opened O_WRONLY after a successful cold fill, whereas an aged warm check
+  invalidates canonical bytes on the observed read denial. Consider permitting write-only
+  access when the member version is proven unchanged and the source still grants write,
+  without exposing bytes or admitting uncertain/stale writes. Preserve the existing
+  conservative denial until the rule is independently tested. Council round a0edc7b4ead8-20261203T005358Z-91ca80
+  in https://github.com/tedks/storage/pull/208.'
+type: bugfix
+component: attributes
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T01:03:44-00:00
+references: []
+log_events:
+- time: 2026-12-03T01:03:44-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
