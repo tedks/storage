@@ -3566,6 +3566,33 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(cached.read_bytes(), b"original")
         self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
 
+    def test_discard_identity_is_known_before_original_bytes_are_truncated(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        inode = cached.stat().st_ino
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.member.set_available(False)
+        original_fstat = os.fstat
+
+        def fail_after_truncate(fd):
+            st = original_fstat(fd)
+            if st.st_ino == inode and st.st_size == 0:
+                raise OSError(errno.EIO, "discard identity lookup failed")
+            return st
+
+        with patch.object(os, "fstat", side_effect=fail_after_truncate):
+            fh = self.fs.open(path, os.O_WRONLY | os.O_TRUNC)
+        try:
+            self.assertEqual(self.fs.write(path, b"new bytes", 0, fh), 9)
+        finally:
+            self.fs.release(path, fh)
+        self.assertEqual(self.read_through(path), b"new bytes")
+        self.assertEqual(self.fs._stale_witnesses, {})
+
     def test_pending_discard_does_not_authorize_a_reopen_after_remount(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
 
