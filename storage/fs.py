@@ -2135,33 +2135,41 @@ class StorageFS(Operations):
     @contextlib.contextmanager
     def _reserve_stale_witness(self, cache_path: Path, expected: os.stat_result):
         """Make room to remember a live check even if writing its marker fails."""
-        key = (expected.st_dev, expected.st_ino)
         with self._member_checks_lock:
-            witness = self._stale_witnesses.get(key)
-            if witness is None:
-                if len(self._stale_witnesses) >= self._STALE_WITNESS_LIMIT:
-                    self._reap_stale_witnesses()
-                if len(self._stale_witnesses) >= self._STALE_WITNESS_LIMIT:
-                    raise FuseOSError(errno.EAGAIN)
-                try:
-                    fd = os.open(cache_path, os.O_PATH | os.O_NOFOLLOW)
-                    try:
-                        actual = os.fstat(fd)
-                        if (actual.st_dev, actual.st_ino) != key:
-                            raise FuseOSError(errno.EAGAIN)
-                    except BaseException:
-                        os.close(fd)
-                        raise
-                except OSError as exc:
-                    raise FuseOSError(exc.errno or errno.EIO) from exc
-                witness = self._stale_witnesses[key] = StaleWitness(fd, key)
-            witness.checks += 1
+            witness = self._acquire_stale_witness(cache_path, expected)
         try:
             yield witness
         finally:
-            with self._member_checks_lock:
-                witness.checks -= 1
-                self._release_stale_witness(witness)
+            self._finish_stale_check(witness)
+
+    def _acquire_stale_witness(self, cache_path: Path, expected: os.stat_result) -> StaleWitness:
+        """Reserve one active use under the member-check lock."""
+        key = expected.st_dev, expected.st_ino
+        witness = self._stale_witnesses.get(key)
+        if witness is None:
+            if len(self._stale_witnesses) >= self._STALE_WITNESS_LIMIT:
+                self._reap_stale_witnesses()
+            if len(self._stale_witnesses) >= self._STALE_WITNESS_LIMIT:
+                raise FuseOSError(errno.EAGAIN)
+            try:
+                fd = os.open(cache_path, os.O_PATH | os.O_NOFOLLOW)
+                try:
+                    actual = os.fstat(fd)
+                    if (actual.st_dev, actual.st_ino) != key:
+                        raise FuseOSError(errno.EAGAIN)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            except OSError as exc:
+                raise FuseOSError(exc.errno or errno.EIO) from exc
+            witness = self._stale_witnesses[key] = StaleWitness(fd, key)
+        witness.checks += 1
+        return witness
+
+    def _finish_stale_check(self, witness: StaleWitness) -> None:
+        with self._member_checks_lock:
+            witness.checks -= 1
+            self._release_stale_witness(witness)
 
     def _release_stale_witness(self, witness: StaleWitness) -> None:
         """Under the member-check lock, close references that protect no name."""
@@ -2287,33 +2295,40 @@ class StorageFS(Operations):
         return self._last_good_mark(cache_path) is not None
 
     @contextlib.contextmanager
-    def _reserve_stale_discard(self, cache_path: Path, *, enabled: bool = True):
-        if not enabled or self._last_good_mark(cache_path) is None:
-            yield None
-            return
-        original = regular_file_stat(cache_path)
-        if original is None:
-            raise FuseOSError(errno.EAGAIN)
-        with self._reserve_stale_witness(cache_path, original) as witness:
-            with self._member_checks_lock:
-                durable = self._read_stale_mark(cache_path)
-                marks = tuple(mark for mark in (durable, witness.mark) if mark is not None)
-                discard = StaleDiscard(witness, witness.mark_revision, marks)
-            yield discard
-
-    def _check_discard_inode(self, local: os.stat_result, discard: Optional[StaleDiscard]):
-        if discard is None:
-            return
-        witness = discard.witness
+    def _reserve_stale_discard(self, cache_path: Path, fd: int, local: os.stat_result, *,
+                               reads_bytes: bool = False):
+        # The ordinary descriptor pins identity before any marker lookup.
+        # The pending cleanup needs its own bounded witness only if marked.
+        key = local.st_dev, local.st_ino
+        discard = None
         with self._member_checks_lock:
-            if ((local.st_dev, local.st_ino) != witness.key
-                    or self._stale_witnesses.get(witness.key) is not witness
-                    or witness.mark_revision != discard.mark_revision):
+            witness = self._stale_witnesses.get(key)
+            durable = self._read_stale_mark(fd)
+            if witness is not None and witness.discarded_marks:
+                durable = self._retry_discarded_marks(fd, witness)
+                witness = self._stale_witnesses.get(key)
+            remembered = witness.mark if witness is not None else None
+            if (witness is not None and witness.write_denied
+                    or reads_bytes and STALE_READ_DENIED in (durable, remembered)):
+                raise FuseOSError(errno.EACCES)
+            if os.geteuid() != 0 and local.st_uid == os.geteuid():
+                if (imported_mode_denies(fd, local, stat.S_IWUSR)
+                        or reads_bytes and imported_mode_denies(fd, local, stat.S_IRUSR)):
+                    raise FuseOSError(errno.EACCES)
+            if self._stale_inode_key(cache_path) != key:
                 raise FuseOSError(errno.EAGAIN)
+            marks = tuple(mark for mark in (durable, remembered) if mark is not None)
+            if marks:
+                witness = self._acquire_stale_witness(cache_path, local)
+                discard = StaleDiscard(witness, witness.mark_revision, marks)
+        try:
+            yield discard
+        finally:
+            if discard is not None:
+                self._finish_stale_check(discard.witness)
 
-    def _open_cache_descriptor(self, cache_path: Path, flags: int,
-                               discard: Optional[StaleDiscard], mode: int = 0o777) -> int:
-        if discard is None:
+    def _open_cache_descriptor(self, cache_path: Path, flags: int, mode: int = 0o777) -> int:
+        if not flags & os.O_TRUNC:
             return os.open(str(cache_path), flags, mode)
         # Bind the discard to the ordinary descriptor before truncation.
         # Linux also permits O_RDONLY | O_TRUNC on a writable file. Its
@@ -2323,9 +2338,11 @@ class StorageFS(Operations):
             local_flags |= os.O_RDWR
         fd = os.open(str(cache_path), local_flags, mode)
         try:
-            self._check_discard_inode(os.fstat(fd), discard)
-            os.ftruncate(fd, 0)
-            self._complete_stale_discard(fd, discard)
+            with self._reserve_stale_discard(
+                    cache_path, fd, os.fstat(fd),
+                    reads_bytes=flags & os.O_ACCMODE != os.O_WRONLY) as discard:
+                os.ftruncate(fd, 0)
+                self._complete_stale_discard(fd, discard)
         except BaseException:
             os.close(fd)
             raise
@@ -3029,15 +3046,17 @@ class StorageFS(Operations):
             raise FuseOSError(errno.EAGAIN)
         try:
             self._require_imported_write_permission(cache_path)
-            with self._reserve_stale_discard(cache_path, enabled=length == 0) as discard, \
-                    open(cache_path, 'r+b') as f:
-                truncated = os.fstat(f.fileno())
-                self._check_discard_inode(truncated, discard)
+            with open(cache_path, 'r+b') as f:
+                fd = f.fileno()
+                truncated = os.fstat(fd)
                 resized = truncated.st_size != length
-                # A no-op truncate of a view changes no content.
-                if resized or not resolved.backend_name:
-                    f.truncate(length)
-                self._complete_stale_discard(f.fileno(), discard)
+                reservation = (self._reserve_stale_discard(cache_path, fd, truncated)
+                               if length == 0 else contextlib.nullcontext())
+                with reservation as discard:
+                    # A no-op truncate of a view changes no content.
+                    if resized or not resolved.backend_name:
+                        f.truncate(length)
+                    self._complete_stale_discard(fd, discard)
             self.cache_manager.mark_cache_size_dirty()
 
             # Mark as dirty
@@ -3255,10 +3274,9 @@ class StorageFS(Operations):
             # Hold _fd_lock across os.open AND _fd_map registration so that
             # _invalidate_file_cache (which also holds _fd_lock) cannot
             # unlink the cache file between os.open and registration.
-            with self._fd_lock, self._reserve_stale_discard(
-                    cache_path, enabled=bool(flags & os.O_TRUNC)) as discard:
+            with self._fd_lock:
                 try:
-                    real_fd = self._open_cache_descriptor(cache_path, flags, discard)
+                    real_fd = self._open_cache_descriptor(cache_path, flags)
                 except FileNotFoundError:
                     if prefetch_session is not None and prefetch_session.final_cache_path.exists():
                         cache_path = prefetch_session.final_cache_path
@@ -3306,23 +3324,22 @@ class StorageFS(Operations):
         self._require_imported_write_permission(resolved.cache_path)
 
         try:
-            with self._reserve_stale_discard(resolved.cache_path) as discard:
-                cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
-                with self._fd_lock:
-                    real_fd = self._open_cache_descriptor(
-                        cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, discard, mode)
-                    vfd = self._fd_counter
-                    self._fd_counter += 1
-                    self._fd_map[vfd] = FDEntry(
-                        virtual_path=resolved.requested_path,
-                        cache_path=cache_path,
-                        real_fd=real_fd,
-                        flags=os.O_WRONLY,
-                        backend_name=resolved.backend_name,
-                        canonical_path=resolved.canonical_path,
-                        prefetch_session=None,
-                        view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
-                    )
+            cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
+            with self._fd_lock:
+                real_fd = self._open_cache_descriptor(
+                    cache_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                vfd = self._fd_counter
+                self._fd_counter += 1
+                self._fd_map[vfd] = FDEntry(
+                    virtual_path=resolved.requested_path,
+                    cache_path=cache_path,
+                    real_fd=real_fd,
+                    flags=os.O_WRONLY,
+                    backend_name=resolved.backend_name,
+                    canonical_path=resolved.canonical_path,
+                    prefetch_session=None,
+                    view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
+                )
             if resolved.backend_name:
                 # A create truncates or makes the view's copy: content to send.
                 created = self._fd_map[vfd]

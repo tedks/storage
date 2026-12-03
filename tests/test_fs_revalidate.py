@@ -3689,15 +3689,15 @@ class TestRefreshRound5(RevalidateTestBase):
         for name in (cached, replacement):
             os.setxattr(name, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
         self.member.set_available(False)
-        last_good_mark = self.fs._last_good_mark
+        read_stale_mark = self.fs._read_stale_mark
 
         def replace_after_lookup(target):
-            mark = last_good_mark(target)
-            if target == cached:
+            mark = read_stale_mark(target)
+            if mark == STALE_READ_DENIED and replacement.exists():
                 os.replace(replacement, cached)
             return mark
 
-        with patch.object(self.fs, "_last_good_mark", side_effect=replace_after_lookup):
+        with patch.object(self.fs, "_read_stale_mark", side_effect=replace_after_lookup):
             self.assert_errno(errno.EAGAIN, self.fs.create, path, 0o600)
 
         self.assertEqual(cached.read_bytes(), b"replacement")
