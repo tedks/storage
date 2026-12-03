@@ -242,8 +242,13 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         with namespace.listing_lock:
             listing = namespace.entry_attrs["/"]
             listing.member_started_at["backend1"] -= 11
-        resolved = namespace.resolve_path("/unknown.txt")
+        path = "/unknown.txt"
+        resolved = namespace.resolve_path(path)
         self.assertEqual(namespace.read_source_hints(resolved), ({}, {"backend2"}))
+        # The aged miss was captured before this write, while the union is
+        # still recently published. Test kernel lookup, not just its hints.
+        (self.backend1_dir / "unknown.txt").write_text("arrived after listing")
+        self.assertEqual(self.fs.getattr(path)["st_size"], len("arrived after listing"))
 
     def test_progressive_preserves_size_split_while_holder_is_pending_or_failed(self):
         namespace = self.fs.namespace
