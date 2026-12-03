@@ -28,7 +28,7 @@ from storage.backends.base import (
 from storage.backends.ssh import SSHBackend, SSHTransportRegistry
 from storage.backends.ssh_pool import (
     BulkCapacityCancelled, BulkCapacityTimeout, CommandChannelClosed, CommandTimeout,
-    MemberConnection, MemberUnavailable,
+    MemberConnection, MemberUnavailable, RootAvailability,
     is_connection_error,
 )
 
@@ -3360,6 +3360,111 @@ class TestOpenSSHCapacityWait(unittest.TestCase):
         self.assertEqual(self.budget.interactive, 0)
         self.assertIs(self.budget.idle, client)
         self.assertFalse(client.closed)
+
+    def _assert_admission_checks_after_open(self, *, command, replace_generation):
+        root = RootAvailability("first")
+        other = RootAvailability("second")
+        self.budget.bulk = 0
+        generation = self.budget.generation
+        opening = threading.Event()
+        resume = threading.Event()
+        command_closed = threading.Event()
+
+        if command:
+            channel = SimpleNamespace(close=command_closed.set)
+        else:
+            server = _FakeServer()
+            server.connect()
+            channel = server.sftp_factory(server.transport.open_session(timeout=1.0))
+
+        def open_session(*_args):
+            opening.set()
+            self.assertTrue(resume.wait(3), "test did not release the physical open")
+            return channel
+
+        def acquire():
+            if command:
+                with self.pool.command("synthetic", 0, 1, 2, root=root):
+                    return
+            lease = self.pool.acquire_sftp(1.0, root=root)
+            self.pool.release(lease)
+
+        generation.open_command = generation.open_sftp = open_session
+        replacement = openssh_pool._Budget(SimpleNamespace(is_active=lambda: True), limit=1)
+        with patch.object(self.pool._master, "reset") as reset:
+            worker = _InThread(acquire)
+            try:
+                self.assertTrue(opening.wait(3), "physical open did not start")
+                if replace_generation:
+                    with self.pool._cond:
+                        self.pool._budget = replacement
+                else:
+                    self.pool.close_root(root)
+            finally:
+                resume.set()
+                self.assertTrue(worker.join(3), "physical open did not finish")
+            if replace_generation:
+                self.assertIsInstance(worker.error, openssh_pool.MasterLost)
+                reset.assert_called_once_with(generation)
+                self.assertIs(self.pool._budget, replacement)
+            else:
+                self.assertIsInstance(worker.error, MemberUnavailable)
+                reset.assert_not_called()
+                self.assertTrue(self.pool.available(other))
+
+        self.assertTrue(command_closed.is_set() if command else channel.closed)
+        self.assertEqual(self.budget.bulk, 0)
+        self.assertFalse(self.pool._held)
+
+    def test_closing_root_during_openssh_sftp_open_refuses_lease(self):
+        self._assert_admission_checks_after_open(command=False, replace_generation=False)
+
+    def test_replacing_generation_during_openssh_sftp_open_refuses_lease(self):
+        self._assert_admission_checks_after_open(command=False, replace_generation=True)
+
+    def test_closing_root_during_openssh_exec_open_refuses_session(self):
+        self._assert_admission_checks_after_open(command=True, replace_generation=False)
+
+    def test_replacing_generation_during_openssh_exec_open_refuses_session(self):
+        self._assert_admission_checks_after_open(command=True, replace_generation=True)
+
+    def test_bulk_exec_admission_has_a_finite_deadline_without_bulk_transfer_timeout(self):
+        self.pool.capacity_wait = None
+
+        def expire(_timeout):
+            self.assertEqual(0.0, self.now, "exec waited past its admission deadline")
+            self.now = 60.01
+
+        with patch.object(openssh_pool, "time", SimpleNamespace(monotonic=lambda: self.now)), \
+                patch.object(self.pool._cond, "wait", side_effect=expire) as wait:
+            with self.assertRaises(MemberUnavailable):
+                self.pool.run_command("synthetic", timeout=1.0)
+
+        wait.assert_called_once()
+        self.assertFalse(self.pool._waiters["bulk"])
+
+    def test_bulk_exec_execution_deadline_is_separate_from_admission(self):
+        self.budget.bulk = 0
+        late_session_closed = threading.Event()
+
+        def open_session(*_args):
+            self.now += 10.0
+            return SimpleNamespace(close=late_session_closed.set)
+
+        def run_open_command(open_command, cmd, remaining):
+            with open_command(cmd, 0, 1, 2):
+                self.assertEqual(1.0, remaining())
+                self.now += 1.01
+                return remaining()
+
+        self.budget.generation.open_command = open_session
+        with patch.object(openssh_pool, "time", SimpleNamespace(monotonic=lambda: self.now)), \
+                patch.object(openssh_pool, "run_mux_command", side_effect=run_open_command):
+            with self.assertRaises(CommandTimeout):
+                self.pool.run_command("synthetic", timeout=1.0)
+
+        self.assertTrue(late_session_closed.is_set())
+        self.assertEqual(self.budget.bulk, 0)
 
     def test_expired_bulk_waiter_cannot_take_slot_released_after_deadline(self):
         def release_after_deadline(_timeout):
