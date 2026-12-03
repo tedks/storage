@@ -2491,6 +2491,32 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(self.read_through("/live.log"), b"version 1")
         self.assertEqual(self.partials(), [])
 
+    def test_write_only_failed_refresh_keeps_the_observed_read_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.changed_v1()
+        copy = self.member.copy_to_local
+
+        def grow_and_revoke(virtual_path, staging):
+            copy(virtual_path, staging)
+            self.rewrite_member("live.log", b"version 3 is larger", mtime=1_200_000_000).chmod(0o200)
+
+        with patch.object(self.member, "copy_to_local", side_effect=grow_and_revoke), \
+                patch.object(self.fs, "_invalidate_file_cache",
+                             side_effect=OSError(errno.EIO, "invalidation failed")), \
+                self.assertRaises(OSError) as raised:
+            self.fs.open(path, os.O_WRONLY)
+
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        self.member.set_available(False)
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        self.assertEqual(raised.exception.errno, errno.EACCES)
+        cached = self.cache_dir / "live.log"
+        self.assertEqual(cached.read_bytes(), b"version 1")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(self.partials(), [])
+
     def test_cold_read_denial_wins_without_capacity(self):
         self.rewrite_member("f.txt", b"secret", mtime=1_000_000_000).chmod(0o200)
         with patch.object(self.fs.cache_manager, "ensure_space", return_value=False) as space, \
