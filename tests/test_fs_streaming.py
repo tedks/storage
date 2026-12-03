@@ -1074,21 +1074,28 @@ class TestFSStreamingIntegration(unittest.TestCase):
         streaming = self.fs._streaming_manager
         payload = os.urandom(256 * 1024)
         (self.backend_dir / "cursor.bin").write_bytes(payload)
-        self.backend.worker_gate = threading.Event()  # pool reads wait
         reader = self.fs.open("/cursor.bin", os.O_RDONLY)
         session = self._session_for(reader)
         fetch = (64 * 1024, 96 * 1024)
         try:
-            with patch.object(streaming, "_next_background_fetch", return_value=(fetch, False)), \
-                    patch.object(self.fs.cache_manager, "write_streaming_chunk", return_value=False):
-                streaming._fetch_background_chunk(session)
+            # No demand has started read-ahead. Model the pool turn's claim
+            # and range read, then make its real local store refuse the chunk.
+            with patch.object(streaming, "_next_background_fetch", return_value=(fetch, False)):
+                claimed, wrapped = streaming._claim_background_chunk(session)
+            try:
+                read = streaming._read_member_range(session, *claimed)
+                with patch.object(self.fs.cache_manager, "write_streaming_chunk", return_value=False):
+                    streaming._store_background_chunk(session, claimed, wrapped, read)
+            finally:
+                streaming._release_claim(session, claimed)
             with session.lock:
                 self.assertEqual(session.background_cursor, fetch[0])
                 self.assertTrue(session.cache_full)
-                cursor_chunk, _ = streaming._unbounded_read_ahead_chunk(session, fetch[0], False)
+                cursor_chunk, _ = streaming._unbounded_read_ahead_chunk(
+                    session, session.background_cursor, session.background_wrapped,
+                )
             self.assertEqual(cursor_chunk % session.chunk_size, 0)
         finally:
-            self.backend.worker_gate.set()
             self.fs.release("/cursor.bin", reader)
 
     def test_an_append_write_is_charged_where_it_lands(self):
