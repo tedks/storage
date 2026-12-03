@@ -1029,11 +1029,10 @@ class NamespaceService:
             if state != "expired" and name not in listing[2]:
                 result = self._walk_listing_locked(listing, name, available)
                 if result is LISTED_MISSING:
+                    # Let the fallback check known names when a listed
+                    # member has since gone offline.
                     if not self._answers_missing(listing[0], now) or (
-                        kernel_lookup and any(
-                            member not in listing[1] or name in listing[1][member]
-                            for member, backend in backend_iter if backend
-                        )
+                        kernel_lookup and len(available) != len(backend_iter)
                     ):
                         result = None
         if state == "stale":

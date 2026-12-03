@@ -701,6 +701,9 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             virtual_path=path, backend_name="backend2", checksum="recorded",
             last_synced=now, is_cached=False,
         ))
+        # This listing predates the holder getting the file.
+        self.fs.readdir("/", None)
+        (self.backend2_dir / path[1:]).write_text("bytes")
         self.backends["backend2"].set_available(False)
         with self.assertRaises(FuseOSError) as raised:
             self.fs.getattr(path)
