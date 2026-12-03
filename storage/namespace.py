@@ -1032,14 +1032,16 @@ class NamespaceService:
             self._touch_listing_locked(parent)
             state = self.listing_state(listing[0], now) if listing else "expired"
             if state != "expired" and name not in listing[2]:
-                result = self._walk_listing_locked(listing, name, available, now)
-                if result is LISTED_MISSING:
+                result = self._walk_listing_locked(listing, name, available)
+                if result is LISTED_MISSING and (
+                    not self._answers_missing(listing.started_at, now)
+                    or any(not self._answers_missing(listing.member_started_at[member], now)
+                           for member in available)
                     # Let the fallback check known names when a listed
                     # member has since gone offline.
-                    if not self._answers_missing(listing[0], now) or (
-                        kernel_lookup and len(available) != len(backend_iter)
-                    ):
-                        result = None
+                    or (kernel_lookup and len(available) != len(backend_iter))
+                ):
+                    result = None
         if state == "stale":
             self._schedule_refresh(parent)
         return result
@@ -1121,15 +1123,14 @@ class NamespaceService:
             attrs = listing.by_member[backend_name].get(name)
             return (at, dict(attrs)) if attrs is not None else None
 
-    def _walk_listing_locked(self, listing: _EntryAttrs, name: str, available: List[str], now: float):
+    @staticmethod
+    def _walk_listing_locked(listing: _EntryAttrs, name: str, available: List[str]):
         for backend_name in available:
             member_attrs = listing.by_member.get(backend_name)
             if member_attrs is None:
                 return None
             attrs = member_attrs.get(name)
             if attrs is None:
-                if not self._answers_missing(listing.member_started_at[backend_name], now):
-                    return None
                 continue
             mode = attrs.get("st_mode")
             if (
