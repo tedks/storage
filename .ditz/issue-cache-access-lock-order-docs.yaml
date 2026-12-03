@@ -1,0 +1,22 @@
+id: cache-access-lock-order-docs
+title: Describe access locking across rename and descriptor marks
+desc: 'PR #187''s Opus review at e3c5364 found the lock-order list in storage/locks.py
+  still describes access locking only for batching and rechecking. The local rename
+  holds access then index through descriptor repointing. Read and open hold access
+  while resolving the current descriptor name, without the index except during a flush.
+  Write holds access through its index update and access mark. The access mark releases
+  any streaming session lock before entering the batch. Update the canonical lock-order
+  note.'
+type: task
+component: cache
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:45:01-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:45:01-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
