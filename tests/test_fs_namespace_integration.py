@@ -2929,6 +2929,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
     def test_release_of_conflict_copy_hashes_off_the_calling_thread(self):
         (self.backend1_dir / "dup.txt").write_text("one")
         (self.backend2_dir / "dup.txt").write_text("three")
+        (self.backend1_dir / "sibling.txt").write_text("unchanged")
         self.assertIn("dup.txt.backend2", self._list_and_settle())
         member = self.backends["backend2"]
         real = member.get_fast_checksum
@@ -2943,8 +2944,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.fs.write('/dup.txt.backend2', b"fresh", 0, fh)
             self.fs.release('/dup.txt.backend2', fh)
             self.assertEqual((self.backend2_dir / "dup.txt").read_bytes(), b"fresh")
-            # The split came from sizes the upload changed: relisted next.
-            self.assertNotIn('/', self.fs.namespace.readdir_snapshot)
+            # Retire just the invalidated size split and keep the observed sibling.
+            namespace = self.fs.namespace
+            self.assertEqual({}, namespace.size_split_markers("/dup.txt")[0])
+            self.assertIn("sibling.txt", namespace.readdir_snapshot["/"][1])
             self.assertTrue(self._wait_for(
                 lambda: ("/dup.txt", "backend2") in self.fs._checksum_records))
         self.assertEqual(len(hash_threads), 1)
