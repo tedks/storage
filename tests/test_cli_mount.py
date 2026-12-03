@@ -823,7 +823,10 @@ class _FakeChannel:
         member.commands.append(command)
         if getattr(member, "held_probe_command", None) == command:
             self.closed.wait(timeout=5)
-        rc, self.out = member.fs
+        if getattr(member, "lost_probe_command", None) == command:
+            self.transport.active = False
+            raise EOFError("probe transport lost")
+        rc, self.out = member.probe_results.get(command, member.fs)
         self.exit_status = rc
         if rc is not None:
             self.status_event.set()
@@ -842,8 +845,11 @@ class _FakeProbeTransport:
         self.member.joined = []
         self.channels = []
         self.joined = False
+        self.active = True
 
     def open_session(self, timeout):
+        if not self.active:
+            raise EOFError("probe transport lost")
         if any(not chan.closed.is_set() for chan in self.channels):
             raise RuntimeError("the previous channel was left open")
         channel = _FakeChannel(self)
@@ -858,7 +864,7 @@ class _FakeProbeTransport:
         return not self.joined or getattr(self.member, "probe_thread_stuck", False)
 
     def is_active(self):
-        return True
+        return self.active
 
 
 class _FakeClient:
@@ -881,6 +887,7 @@ def _fake(name, host, port=22, fs_output=b"1\n", rc=0, fail=False, *,
                         transport_registry=registry)
     member.fs = (rc, fs_output)
     member.commands = []
+    member.probe_results = {}
     member.clients = []
 
     def open_client():
@@ -969,6 +976,40 @@ class TestSharedFilesystems(unittest.TestCase):
         channels = blocked.clients[0].transport.channels
         self.assertEqual(3, len(channels))
         self.assertTrue(all(channel.closed.is_set() for channel in channels))
+
+    def test_shared_probe_reconnects_only_after_transport_loss(self):
+        for transport_lost in (False, True):
+            with self.subTest(transport_lost=transport_lost):
+                registry = SSHTransportRegistry()
+                bad = _fake("bad", "h.example", path="/srv/bad", registry=registry,
+                            rc=1, fs_output=b"")
+                bad.probe_results = {
+                    "stat -L -c %d -- /srv/left": (0, b"7\n"),
+                    "stat -L -c %d -- /srv/right": (0, b"7\n"),
+                }
+                if transport_lost:
+                    bad.lost_probe_command = "stat -L -c %d -- /srv/bad"
+                left = _fake("left", "h.example", path="/srv/left", registry=registry,
+                             fs_output=b"7\n")
+                right = _fake("right", "h.example", path="/srv/right", registry=registry,
+                              fs_output=b"7\n")
+                backends = {"bad": bad, "left": left, "right": right}
+
+                self.assertEqual([["left", "right"]], shared_filesystems(backends))
+                self.assertEqual((1, int(transport_lost), 0),
+                                 (bad.probes, left.probes, right.probes))
+                self.assertTrue(all(client.closed for client in bad.clients + left.clients))
+
+    def test_shared_failed_connect_skips_only_its_identity(self):
+        registry = SSHTransportRegistry()
+        bad = _fake("bad", "h.example", registry=registry, fail=True)
+        skipped = _fake("skipped", "h.example", registry=registry)
+        left = _fake("left", "h.example", registry=registry, timeout=1)
+        right = _fake("right", "h.example", registry=registry, timeout=1)
+        backends = {"bad": bad, "skipped": skipped, "left": left, "right": right}
+
+        self.assertEqual([["left", "right"]], shared_filesystems(backends))
+        self.assertEqual((1, 0, 1, 0), (bad.probes, skipped.probes, left.probes, right.probes))
 
     def test_startup_stops_if_probe_transport_thread_does_not_exit(self):
         member = _fake("a", "h.example")
