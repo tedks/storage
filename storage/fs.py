@@ -150,6 +150,7 @@ class PrefixRefill:
     source: str
     witness: StaleWitness
     read_denied: bool = False
+    saved_path: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -2781,6 +2782,15 @@ class StorageFS(Operations):
             pass  # a second name for the restored prefix; the restart sweep removes it
         return True
 
+    def _finish_saved_prefix(self, resolved: ResolvedPath, refill: Optional[PrefixRefill], *, restore: bool):
+        if refill is not None and refill.saved_path is not None:
+            aside = refill.saved_path
+            refill.saved_path = None
+            self._restore_set_aside_prefix(
+                resolved.canonical_path, aside, resolved.cache_path,
+                restore=restore, replace_failed_output=False,
+            )
+
     def _fetch_canonical_file(
         self, resolved: ResolvedPath, backend: Backend, member_stat, confirmed: list, *,
         preserve_prefix: bool, replace_identity: Optional[tuple], reads_bytes: bool,
@@ -2788,8 +2798,10 @@ class StorageFS(Operations):
     ) -> CacheFetch:
         """Use the ordinary confirmed copy, keeping a known-clean prefix through failure."""
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
-        aside = None
-        if (preserve_prefix and replace_identity is None
+        aside = prefix_refill.saved_path if prefix_refill is not None else None
+        if aside is not None:
+            prefix_refill.saved_path = None  # This transfer now owns the saved inode.
+        elif (preserve_prefix and replace_identity is None
                 and self._is_unindexed_prefix(canonical_path, cache_path)):
             if prefix_refill is None:
                 prefix_refill = self._reserve_prefix_refill(resolved, witnesses)
@@ -2826,7 +2838,8 @@ class StorageFS(Operations):
     def _ensure_file_in_cache(self, resolved: ResolvedPath, *,
                               replace_identity: Optional[tuple] = None,
                               require_whole: bool = False,
-                              reads_bytes: bool = False) -> bool:
+                              reads_bytes: bool = False,
+                              prefix_refill: Optional[PrefixRefill] = None) -> bool:
         """
         Ensure a file is in the cache, downloading or recomputing if necessary
 
@@ -2845,6 +2858,7 @@ class StorageFS(Operations):
             and self.cache_manager.is_cached(resolved.requested_path)
             and (not require_whole or not self._is_unindexed_prefix(canonical_path, cache_path))
         ):
+            self._finish_saved_prefix(resolved, prefix_refill, restore=False)
             if not resolved.backend_name:
                 # A CLEAN row older than the file means a write's row update
                 # was lost; the file is dirty whatever the row says.
@@ -2885,7 +2899,8 @@ class StorageFS(Operations):
             return False
 
         with contextlib.ExitStack() as witnesses:
-            prefix_refill = self._reserve_prefix_refill(resolved, witnesses) if require_whole else None
+            if require_whole and prefix_refill is None:
+                prefix_refill = self._reserve_prefix_refill(resolved, witnesses)
             return self._fill_canonical_cache(
                 resolved, require_whole=require_whole, replace_identity=replace_identity,
                 reads_bytes=reads_bytes, witnesses=witnesses, prefix_refill=prefix_refill,
@@ -2896,8 +2911,10 @@ class StorageFS(Operations):
         reads_bytes: bool, witnesses: contextlib.ExitStack, prefix_refill: Optional[PrefixRefill],
     ) -> bool:
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
+        saved_path = prefix_refill.saved_path if prefix_refill is not None else None
+        denial_path = saved_path or cache_path
         with self._observe_member_read_denials(
-            lambda source: self._note_prefix_read_denial(cache_path, prefix_refill, source),
+            lambda source: self._note_prefix_read_denial(denial_path, prefix_refill, source),
         ):
             backend = self._select_backend_for_read(canonical_path)
 
@@ -2915,7 +2932,7 @@ class StorageFS(Operations):
                     raise
                 except OSError as exc:
                     if self.cache_manager.fill_read_denied():
-                        self._note_prefix_read_denial(cache_path, prefix_refill, backend.name)
+                        self._note_prefix_read_denial(denial_path, prefix_refill, backend.name)
                     if exc.errno not in (errno.EIO, errno.ENOSYS, errno.ENOTSUP):
                         raise
                     member_stat = None
@@ -3056,6 +3073,7 @@ class StorageFS(Operations):
             if self.cache_manager.fill_errno_noted() and not self.cache_manager.fill_absent():
                 return False
 
+        self._finish_saved_prefix(resolved, prefix_refill, restore=True)
         if self._try_recompute(resolved):
             return True
 
@@ -3133,6 +3151,11 @@ class StorageFS(Operations):
                     raise FuseOSError(errno.EHOSTUNREACH)
                 if stream == StreamingOpen.PREFIX_CACHED:
                     raise FuseOSError(errno.EAGAIN)
+                if stream == StreamingOpen.RANGE_UNSUPPORTED and aside is not None and prefix_refill is not None:
+                    # Whole-copy selection and transfer still need this recovery copy.
+                    prefix_refill.saved_path = aside
+                    handed_off = True
+                    return stream, None, prefix_refill
                 handed_off = isinstance(stream, PrefetchSession)
                 return stream, aside if handed_off else None, prefix_refill
             finally:
@@ -3676,7 +3699,7 @@ class StorageFS(Operations):
             try:
                 installed = self._ensure_file_in_cache(
                     resolved, replace_identity=refresh,
-                    require_whole=require_whole, reads_bytes=reads_bytes)
+                    require_whole=require_whole, reads_bytes=reads_bytes, prefix_refill=prefix_refill)
             except BulkCapacityCancelled:
                 preserve_refresh_write_denial()
                 # A cancelled transfer may already have observed a read
@@ -3698,6 +3721,8 @@ class StorageFS(Operations):
                     self.cache_manager.note_fill_read_denial(exc.errno)
                 else:
                     self.cache_manager.note_fill_errno(_full_fill_errno(exc))
+            finally:
+                self._finish_saved_prefix(resolved, prefix_refill, restore=True)
             if installed:
                 cache_path = resolved.cache_path
             else:
