@@ -2,15 +2,14 @@ id: desktop-observation-persistence-contention
 title: Measure contention in durable directory observation writes
 desc: 'PR #204 orders a successful directory publication and its SQLite base before
   durable child invalidations. Indexed child deltas avoid reserializing a parent on
-  each edit. A full observation still shares one lock across directories for its serialization
-  and transaction, and a background publication can delay a durable mutation in another
-  directory.
+  each edit. Another directory''s cold or zero-TTL readdir, first progressive report,
+  and durable mutations can still wait for a large observation''s serialization and
+  transaction.
 
 
-  Measure the effect on independent creates and renames with a large synthetic directory
-  publishing. If the measured delay warrants a change, preserve exact invalidation
-  ordering, offline restart recovery, and bounded optional observation state. Include
-  the PR #204 race regression in any follow-up.'
+  Measure those waits on a synthetic mount. If the delay warrants a change, retain
+  ordered publication and invalidations, offline restart recovery, and bounded optional
+  observation state. Include the PR #204 publication-race regression in any follow-up.'
 type: task
 component: desktop
 release:
@@ -23,4 +22,8 @@ log_events:
 - time: 2026-12-03T00:57:32-00:00
   who: Ted Smith
   what: created
+  comment: ""
+- time: 2026-12-03T00:58:38-00:00
+  who: Ted Smith
+  what: updated description
   comment: ""
