@@ -444,7 +444,17 @@ class OpenSSHSessionPool:
     @contextmanager
     def rsync_options(self, *, root=None):
         with self._permit("bulk", root=root, cancel=current_capacity_cancel_probe()) as reservation:
-            yield reservation.generation.attach_options()
+            generation = reservation.generation
+
+            @contextmanager
+            def launch():
+                # Root close and budget replacement use this condition. Only
+                # subprocess creation runs inside it, never the transfer.
+                with self._cond:
+                    self._check_grant_locked(root, generation)
+                    yield
+
+            yield generation.attach_options(), launch
 
 
 def run_mux_command(open_command, command, remaining, *, output_limit=MAX_COMMAND_OUTPUT):

@@ -9,13 +9,20 @@ works without requiring a real SSH connection).
 import os
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase, mock
 
 from storage.backends.rsync import RsyncBackend, RsyncUploadContractError
 from storage.backends.base import BackendType
+from storage.backends.openssh import MasterLost
+from storage.backends.openssh_pool import _Budget
+from storage.backends.ssh import SSHTransportRegistry
+from storage.backends.ssh_pool import MemberUnavailable
 
 
 class TestRsyncBackendInit(TestCase):
@@ -356,3 +363,106 @@ class TestCLIRsyncParsing(TestCase):
         self.assertEqual(len(remote), 2)
         self.assertTrue(remote[0].startswith("ssh://"))
         self.assertTrue(remote[1].startswith("rsync://"))
+
+
+class TestOpenSSHRsyncLifecycle(TestCase):
+    def setUp(self):
+        registry = SSHTransportRegistry()
+        self.upload = RsyncBackend(
+            "test", "synthetic.invalid", "/upload", "u",
+            ssh_transport="openssh", transport_registry=registry,
+        )
+        self.sibling = RsyncBackend(
+            "sibling", "synthetic.invalid", "/sibling", "u",
+            ssh_transport="openssh", transport_registry=registry,
+        )
+        self.addCleanup(self.sibling.close)
+        self.addCleanup(self.upload.close)
+        self.pool = self.upload._pool
+        self.assertIs(self.pool, self.sibling._pool)
+        generation = SimpleNamespace(is_active=lambda: True, attach_options=list)
+        self.budget = _Budget(generation, limit=2)
+        self.pool._budget = self.budget
+
+    def _assert_revoked_before_launch(self, revoke, error):
+        def build_args(*args, **kwargs):
+            self.assertEqual(self.budget.bulk, 1)
+            revoke()
+            return ["unused"]
+
+        completed = subprocess.CompletedProcess(["unused"], 0)
+        with mock.patch.object(self.upload, "_rsync_argv", side_effect=build_args), \
+                mock.patch("subprocess.Popen") as popen, \
+                mock.patch("subprocess.run", return_value=completed) as run:
+            with self.assertRaises(error):
+                self.upload._run_rsync("local", "remote")
+        popen.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(self.budget.bulk, 0)
+
+    def test_closed_root_cannot_launch_after_reserving(self):
+        def close_root():
+            self.upload.close()
+            self.assertTrue(self.sibling.is_available())
+
+        self._assert_revoked_before_launch(close_root, MemberUnavailable)
+
+    def test_replaced_generation_cannot_launch_after_reserving(self):
+        def replace_generation():
+            self.pool._budget = _Budget(object(), limit=2)
+
+        self._assert_revoked_before_launch(replace_generation, MasterLost)
+
+    def test_timeout_signals_stalled_passenger_before_releasing_slot(self):
+        with mock.patch("storage.backends.rsync.max", return_value=0.0, create=True):
+            self._assert_stalled_passenger_is_closed(subprocess.TimeoutExpired)
+
+    def test_interrupt_signals_stalled_passenger_before_releasing_slot(self):
+        with mock.patch("storage.backends.rsync._pid_exited", side_effect=KeyboardInterrupt):
+            self._assert_stalled_passenger_is_closed(KeyboardInterrupt)
+
+    def _assert_stalled_passenger_is_closed(self, error):
+        # The private socket stands in for the passenger's mux connection.
+        # Closing the test peer also lets the passenger exit on the old code.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            host, port = listener.getsockname()
+            argv = [sys.executable, "-c", f"""
+import os, socket, time
+if os.fork() == 0:
+    with socket.create_connection(({host!r}, {port}), timeout=5) as passenger:
+        passenger.recv(1)
+    os._exit(0)
+time.sleep(10)
+"""]
+            popen = subprocess.Popen
+            killpg = os.killpg
+            accepted = []
+            signalled = []
+
+            def start(*args, **kwargs):
+                process = popen(*args, **kwargs)
+                self.addCleanup(process.wait, timeout=12)
+                peer, _ = listener.accept()
+                peer.settimeout(1)
+                self.addCleanup(peer.close)
+                accepted.append((process.pid, peer))
+                return process
+
+            def signal_group(group, sig):
+                signalled.append((group, self.budget.bulk))
+                self.assertEqual(group, accepted[0][0])
+                self.assertEqual(os.getpgid(group), group)
+                killpg(group, sig)
+
+            with mock.patch.object(self.upload, "_rsync_argv", return_value=argv), \
+                    mock.patch("subprocess.Popen", side_effect=start), \
+                    mock.patch("os.killpg", side_effect=signal_group):
+                with self.assertRaises(error):
+                    self.upload._run_rsync("local", "remote")
+            group, peer = accepted[0]
+            self.assertEqual(peer.recv(1), b"")
+            self.assertEqual(signalled, [(group, 1)])
+            self.assertEqual(self.budget.bulk, 0)

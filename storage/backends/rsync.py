@@ -14,16 +14,19 @@ Rsync advantages over pure SFTP:
   so the destination is never corrupted on failure
 """
 
+from contextlib import suppress
 import logging
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import List, Optional
 
 from .base import Backend, BackendType
+from .openssh import _pid_exited, open_pidfd
 from .ssh import SSHBackend, SSHTransportRegistry
 from .ssh_mux import ControlSockets
 
@@ -275,11 +278,12 @@ class RsyncBackend(SSHBackend):
         Raises RuntimeError on non-zero exit code.
         """
         if self._uses_openssh:
-            with self._pool.rsync_options(root=self._root_availability) as options:
-                return self._run_rsync_with_shell(src, dst, extra_args, shlex.join(["ssh", *options]))
+            with self._pool.rsync_options(root=self._root_availability) as (options, launch):
+                return self._run_rsync_with_shell(
+                    src, dst, extra_args, shlex.join(["ssh", *options]), launch)
         return self._run_rsync_with_shell(src, dst, extra_args, self._build_rsync_ssh_cmd())
 
-    def _run_rsync_with_shell(self, src, dst, extra_args, ssh_cmd):
+    def _run_rsync_with_shell(self, src, dst, extra_args, ssh_cmd, launch=None):
         cmd = self._rsync_argv(src, dst, extra_args=extra_args or (), ssh_cmd=ssh_cmd)
 
         self.logger.debug("rsync: %s", " ".join(cmd))
@@ -293,17 +297,17 @@ class RsyncBackend(SSHBackend):
         # EOF until the master exits (older OpenSSH releases keep stderr).
         with tempfile.TemporaryFile("w+", errors="replace") as out, \
                 tempfile.TemporaryFile("w+", errors="replace") as err:
-            completed = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=err,
-                timeout=rsync_timeout,
-            )
+            if launch is None:
+                returncode = subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                    timeout=rsync_timeout,
+                ).returncode
+            else:
+                returncode = self._run_openssh_rsync(cmd, out, err, rsync_timeout, launch)
             out.seek(0)
             err.seek(0)
             result = subprocess.CompletedProcess(
-                cmd, completed.returncode, out.read(), err.read())
+                cmd, returncode, out.read(), err.read())
 
         if result.returncode != 0:
             self.logger.warning(
@@ -319,6 +323,31 @@ class RsyncBackend(SSHBackend):
             )
 
         return result
+
+    @staticmethod
+    def _run_openssh_rsync(cmd, out, err, timeout, launch):
+        process = None
+        try:
+            with launch():
+                process = subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                    start_new_session=True,
+                )
+            # Observe exit without reaping. Popen created a private group
+            # with PGID == pid, and the unreaped child pins that number until
+            # cleanup has signalled any remaining passengers in the group.
+            pidfd = open_pidfd(process.pid)
+            try:
+                if not _pid_exited(pidfd, timeout):
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+            finally:
+                os.close(pidfd)
+        finally:
+            if process is not None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        return process.returncode
 
     # ------------------------------------------------------------------ #
     # Override write transfer to use rsync; reads use inherited SFTP
