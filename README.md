@@ -382,14 +382,12 @@ again. The member's size and mtime are recorded when the file is fetched or
 synced, and each check compares against them; they are also kept in a
 read-only `user.storage.member_stat` xattr on the cached file. Check times
 are kept in memory, so after a restart each cached file is checked at its
-first open. Each check is a remote round trip on the single FUSE thread:
-the first open after a member silently drops off can wait for the SSH
-connect timeout (10 s by default) three times over (the request, a probe
-of the connection, and a reconnect) before the member is marked
-unavailable. A member whose connection still answers while its requests
-time out (a hung remote disk) costs the request and a probe each time,
-and is marked unavailable after two such timeouts in a row. Walking a large cached tree after the age costs one
-round trip per file.
+first open. With the default Paramiko transport, the first open after a
+member silently drops off can spend the SSH connect timeout (10 s by
+default) on each of the request, a connection probe and a reconnect.
+When the connection answers but the member repeatedly times out, Paramiko
+backs off that root after two consecutive stalls. Walking a large cached
+tree after the age costs one round trip per file.
 
 Directory listings follow the same policy. With watchers off, a listing
 is fresh for `readdir_ttl` seconds (default: `revalidate_after`, so 60):
@@ -556,6 +554,10 @@ foreground and bulk operations take turns. Pull revalidation bounds the
 listing age even when the watch is unavailable. The same-filesystem check
 can briefly authenticate before the mount starts serving and closes its
 probe before that serving connection opens.
+
+OpenSSH uses the configured operation timeouts and the owned master's
+failure signal. Automatic per-root backoff after confirmed remote stalls
+is currently a Paramiko feature.
 
 Profiles that omit the selector use `ssh_transport = "paramiko"`.
 
