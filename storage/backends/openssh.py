@@ -19,7 +19,7 @@ import paramiko
 
 from ._openssh_supervisor import open_pidfd, signal_pidfd
 from .ssh_mux import _MAX_CONTROL_PATH, _private_base, default_base_dirs
-from .ssh_pool import SSHTransportError
+from .ssh_pool import SSHTransportError, SessionClosed
 
 # OpenSSH PROTOCOL.mux version 4. Passenger clients pass three local file
 # descriptors and keep their control socket open for the session's lifetime.
@@ -48,10 +48,6 @@ class MasterStartError(SSHTransportError):
 
 class SessionRefused(Exception):
     """The server refused to open the requested session."""
-
-
-class SessionClosed(ConnectionError):
-    """The session ended without a remote status or confirmed master loss."""
 
 
 class MuxProtocolError(ConnectionError):

@@ -68,6 +68,10 @@ class SSHTransportError(ConnectionError):
     """A known failure to establish or retain the SSH transport."""
 
 
+class SessionClosed(ConnectionError):
+    """An SSH session ended without a remote status or confirmed transport loss."""
+
+
 class MemberUnavailable(ConnectionError):
     """The pool could not serve a request: the member is down, closed, its
     reconnect is in progress, or no channel came free in time.
@@ -135,7 +139,7 @@ class _Verdict(enum.IntEnum):
 def _verdict(exc: Optional[BaseException]) -> _Verdict:
     if exc is None or isinstance(exc, MemberUnavailable):
         return _Verdict.HEALTHY
-    if isinstance(exc, (socket.timeout, CommandChannelClosed)):
+    if isinstance(exc, (socket.timeout, CommandChannelClosed, SessionClosed)):
         return _Verdict.PROBE
     if isinstance(exc, (EOFError, SSHTransportError)):
         return _Verdict.TRANSPORT

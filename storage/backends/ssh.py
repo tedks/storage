@@ -1047,8 +1047,9 @@ class SSHBackend(Backend):
             # started and did not finish (CommandTimeout) is not: the hash
             # runs too long for this file, or the member runs exec but never
             # answers (ForceCommand internal-sftp), and would every time.
-            # That, and a command that ran without a digest, is
-            # ChecksumUnavailable.
+            # That, and a command that reported its exit without a digest,
+            # is ChecksumUnavailable. A session that disappeared without
+            # reporting an exit status is retryable.
             if (
                 remote_error is not None
                 and not isinstance(remote_error, CommandTimeout)
