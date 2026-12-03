@@ -1,0 +1,20 @@
+id: gh-207-access-marker-admission
+title: Keep cached access restrictions on the same inode
+desc: Address the accepted independent findings in https://github.com/tedks/storage/pull/208
+  at 9aec37e. A persisted but unreadable access marker stays unknown. If a new restriction
+  fails to persist, it follows the same live cache inode through partial rename and
+  a held writer changing its stat. Preserve offline dirty bytes, verified replacement,
+  and bounded admission under descriptor or witness exhaustion.
+type: bugfix
+component: attributes
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:33:22-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:33:22-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
