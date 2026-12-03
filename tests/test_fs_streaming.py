@@ -5305,7 +5305,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         def prefix_then_fail(canonical_path):
             cache_path.write_bytes(b"x" * 100)
-            os.setxattr(str(cache_path), PREFIX_XATTR, b"1")
+            self._mark_clean_prefix(cache_path)
             raise OSError(errno.EHOSTUNREACH, "member down")
 
         with patch.object(manager, "select_stream_source", side_effect=prefix_then_fail), \
