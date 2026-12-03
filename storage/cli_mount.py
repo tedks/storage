@@ -1,12 +1,13 @@
 import logging
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import click
 
 from .backends.base import Backend
-from .backends.ssh import SSHBackend
+from .backends.ssh import SSHBackend, SSHProbeCleanupError, SSHProbeOpenTimeout
 from .file_config import FileConfig, get_file_config, get_inherited_config, set_file_config
 from .fs import fuse_mount_options, listing_fresh_window, mount_storage
 from .mount_profiles import (
@@ -28,9 +29,8 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
     An SSH member alone on its host cannot share with anyone, so it is not
     probed (no connection is opened for it); local members are always
     checked, which is a stat. A member whose probe fails drops out of the
-    grouping; if the connection itself failed, the host's remaining members
-    are not probed either, so an unreachable host costs one connect
-    timeout, not one per member.
+    grouping. The startup connection is reused per compatible identity and
+    closed before daemonization. A failed connect skips just that identity.
     """
     on_host: Dict[Tuple[str, int], int] = {}
     for backend in backends.values():
@@ -38,18 +38,49 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
             key = (backend.host, backend.port)
             on_host[key] = on_host.get(key, 0) + 1
     groups: Dict[Tuple[str, int, int], List[str]] = {}
-    failed_hosts = set()
-    for name, backend in backends.items():
-        if isinstance(backend, SSHBackend):
-            host = (backend.host, backend.port)
-            if on_host[host] < 2 or host in failed_hosts:
-                continue
-        identity = backend.filesystem_identity()
-        if identity is None:
-            if isinstance(backend, SSHBackend) and not backend.probe_reached_host:
-                failed_hosts.add((backend.host, backend.port))
-            continue
-        groups.setdefault(identity, []).append(name)
+    failed_connections = set()
+    clients = {}
+    with ExitStack() as probes:
+        for name, backend in backends.items():
+            if isinstance(backend, SSHBackend):
+                scope = backend.probe_connection_scope()
+                if on_host[(backend.host, backend.port)] < 2 or scope in failed_connections:
+                    continue
+                if backend.shares_transport():
+                    cached = clients.get(scope)
+                    if cached is not None and not backend.filesystem_probe_active(cached[0]):
+                        del clients[scope]
+                        # Finish teardown before opening a replacement for this identity.
+                        cached[1].close()
+                        cached = None
+                    if cached is None:
+                        connection = probes.enter_context(ExitStack())
+                        try:
+                            client = connection.enter_context(backend.filesystem_probe_connection())
+                        except SSHProbeCleanupError:
+                            raise
+                        except Exception:
+                            failed_connections.add(scope)
+                            continue
+                        clients[scope] = (client, connection)
+                    else:
+                        client, connection = cached
+                    try:
+                        identity = backend.filesystem_identity(client)
+                    except SSHProbeOpenTimeout as exc:
+                        backend.logger.debug("member %s: filesystem probe failed: %s", name, exc)
+                        # The connection can still report active after a silent peer.
+                        del clients[scope]
+                        connection.close()
+                        continue
+                else:
+                    identity = backend.filesystem_identity()
+                    if not backend.probe_reached_host:
+                        failed_connections.add(scope)
+            else:
+                identity = backend.filesystem_identity()
+            if identity is not None:
+                groups.setdefault(identity, []).append(name)
     return [names for names in groups.values() if len(names) > 1]
 
 
@@ -69,7 +100,8 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
 @click.option(
     "--max-sync-workers", type=int,
     help=("Grow background sync from --workers up to this limit when tasks queue "
-          "(at most 32 local-only, 8 with remote members, 3 per default ssh:// member)."),
+          "(at most 32 local-only, 8 with remote members, "
+          "3 per default Paramiko connection serving ssh:// uploads)."),
 )
 @click.option("-r", "--remote", multiple=True, help="Remote storage member (ssh://user@host:/path)")
 @click.option("-k", "--key-file", help="SSH private key file")
@@ -178,6 +210,10 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
         "(default 60; 0 = off)."
     ),
 )
+@click.option(
+    "--progressive-listings/--no-progressive-listings", default=None,
+    help="Show the first responding member and expand the directory on subsequent listings.",
+)
 def mount(
     mount_target,
     backing_paths,
@@ -206,6 +242,7 @@ def mount(
     bulk_capacity_wait_timeout,
     max_foreground_operations,
     checksum_reverify_interval,
+    progressive_listings,
 ):
     """
     Mount a Storage filesystem
@@ -262,6 +299,7 @@ def mount(
         max_foreground_operations=max_foreground_operations,
         checksum_reverify_interval=checksum_reverify_interval,
         max_sync_workers=max_sync_workers,
+        progressive_listings=progressive_listings,
     )
 
     try:
@@ -314,6 +352,7 @@ def mount(
     backends = create_storage_members(
         resolved.member_specs, resolved.key_file,
         display_names=resolved.member_display_names,
+        ssh_transport=resolved.ssh_transport,
         bulk_capacity_wait_timeout=resolved.bulk_capacity_wait_timeout,
     )
     if resolved.max_sync_workers is not None:
@@ -334,7 +373,11 @@ def mount(
             )
     cache_root.mkdir(parents=True, exist_ok=True)
     mountpoint_path.mkdir(parents=True, exist_ok=True)
-    for names in shared_filesystems(backends):
+    try:
+        shared_devices = shared_filesystems(backends)
+    except SSHProbeCleanupError as exc:
+        raise click.ClickException(str(exc)) from exc
+    for names in shared_devices:
         click.echo(
             f"Warning: members {', '.join(backends[name].label for name in names)} store on the same filesystem; "
             "replicas on it do not protect against that filesystem failing.",
@@ -372,7 +415,7 @@ def mount(
         f"{max(fresh_window, resolved.listing_max_stale)}s"
     )
     if resolved.enable_watchers:
-        non_watchable = [n for n, b in backends.items() if not b.supports_push_invalidation()]
+        non_watchable = [n for n, b in backends.items() if b.requires_pull_revalidation()]
         if non_watchable:
             click.echo(
                 f"  Invalidation: push (watch-capable members) + pull, {pull} "
@@ -434,6 +477,7 @@ def mount(
             streaming_keep_after_close=keep_after_close,
             streaming_read_ahead_window=read_ahead_window,
             readdir_ttl=resolved.readdir_ttl,
+            progressive_listings=resolved.progressive_listings,
             enable_watchers=resolved.enable_watchers,
             revalidate_after=resolved.revalidate_after,
             listing_max_stale=resolved.listing_max_stale,

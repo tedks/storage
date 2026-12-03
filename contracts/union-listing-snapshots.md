@@ -1,5 +1,11 @@
 # Contract: union listing snapshots v0 (proposed)
 
+The Dec 2, 2026 first-member listing slice uses a best-effort result. It
+keeps local, dirty and retained member names, and permits an empty listing
+when no member answers and no names are available. The failure reporting
+and completeness clauses below describe the separate proposed work tracked
+as `listing-partial-coverage-reporting`.
+
 - **Owner:** Storage namespace owner. **Consumers:** FUSE enumeration and
   desktop change delivery. No consumer implementation acknowledged yet.
 - **Inputs:** member ID/configuration generation, canonical directory identity,

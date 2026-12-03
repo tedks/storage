@@ -1,26 +1,23 @@
 """
-One SSH transport per storage member, with a leased pool of channels on it.
+One authenticated SSH transport with a leased pool of channels on it.
 
-A member holds one paramiko Transport for the life of the mount, the way a
-native sftp mount holds one connection per host. paramiko's SFTPClient is
-not safe for concurrent requests (its packet reader takes no lock), so each
+Compatible roots of one mount share one Paramiko transport and its budget.
+Paramiko's SFTPClient is not safe for concurrent requests (its packet reader takes no lock), so each
 SFTP channel is leased to one operation at a time. sshd allows about ten
 session channels per connection (MaxSessions), counting SFTP and exec
 alike, so the pool is small: by default four SFTP channels, one of them kept
 for interactive requests (the FUSE thread and directory listings), and at
 most two exec channels open at once.
 
-Connects are single-flight. While the member is believed up, callers wait
-for the one connect in progress; once a connect has failed the member is
-down, and callers fail fast until the retry window passes, when one caller
-probes and the rest keep failing fast. A server refusing a channel shrinks
+Connects are single-flight. Callers wait for the initial connect in progress.
+After a connect fails, callers fail fast until the retry window passes, when
+one caller probes and the rest keep failing fast. A server refusing a channel shrinks
 the pool and never marks the member down. A broken transport (EOF, an
 inactive transport, a connection-level OSError) is closed, which wakes every
 operation still running on it; the next lease reconnects. A timed-out
 request is ambiguous, so the transport is probed with a channel open before
 deciding; a transport that answers probes while its SFTP requests keep
-timing out (a hung remote filesystem) is marked down after a few such
-stalls in a row.
+timing out backs off the affected root after a few stalls in a row.
 
 Leases do not depend on which thread holds them beyond one call: libfuse's
 worker threads give Python a fresh thread state per callback
@@ -61,6 +58,18 @@ class CommandTimeout(socket.timeout):
     within its timeout, and the transport answered the probe that followed:
     the member was asked and has not answered. A socket.timeout, so the
     pool treats it as any other timeout."""
+
+
+class CommandChannelClosed(EOFError):
+    """A command channel closed without EOF or an exit status."""
+
+
+class SSHTransportError(ConnectionError):
+    """A known failure to establish or retain the SSH transport."""
+
+
+class SessionClosed(ConnectionError):
+    """An SSH session ended without a remote status or confirmed transport loss."""
 
 
 class MemberUnavailable(ConnectionError):
@@ -130,9 +139,9 @@ class _Verdict(enum.IntEnum):
 def _verdict(exc: Optional[BaseException]) -> _Verdict:
     if exc is None or isinstance(exc, MemberUnavailable):
         return _Verdict.HEALTHY
-    if isinstance(exc, socket.timeout):
+    if isinstance(exc, (socket.timeout, CommandChannelClosed, SessionClosed)):
         return _Verdict.PROBE
-    if isinstance(exc, EOFError):
+    if isinstance(exc, (EOFError, SSHTransportError)):
         return _Verdict.TRANSPORT
     if isinstance(exc, paramiko.SSHException):
         # paramiko's SFTP client reports a lost connection this way too
@@ -148,6 +157,23 @@ def is_connection_error(exc: BaseException) -> bool:
     """Return True when exc means the member could not be asked, rather than
     an answer about the path."""
     return isinstance(exc, MemberUnavailable) or _verdict(exc) >= _Verdict.PROBE
+
+
+def member_failure_errno(exc: Exception) -> int:
+    """Map a member or transport failure to the errno exposed to a caller."""
+    if isinstance(exc, BulkCapacityCancelled):
+        return errno.EINTR
+    if isinstance(exc, BulkCapacityTimeout):
+        return errno.EAGAIN
+    if isinstance(exc, OSError) and exc.errno:
+        return exc.errno
+    if isinstance(exc, TimeoutError):
+        return errno.ETIMEDOUT
+    if isinstance(exc, ConnectionError) or is_connection_error(exc):
+        return errno.EHOSTUNREACH
+    if isinstance(exc, MemoryError):
+        return errno.ENOMEM
+    return errno.EIO
 
 
 def _close_quietly(obj) -> None:
@@ -317,10 +343,12 @@ def run_bounded(chan, timeout: float, fn):
         watchdog.cancel(deadline)
 
 
-def _is_open_timeout(exc: BaseException) -> bool:
+def is_channel_open_timeout(exc: BaseException) -> bool:
     """paramiko reports a channel open that got no reply as an SSHException."""
     return isinstance(exc, socket.timeout) or (
-        isinstance(exc, paramiko.SSHException) and "timeout" in str(exc).lower())
+        isinstance(exc, paramiko.SSHException)
+        and not isinstance(exc, paramiko.ChannelException)
+        and "timeout" in str(exc).lower())
 
 
 class _State(enum.Enum):
@@ -334,7 +362,7 @@ class SFTPLease:
     """One SFTP channel, held by one operation (and its nested calls)."""
 
     __slots__ = ("client", "generation", "interactive", "owner", "depth",
-                 "verdict", "error", "stalled_since", "acquired_at", "_timeouts")
+                 "verdict", "error", "error_root", "stalled_since", "acquired_at", "_timeouts")
 
     def __init__(self, client, generation: int, interactive: bool, owner: int):
         self.client = client
@@ -346,6 +374,7 @@ class SFTPLease:
         # The first connection error a call on this lease raised, kept so the
         # outermost release acts on it even if an outer caller swallowed it.
         self.error: Optional[BaseException] = None
+        self.error_root: Optional[RootAvailability] = None
         # When the request that timed out was sent, if error is a timeout.
         self.stalled_since: Optional[float] = None
         self.acquired_at = time.monotonic()
@@ -383,10 +412,71 @@ class SFTPLease:
 # Command output above this is refused: the commands run here print a digest
 # or an attribute value.
 MAX_COMMAND_OUTPUT = 1024 * 1024
+DEFAULT_SFTP_CHANNELS = 4
+DEFAULT_EXEC_CHANNELS = 2
+
+
+class RootAvailability:
+    """Root-local state, guarded by the owning pool's condition."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.closed = False
+        self.manual_retry_at = 0.0
+        self.retry_at = 0.0
+        self.generation = -1
+        self.stalls = 0
+        self.last_stall_at = float("-inf")
+
+
+class _TransportProbe:
+    """One generation's liveness probe, shared by callers waiting for it."""
+
+    def __init__(self, generation: int):
+        self.generation = generation
+        self.answered: Optional[bool] = None
+
+
+def run_channel_command(chan, command: str, remaining) -> Tuple[int, bytes]:
+    """Run a bounded command on an open exec channel and collect stdout."""
+    run_bounded(chan, remaining(), lambda: chan.exec_command(command))
+    transport = chan.get_transport()
+    chunks = []
+    size = 0
+    try:
+        while True:
+            chan.settimeout(remaining())
+            data = chan.recv(32768)
+            if not data:
+                break
+            size += len(data)
+            if size > MAX_COMMAND_OUTPUT:
+                raise RuntimeError(
+                    f"command output exceeds {MAX_COMMAND_OUTPUT} bytes")
+            chunks.append(data)
+        if not chan.status_event.wait(remaining()):
+            raise socket.timeout("no exit status before the command deadline")
+        status = chan.exit_status
+    except socket.timeout as exc:
+        # The command was started; a timeout from here on is the
+        # command's unless the transport is gone (a connect or channel
+        # open that timed out never gets this far; the pool probes to
+        # check whether an apparently active connection still answers).
+        if transport is not None and transport.is_active():
+            raise CommandTimeout(str(exc)) from exc
+        raise
+    if transport is not None and not transport.is_active():
+        raise EOFError("the transport closed during the command")
+    if status == -1 and not getattr(chan, "eof_received", True):
+        # A peer can close just this channel. Paramiko can also wake
+        # channel readers before it marks a dying transport inactive.
+        # The pool probes the generation to distinguish these cases.
+        raise CommandChannelClosed("the command channel closed without an exit status")
+    return status, b"".join(chunks)
 
 
 class MemberConnection:
-    """The transport and channel pool of one storage member."""
+    """The transport and channel pool of an SSH connection identity."""
 
     def __init__(
         self,
@@ -397,9 +487,9 @@ class MemberConnection:
         retry_interval: float,
         bulk_wait: Optional[float] = None,
         bulk_capacity_wait_timeout: Optional[float] = None,
-        sftp_channels: int = 4,
+        sftp_channels: int = DEFAULT_SFTP_CHANNELS,
         interactive_reserve: int = 1,
-        exec_channels: int = 2,
+        exec_channels: int = DEFAULT_EXEC_CHANNELS,
         stall_limit: int = 2,
         on_availability: Optional[Callable[[bool], None]] = None,
         sftp_client_factory: Optional[Callable] = None,
@@ -441,7 +531,7 @@ class MemberConnection:
         )
         self._interactive_reserve = max(0, interactive_reserve)
         self._interactive_sftp_waiters = 0
-        self._bulk_sftp_waiters = 0
+        self._bulk_sftp_waiters: dict[int, None] = {}
         self._interactive_sftp_turns = 0
         self._stall_limit = max(1, stall_limit)
         self._on_availability = on_availability
@@ -469,6 +559,7 @@ class MemberConnection:
         # was sent after that, so a burst of concurrent timeouts is one).
         self._stalls = 0
         self._last_stall_at = float("-inf")
+        self._probe_in_flight: Optional[_TransportProbe] = None
         # The transport generation the lost-reserve warning was last logged
         # for, so it is said once per transport, not per refused channel.
         self._reserve_warned_generation = -1
@@ -497,16 +588,45 @@ class MemberConnection:
     # ------------------------------------------------------------------ #
     # Availability
     # ------------------------------------------------------------------ #
-    def available(self) -> bool:
+    def available(self, root: Optional[RootAvailability] = None) -> bool:
         """Transport connected, or the retry window has passed."""
         with self._cond:
-            if self._closed:
+            if self._closed or not self._root_available_locked(root):
                 return False
             if self._state is _State.DOWN:
                 return time.monotonic() >= self._next_retry_at
             if self._state is _State.CONNECTING:
                 return not self._probing
             return True
+
+    def _root_available_locked(self, root: Optional[RootAvailability]) -> bool:
+        return root is None or (
+            not root.closed and time.monotonic() >= root.manual_retry_at
+            and (root.generation != self._generation or time.monotonic() >= root.retry_at)
+        )
+
+    def _check_root_locked(self, root: Optional[RootAvailability]) -> None:
+        if not self._root_available_locked(root):
+            raise MemberUnavailable(f"SSH member {root.name} is unavailable")
+
+    def check_root(self, root: Optional[RootAvailability]) -> None:
+        with self._cond:
+            self._check_root_locked(root)
+
+    def set_root_available(self, root: RootAvailability, available: bool) -> None:
+        with self._cond:
+            if available:
+                root.manual_retry_at = 0.0
+                root.retry_at = 0.0
+                root.stalls = 0
+            else:
+                root.manual_retry_at = time.monotonic() + self.retry_interval
+            self._cond.notify_all()
+
+    def close_root(self, root: RootAvailability) -> None:
+        with self._cond:
+            root.closed = True
+            self._cond.notify_all()
 
     def is_current(self, generation: int) -> bool:
         """Whether generation is still the installed transport."""
@@ -587,7 +707,7 @@ class MemberConnection:
     # ------------------------------------------------------------------ #
     # Transport
     # ------------------------------------------------------------------ #
-    def _transport_locked(self, deadline: float):
+    def _transport_locked(self, deadline: float, root: Optional[RootAvailability] = None):
         """Return (transport, generation), connecting if needed.
 
         Holds self._cond on entry and on return; releases it while
@@ -597,6 +717,7 @@ class MemberConnection:
         deadline; raises the connect's own error to the caller that ran it.
         """
         while True:
+            self._check_root_locked(root)
             if self._closed:
                 raise MemberUnavailable(f"SSH member {self.name} is closed")
             state = self._state
@@ -686,8 +807,9 @@ class MemberConnection:
         self._close_all(closables)
 
     def _probe(self, generation: int, exc: BaseException,
-               stalled_since: Optional[float] = None) -> None:
-        """Decide whether a timeout or channel error means the transport is dead.
+               stalled_since: Optional[float] = None,
+               root: Optional[RootAvailability] = None) -> bool:
+        """Return whether the current transport answered a liveness probe.
 
         stalled_since, for an SFTP request that timed out, is when that
         request was sent: if the transport answers, the request counts as a stall,
@@ -695,26 +817,63 @@ class MemberConnection:
         """
         with self._cond:
             if generation != self._generation or self._state is not _State.CONNECTED:
-                return
+                return False
             transport = self._transport
-        try:
-            chan = transport.open_session(timeout=self.connect_timeout)
-        except paramiko.ChannelException:
-            chan = None  # refused, but the server answered
-        except Exception as probe_exc:
-            self._fail_transport(generation, probe_exc)
-            return
-        _close_quietly(chan)
-        if stalled_since is None:
-            return
+            probe = self._probe_in_flight
+            already_probing = probe is not None and probe.generation == generation
+            if already_probing:
+                self._cond.wait_for(
+                    lambda: generation != self._generation or probe.answered is not None,
+                    timeout=self.connect_timeout,
+                )
+                if not probe.answered:
+                    return False
+            else:
+                probe = _TransportProbe(generation)
+                self._probe_in_flight = probe
+        if not already_probing:
+            answered = False
+            try:
+                chan = transport.open_session(timeout=self.connect_timeout)
+            except paramiko.ChannelException:
+                answered = True  # refused, but the server answered
+            except Exception as probe_exc:
+                self._fail_transport(generation, probe_exc)
+                return False
+            else:
+                _close_quietly(chan)
+                answered = True
+            finally:
+                with self._cond:
+                    probe.answered = answered
+                    if self._probe_in_flight is probe:
+                        self._probe_in_flight = None
+                    self._cond.notify_all()
         closables = None
         with self._cond:
             # The transport may have been replaced while the probe ran; a
             # stall on the old one says nothing about the new one.
             if generation != self._generation or self._state is not _State.CONNECTED:
-                return
+                return False
+            if stalled_since is None:
+                return True
+            if root is not None:
+                if root.generation != generation:
+                    root.generation = generation
+                    root.stalls = 0
+                    root.last_stall_at = float("-inf")
+                if not root.closed and stalled_since > root.last_stall_at:
+                    root.stalls += 1
+                    root.last_stall_at = time.monotonic()
+                    if root.stalls >= self._stall_limit:
+                        root.retry_at = root.last_stall_at + self.retry_interval
+                        self._cond.notify_all()
+                        self.logger.warning(
+                            "SSH member %s: requests timed out on a live connection; "
+                            "backing off this root", root.name)
+                return True
             if stalled_since <= self._last_stall_at:
-                return  # part of a burst already counted
+                return True  # part of a burst already counted
             self._stalls += 1
             self._last_stall_at = time.monotonic()
             stalls = self._stalls
@@ -726,12 +885,13 @@ class MemberConnection:
         if closables is None:
             self.logger.debug("SSH member %s: transport answered a probe after %r",
                               self.name, exc)
-            return
+            return True
         self.logger.warning(
             "SSH member %s: %d requests in a row timed out while the connection "
             "answered (last: %r); marking it unavailable", self.name, stalls, exc)
         self._close_all(closables)
         self._notify_availability(False)
+        return False
 
     def check(self, reason: BaseException) -> None:
         """Probe the current transport; close it if it does not answer.
@@ -745,11 +905,12 @@ class MemberConnection:
         self._probe(generation, reason)
 
     def _after_error(self, generation: int, verdict: _Verdict, exc: BaseException,
-                     stalled_since: Optional[float] = None) -> None:
+                     stalled_since: Optional[float] = None,
+                     root: Optional[RootAvailability] = None) -> bool:
         if verdict is _Verdict.TRANSPORT:
             self._fail_transport(generation, exc)
-        elif verdict is _Verdict.PROBE:
-            self._probe(generation, exc, stalled_since)
+            return False
+        return self._probe(generation, exc, stalled_since, root)
 
     def _shrink_locked(self, generation: int, kind: str, pending: int = 0) -> None:
         """A channel was refused: cap the pool at what the server allowed.
@@ -820,7 +981,8 @@ class MemberConnection:
         factory = self._sftp_client_factory or paramiko.SFTPClient
         return factory(chan)
 
-    def acquire_sftp(self, timeout: float) -> SFTPLease:
+    def acquire_sftp(self, timeout: float, *,
+                     root: Optional[RootAvailability] = None) -> SFTPLease:
         """Lease an SFTP channel for one operation; release it with release().
 
         timeout is the channel timeout for the operation. A thread that
@@ -828,6 +990,7 @@ class MemberConnection:
         """
         owner = threading.get_ident()
         with self._cond:
+            self._check_root_locked(root)
             held = self._held.get(owner)
             if held is not None:
                 if held.generation != self._generation:
@@ -840,10 +1003,12 @@ class MemberConnection:
                 held._set_timeout(timeout)
                 return held
         interactive = is_interactive_request()
-        with self._sftp_waiter(interactive):
-            lease = self._acquire_new_sftp(interactive, owner)
+        with self._sftp_waiter(interactive, owner):
+            lease = self._acquire_new_sftp(interactive, owner, root)
         lease.depth = 1
         try:
+            with self._cond:
+                self._check_root_locked(root)
             lease._set_timeout(timeout)
         except BaseException as exc:
             self.release(lease, exc)
@@ -851,12 +1016,12 @@ class MemberConnection:
         return lease
 
     @contextmanager
-    def _sftp_waiter(self, interactive: bool):
+    def _sftp_waiter(self, interactive: bool, owner: int):
         with self._cond:
             if interactive:
                 self._interactive_sftp_waiters += 1
             else:
-                self._bulk_sftp_waiters += 1
+                self._bulk_sftp_waiters[owner] = None
         try:
             yield
         finally:
@@ -864,14 +1029,19 @@ class MemberConnection:
                 if interactive:
                     self._interactive_sftp_waiters -= 1
                 else:
-                    self._bulk_sftp_waiters -= 1
+                    self._bulk_sftp_waiters.pop(owner, None)
                 self._cond.notify_all()
+
+    def _finish_bulk_turn_locked(self, interactive: bool, owner: int) -> None:
+        if not interactive:
+            del self._bulk_sftp_waiters[owner]
+            self._cond.notify_all()
 
     def _sftp_turn_allowed_locked(self, interactive: bool) -> bool:
         if not self._reserve_lost(self._sftp_cap):
             return True
         if interactive:
-            return (self._bulk_sftp_waiters == 0
+            return (not self._bulk_sftp_waiters
                     or self._interactive_sftp_turns < _SFTP_INTERACTIVE_BURST)
         return (self._interactive_sftp_waiters == 0
                 or self._interactive_sftp_turns >= _SFTP_INTERACTIVE_BURST)
@@ -882,7 +1052,8 @@ class MemberConnection:
         else:
             self._interactive_sftp_turns = 0
 
-    def _acquire_new_sftp(self, interactive: bool, owner: int) -> SFTPLease:
+    def _acquire_new_sftp(self, interactive: bool, owner: int,
+                          root: Optional[RootAvailability]) -> SFTPLease:
         deadline = self._deadline(interactive)
         capacity_deadline = None
         cancel_probe = current_capacity_cancel_probe() if not interactive else None
@@ -911,8 +1082,12 @@ class MemberConnection:
         refusals_left = 2
         while True:
             with self._cond:
+                if not interactive:
+                    # A slot reservation counts as admission. If opening
+                    # that channel fails, retry from the back of the queue.
+                    self._bulk_sftp_waiters.setdefault(owner, None)
                 generation_before = self._generation
-                transport, generation = self._transport_locked(deadline)
+                transport, generation = self._transport_locked(deadline, root)
                 if generation != generation_before:
                     connects_left -= 1
                     if connects_left < 0:
@@ -923,11 +1098,17 @@ class MemberConnection:
                     if reason:
                         raise BulkCapacityCancelled(
                             f"SSH member {self.name}: {reason} ended during bulk capacity wait")
-                lease = self._take_idle_locked(interactive, owner)
-                if lease is not None:
-                    report_grant()
-                    return lease
-                if not self._can_open_locked(interactive):
+                if capacity_deadline is not None and time.monotonic() >= capacity_deadline:
+                    raise BulkCapacityTimeout(
+                        f"SSH member {self.name}: no bulk SFTP capacity came free")
+                turn = interactive or owner == next(iter(self._bulk_sftp_waiters))
+                if turn:
+                    lease = self._take_idle_locked(interactive, owner)
+                    if lease is not None:
+                        self._finish_bulk_turn_locked(interactive, owner)
+                        report_grant()
+                        return lease
+                if not turn or not self._can_open_locked(interactive):
                     if not interactive:
                         if self.bulk_capacity_wait_timeout is None:
                             # Poll only inside an actual FUSE callback: libfuse
@@ -976,6 +1157,7 @@ class MemberConnection:
                             raise MemberUnavailable(
                                 f"SSH member {self.name}: no SFTP channel came free")
                     continue
+                self._finish_bulk_turn_locked(interactive, owner)
                 self._sftp_open += 1
                 self._record_sftp_turn_locked(interactive)
                 if not interactive:
@@ -1017,7 +1199,7 @@ class MemberConnection:
                     if self.is_current(generation):
                         raise
                     continue
-                if transport.is_active() and not _is_open_timeout(exc):
+                if transport.is_active() and not is_channel_open_timeout(exc):
                     raise  # the transport is fine; the open was rejected
                 # The open got no reply in time, or found the transport gone.
                 self._fail_transport(generation, exc)
@@ -1047,6 +1229,7 @@ class MemberConnection:
         lease.owner = owner
         lease.verdict = _Verdict.HEALTHY
         lease.error = None
+        lease.error_root = None
         lease.stalled_since = None
         lease.acquired_at = time.monotonic()
         self._record_sftp_turn_locked(interactive)
@@ -1060,7 +1243,8 @@ class MemberConnection:
             return False
         return interactive or self._bulk_leased < self._bulk_limit()
 
-    def release(self, lease: SFTPLease, exc: Optional[BaseException] = None) -> None:
+    def release(self, lease: SFTPLease, exc: Optional[BaseException] = None, *,
+                root: Optional[RootAvailability] = None) -> None:
         """Return a lease; exc is what the operation raised, if anything."""
         verdict = _verdict(exc)
         closables = []
@@ -1069,6 +1253,7 @@ class MemberConnection:
                 lease.verdict = verdict
             if verdict >= _Verdict.PROBE and lease.error is None:
                 lease.error = exc
+                lease.error_root = root
                 if isinstance(exc, socket.timeout):
                     lease.stalled_since = lease._request_start()
             lease.depth -= 1
@@ -1087,15 +1272,19 @@ class MemberConnection:
                     self._idle.append(lease)
             else:
                 closables.append(lease.client)
-            if exc is None and lease.verdict is _Verdict.HEALTHY:
-                self._stalls = 0
+            if (exc is None and lease.verdict is _Verdict.HEALTHY
+                    and lease.generation == self._generation):
+                if root is None:
+                    self._stalls = 0
+                elif root.generation == self._generation:
+                    root.stalls = 0
             final_verdict = lease.verdict
             final_error = lease.error
             self._cond.notify_all()
         self._close_all(closables)
         if final_verdict >= _Verdict.PROBE and final_error is not None:
             self._after_error(lease.generation, final_verdict, final_error,
-                              lease.stalled_since)
+                              lease.stalled_since, lease.error_root)
 
     @contextmanager
     def sftp(self, timeout: float) -> Iterator[paramiko.SFTPClient]:
@@ -1112,16 +1301,21 @@ class MemberConnection:
     # Exec channels
     # ------------------------------------------------------------------ #
     @contextmanager
-    def exec_channel(self, timeout: float) -> Iterator[paramiko.Channel]:
+    def exec_channel(self, timeout: float, *,
+                     root: Optional[RootAvailability] = None,
+                     command_deadline: Optional[float] = None) -> Iterator[paramiko.Channel]:
         """Open a session channel for one command; it is closed afterwards.
 
-        A refused channel shrinks the pool and raises MemberUnavailable; the
-        member stays available.
+        On refusal, reclaim an idle SFTP slot for one retry on this transport.
+        An unrecovered refusal raises MemberUnavailable without marking the pool down.
         """
         deadline = self._deadline(is_interactive_request())
+        if command_deadline is None:
+            command_deadline = time.monotonic() + timeout
+        retry_deadline = min(deadline, command_deadline)
         with self._cond:
             while True:
-                transport, generation = self._transport_locked(deadline)
+                transport, generation = self._transport_locked(deadline, root)
                 if self._exec_open < self._exec_cap:
                     self._exec_open += 1
                     break
@@ -1133,19 +1327,39 @@ class MemberConnection:
         chan = None
         body_error: Optional[BaseException] = None
         try:
-            try:
-                chan = transport.open_session(timeout=self.connect_timeout)
-            except paramiko.ChannelException as exc:
-                with self._cond:
-                    self._shrink_locked(generation, "exec", pending=1)
-                    closables = self._trim_idle_locked()
-                self._close_all(closables)
-                raise MemberUnavailable(
-                    f"SSH member {self.name}: the server refused an exec channel") from exc
-            except Exception as exc:
-                if not transport.is_active() or _is_open_timeout(exc):
-                    body_error = exc
-                raise
+            open_timeout = self.connect_timeout
+            for attempt in range(2):
+                try:
+                    chan = transport.open_session(timeout=open_timeout)
+                    break
+                except paramiko.ChannelException as exc:
+                    refusal = MemberUnavailable(
+                        f"SSH member {self.name}: the server refused an exec channel")
+                    if attempt:
+                        raise refusal from exc
+                    with self._cond:
+                        self._shrink_locked(generation, "exec", pending=1)
+                        if (generation != self._generation or not transport.is_active()
+                                or not self._root_available_locked(root)
+                                or not self._idle or time.monotonic() >= retry_deadline):
+                            raise refusal from exc
+                        # The SFTP cap has a floor of one. Even a channel at
+                        # that floor can hold the server's only session slot.
+                        idle = self._idle.pop(0)
+                        self._sftp_open -= 1
+                    _close_quietly(idle.client)
+                    with self._cond:
+                        remaining = retry_deadline - time.monotonic()
+                        if (generation != self._generation or not transport.is_active()
+                                or not self._root_available_locked(root) or remaining <= 0):
+                            raise refusal from exc
+                        open_timeout = min(self.connect_timeout, remaining)
+                except Exception as exc:
+                    if not transport.is_active() or is_channel_open_timeout(exc):
+                        body_error = exc
+                    raise
+            with self._cond:
+                self._check_root_locked(root)
             chan.settimeout(timeout)
             try:
                 yield chan
@@ -1164,10 +1378,13 @@ class MemberConnection:
                     # The open itself got no reply or found the transport gone.
                     verdict = _Verdict.TRANSPORT
                 if verdict >= _Verdict.PROBE:
-                    self._after_error(generation, verdict, body_error)
+                    answered = self._after_error(generation, verdict, body_error)
+                    if isinstance(body_error, CommandTimeout) and not answered:
+                        raise socket.timeout(str(body_error)) from body_error
 
-    def run_command(self, command: str, timeout: float) -> Tuple[Optional[int], bytes]:
-        """Run command on an exec channel; return (exit status or None, stdout).
+    def run_command(self, command: str, timeout: float, *,
+                    root: Optional[RootAvailability] = None) -> Tuple[int, bytes]:
+        """Run command on an exec channel; return (exit status, stdout).
 
         The whole command, its output and its exit status are bounded by one
         timeout, and output above MAX_COMMAND_OUTPUT is refused. Stderr is not
@@ -1181,65 +1398,8 @@ class MemberConnection:
                 raise socket.timeout(f"command did not finish within {timeout}s")
             return left
 
-        transport = None
-        try:
-            with self.exec_channel(timeout) as chan:
-                transport = chan.get_transport()
-                return self._run_started(chan, command, remaining)
-        except CommandTimeout as exc:
-            # exec_channel probed the transport on the way out; one the probe
-            # dropped (a half-open connection) was the cause, not the command.
-            if not self._is_current_transport(transport):
-                raise socket.timeout(str(exc)) from exc
-            raise
-
-    def _is_current_transport(self, transport) -> bool:
-        with self._cond:
-            return (
-                transport is not None
-                and self._state is _State.CONNECTED
-                and self._transport is transport
-            )
-
-    @staticmethod
-    def _run_started(chan, command: str, remaining) -> Tuple[Optional[int], bytes]:
-        """run_command's body on an open exec channel."""
-        run_bounded(chan, remaining(), lambda: chan.exec_command(command))
-        transport = chan.get_transport()
-        chunks = []
-        size = 0
-        try:
-            while True:
-                chan.settimeout(remaining())
-                data = chan.recv(32768)
-                if not data:
-                    break
-                size += len(data)
-                if size > MAX_COMMAND_OUTPUT:
-                    raise RuntimeError(
-                        f"command output exceeds {MAX_COMMAND_OUTPUT} bytes")
-                chunks.append(data)
-            status = chan.exit_status if chan.status_event.wait(remaining()) else None
-        except socket.timeout as exc:
-            # The command was started; a timeout from here on is the
-            # command's unless the transport is gone (a connect or channel
-            # open that timed out never gets this far; run_command rechecks
-            # after the pool's probe, for a transport that only looked alive).
-            if transport is not None and transport.is_active():
-                raise CommandTimeout(str(exc)) from exc
-            raise
-        if (transport is not None and not transport.is_active()) or (
-            status == -1 and not getattr(chan, "eof_received", True)
-        ):
-            # paramiko closes the channels of a transport that died: recv
-            # returns b"" and the status event fires with no exit status.
-            # It does so before it marks the transport inactive, so a reader
-            # woken in between sees it active; a server that closed the
-            # channel itself sent EOF first. Not an answer from the member.
-            # (A transport that dies just after a command finished turns
-            # its answer into this error too: a retry, the safe direction.)
-            raise EOFError("the transport closed during the command")
-        return status, b"".join(chunks)
+        with self.exec_channel(timeout, root=root, command_deadline=end) as chan:
+            return run_channel_command(chan, command, remaining)
 
     # ------------------------------------------------------------------ #
     # Introspection for tests and diagnostics

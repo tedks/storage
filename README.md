@@ -156,13 +156,12 @@ workers exit after 30 seconds idle. The configured maximum must be at least
 `workers`, and both must be within the smallest limit that applies: 32 with
 local members only; 8 when any member is remote (rsync uploads share one
 OpenSSH connection per host, which also carries the remote watcher, under
-the usual ten-session OpenSSH limit); and for each `ssh://` member, its
-background SFTP channels (the four SFTP channels each `ssh://` member opens
-at most, less the one kept for interactive calls: 3; neither is a mount
-option today). An `ssh://` member's uploads share those
-channels with its other background work, in the Paramiko connection that
-foreground reads also use, so more workers would only wait for a channel,
-each holding its file's upload lock. `rsync://` uploads use the separate
+the usual ten-session OpenSSH limit); and the background SFTP capacity
+of each Paramiko connection handling `ssh://` uploads (three of its four
+default SFTP channels, with one held for interactive calls). Uploads share
+that connection with other background work and with foreground reads from
+every root using it. Extra workers would wait for a channel while holding
+their files' upload locks. `rsync://` uploads use the separate
 OpenSSH connection. These limits come from configuration, not a probe of
 the server: one that grants fewer sessions, or other background calls on
 the same channels, can still make uploads wait, and servers configured with
@@ -342,6 +341,13 @@ with streaming disabled.
 When no worker can start, a readerless fill is discarded. A worker must
 confirm even a fully fetched file with its member before publishing it.
 
+For a cold streaming open, recent lookup and directory results can identify
+which member to ask first. The selected member supplies a fresh stat. A
+complete fresh record of absence can answer `ENOENT`; a missing response
+from a member still leaves that member's copy unknown. When a read or stat
+loses its SFTP channel and the SSH transport still answers, Storage makes
+one more attempt on another channel.
+
 SSH read-ahead and retained fills use bulk SFTP capacity, as do rsync
 members' range reads. A worker claims bytes only after getting a bulk
 channel, so a waiting worker leaves those bytes available to foreground
@@ -376,14 +382,12 @@ again. The member's size and mtime are recorded when the file is fetched or
 synced, and each check compares against them; they are also kept in a
 read-only `user.storage.member_stat` xattr on the cached file. Check times
 are kept in memory, so after a restart each cached file is checked at its
-first open. Each check is a remote round trip on the single FUSE thread:
-the first open after a member silently drops off can wait for the SSH
-connect timeout (10 s by default) three times over (the request, a probe
-of the connection, and a reconnect) before the member is marked
-unavailable. A member whose connection still answers while its requests
-time out (a hung remote disk) costs the request and a probe each time,
-and is marked unavailable after two such timeouts in a row. Walking a large cached tree after the age costs one
-round trip per file.
+first open. With the default Paramiko transport, the first open after a
+member silently drops off can spend the SSH connect timeout (10 s by
+default) on each of the request, a connection probe and a reconnect.
+When the connection answers but the member repeatedly times out, Paramiko
+backs off that root after two consecutive stalls. Walking a large cached
+tree after the age costs one round trip per file.
 
 Directory listings follow the same policy. With watchers off, a listing
 is fresh for `readdir_ttl` seconds (default: `revalidate_after`, so 60):
@@ -421,6 +425,20 @@ stat'd rather than answered from it); a directory's own invalidation, which
 a watcher event makes for the event's parent, still keeps it from being
 published. At most 4096 directories keep a listing, the least recently used
 going first, which bounds the memory a mount with watchers uses.
+
+Independent foreground directory scans can use separate SFTP channels on the
+same connection. A large scan in one tab can run alongside another tab when the
+connection has spare channels. A new request waits if all four default SFTP
+channels are already serving interactive requests. The reserve protects
+against bulk work. Background listing refreshes remain serial per member.
+
+On a multi-member mount, `--progressive-listings` (profile `progressive_listings = true`)
+returns a cold listing after the first member succeeds, including an empty result.
+Concurrent opens share the scan. Each later response updates the directory for its
+next enumeration. A program that enumerates once can see a partial union. Use the
+default for tools that need a complete first pass. Directory lookups and writes
+keep their usual member precedence. An already-open file manager needs a refresh
+or a supported desktop notification to enumerate again.
 
 Member requests for a browse of one directory, 2 SSH members, 20 entries,
 a 6 s window (the remote gate's `test_mounted_browse_request_budget`):
@@ -516,11 +534,37 @@ SSH member no longer shows as the directory or file it names on that host.
 A name that was cached before this changed keeps its cached view until it
 is evicted.
 
+#### OpenSSH transport
+
+Set `ssh_transport = "openssh"` in a mount profile to carry SFTP, remote
+commands, rsync uploads and inotify watches over one authenticated SSH
+connection per compatible identity. Storage groups roots by the configured
+SSH host token, user, port, key and connection settings. An alias can carry
+its own routing or trust settings in your OpenSSH config. OpenSSH
+authenticates in batch mode using keys or an agent. The server's host key
+must already be trusted in the configured known-hosts files. Storage
+refuses unknown or changed keys and leaves existing host keys intact.
+
+On connection, Storage checks up to six simultaneous sessions, the total
+default Paramiko session budget. At two
+or more sessions it keeps a slot available for foreground operations.
+A host must allow at least three sessions for Storage to run its watcher
+alongside foreground operations and transfers. With a single session,
+foreground and bulk operations take turns. Pull revalidation bounds the
+listing age even when the watch is unavailable. The same-filesystem check
+can briefly authenticate before the mount starts serving and closes its
+probe before that serving connection opens.
+
+OpenSSH uses the configured operation timeouts and the owned master's
+failure signal. Automatic per-root backoff after confirmed remote stalls
+is currently a Paramiko feature.
+
+Profiles that omit the selector use `ssh_transport = "paramiko"`.
+
 #### SSH host keys
 
 There is no host-key setting yet: host-key verification is not configurable,
-and the three SSH code paths behave as follows. Which ones a mount uses
-depends on its members:
+and the default `paramiko` transport uses the following SSH paths:
 
 - **`ssh://` members** use paramiko (`SSHBackend`) for everything: reads,
   metadata and writes. It uses `AutoAddPolicy` without loading any
@@ -534,15 +578,26 @@ depends on its members:
   directory operations, and the system `ssh` (through `rsync -e`, with
   `StrictHostKeyChecking=accept-new`) for uploads.
 - **Remote watchers** (`enable_watchers`, off by default) run the system
-  `ssh` with `StrictHostKeyChecking=accept-new` for every remote member.
+  `ssh` with `StrictHostKeyChecking=accept-new`, grouping compatible roots
+  into one watcher session.
+- Within one mount, the Paramiko work of `ssh://` and `rsync://` members
+  with the same configured host, port, login, authentication and connection
+  settings shares one authenticated connection. The SFTP and command
+  channel limits apply to all of its roots together. The connection uses
+  TCP_NODELAY to reduce delay for small interactive requests during bulk
+  transfers. Each root still has
+  its own files, availability, member name and replication role. A startup
+  same-filesystem check reuses a temporary connection for that login and
+  reconnects after a lost probe. All temporary connections close before
+  the serving connection opens.
 - Those system `ssh` runs share one OpenSSH connection per host and user
   (`ControlMaster=auto`, bounded by `ControlPersist=60`), so an upload does
   not handshake again and a watcher rides the same connection. The sockets
   live in a private directory made for the mount (under `XDG_RUNTIME_DIR`
-  when set) and are removed at unmount; the shared connection is one more
-  TCP connection to the member, apart from the SFTP transport's, and an
-  rsync that times out or loses its connection ends it so the next upload
-  starts fresh. `STORAGE_SSH_MUX=0` turns sharing off.
+  when set) and are removed at unmount. The active OpenSSH master adds a
+  second TCP connection for that login alongside Paramiko. If an rsync
+  upload times out or loses the connection, Storage resets that master so
+  the next upload starts fresh. `STORAGE_SSH_MUX=0` turns sharing off.
 
 `accept-new` adds an unseen host to `~/.ssh/known_hosts` of the user running
 the mount without asking and without showing anything (the output is only
@@ -845,7 +900,8 @@ has been run against a real host since the field use above.
 
 Implemented:
 
-- Local, SSH/SFTP and rsync storage members (SFTP for reads, rsync for writes); one SSH connection per member, its requests multiplexed over a small pool of SFTP channels
+- Local, SSH/SFTP and rsync storage members (SFTP for reads, rsync for writes); one Paramiko connection per compatible SSH identity within the mount, with a shared pool of SFTP channels
+- Opt-in mount-owned OpenSSH transport shares the authenticated connection across compatible roots for SFTP, commands, rsync, and remote watches
 - Directory listings fresh for `revalidate_after` and refreshed in the background after it, answering `stat` and missing names without a member round trip
 - Local cache with LRU eviction, revalidated against the member on open (`revalidate_after`); streaming cold reads with background prefetch that stops when readers close early (`streaming_keep_after_close`)
 - Member timestamps and stat attributes preserved on regular-file cache fills, including streaming reads. Legacy CLEAN cache entries report recovered source mtime when their recorded evidence agrees.

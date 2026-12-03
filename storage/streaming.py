@@ -20,7 +20,9 @@ from .backends.base import (
 )
 from .backends.local import NOREPLACE_UNSUPPORTED
 from .backends.local import rename_noreplace as _rename_noreplace
-from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error
+from .backends.ssh_pool import (
+    BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error, member_failure_errno,
+)
 from .cache_metadata import (
     PREFIX_XATTR, FillAction, MemberVersion, confirm_member_stat, copy_member_attributes,
     fill_action, streaming_prefix_marker,
@@ -156,24 +158,8 @@ def streaming_read_errno(exc: Exception) -> int:
     """
     if isinstance(exc, FileNotFoundError):
         return errno.ESTALE
-    error = streaming_errno(exc)
+    error = member_failure_errno(exc)
     return errno.ESTALE if error == errno.ENOENT else error
-
-
-def streaming_errno(exc: Exception) -> int:
-    if isinstance(exc, BulkCapacityCancelled):
-        return errno.EINTR
-    if isinstance(exc, BulkCapacityTimeout):
-        return errno.EAGAIN
-    if isinstance(exc, OSError) and exc.errno:
-        return exc.errno
-    if isinstance(exc, TimeoutError):
-        return errno.ETIMEDOUT
-    if isinstance(exc, ConnectionError) or is_connection_error(exc):
-        return errno.EHOSTUNREACH
-    if isinstance(exc, MemoryError):
-        return errno.ENOMEM
-    return errno.EIO
 
 
 def _unique_control_fields(pairs):
@@ -291,8 +277,8 @@ class _DownloadPool:
     bounded by its connect deadline), never on a bulk channel. Local turns are taken first
     (at most ACTIVE_DOWNLOAD_BURST in a row while a range read is runnable)
     and neither count against nor wait for the member's bulk ceiling.
-    In automatic mode the member's range ceiling plus one bounds the
-    combined worker demand. Even a member with no bulk capacity can
+    In automatic mode the capacity scope's range ceiling plus one bounds
+    combined worker demand. Even a scope with no bulk capacity can
     publish, and releasing a range slot for publication cannot grow the
     pool once per completed file.
     """
@@ -314,19 +300,19 @@ class _DownloadPool:
         # Publication turns taken in a row while a range read was runnable.
         self.local_turns = 0
         self.closing = False
-        # Members with runnable sessions and no free worker; see
+        # Capacity scopes with runnable sessions and no free worker; see
         # _refresh_contention.
         self.contended: frozenset = frozenset()
 
-    def _member_loads(self):
-        """Count all turns and ranged turns separately by member."""
+    def _capacity_loads(self):
+        """Count all turns and ranged turns separately by capacity scope."""
         turns = Counter()
         ranged = Counter()
         for session, local in self.running.items():
-            member = session.backend.name
-            turns[member] += 1
+            scope = session.backend.io_capacity_scope()
+            turns[scope] += 1
             if not local:
-                ranged[member] += 1
+                ranged[scope] += 1
         return turns, ranged
 
     def _member_capacity(self, session):
@@ -346,29 +332,29 @@ class _DownloadPool:
     def _turn_fits(self, session, local, turns, ranged):
         if local and self.limit is not None:
             return True
-        member = session.backend.name
+        scope = session.backend.io_capacity_scope()
         capacity = self._member_capacity(session)
         if self.limit is None:
             # A drop in bulk capacity can leave old range turns running.
             # Keep a publication slot available even during that drain.
-            worker_capacity = max(capacity, ranged[member]) + 1
-            if turns[member] >= worker_capacity:
+            worker_capacity = max(capacity, ranged[scope]) + 1
+            if turns[scope] >= worker_capacity:
                 return False
-        return local or capacity is None or ranged[member] < capacity
+        return local or capacity is None or ranged[scope] < capacity
 
     def _eligible(self, *, reserve=False):
         # Growth reserves a slot for each counted session. Contention
         # reports every kind of turn that could take the next slot.
-        turns, ranged = self._member_loads()
+        turns, ranged = self._capacity_loads()
         for session, (_, local) in self.ready.items():
             if not self._turn_fits(session, local, turns, ranged):
                 continue
             yield session
             if reserve:
-                member = session.backend.name
-                turns[member] += 1
+                scope = session.backend.io_capacity_scope()
+                turns[scope] += 1
                 if not local:
-                    ranged[member] += 1
+                    ranged[scope] += 1
 
     def _grow(self):
         demand = len(self.running) + sum(1 for _ in self._eligible(reserve=True))
@@ -440,7 +426,7 @@ class _DownloadPool:
             self.condition.notify_all()
 
     def _refresh_contention(self):
-        """Publish the members whose runnable work is waiting for a worker.
+        """Publish the capacity scopes whose runnable work is waiting for a worker.
 
         Caller holds self.condition. Read without the lock by a turn's
         bulk-capacity probe (see StreamingReadManager._bulk_wait_probe),
@@ -448,7 +434,7 @@ class _DownloadPool:
         that lock (background_range_capacity) under its own, so the probe
         must not take this one. A frozenset is replaced, never mutated, so
         a reader sees one whole snapshot. Queued publication-only work is
-        published as (LOCAL_PUBLICATION, member).
+        published as (LOCAL_PUBLICATION, scope).
 
         Saturation is measured against the live threads as well as the
         limit: a pool whose growth failed (a thread could not start) has no
@@ -459,11 +445,10 @@ class _DownloadPool:
         if len(self.running) < workers:
             self.contended = frozenset()
         else:
-            self.contended = frozenset(
-                (LOCAL_PUBLICATION, session.backend.name) if self.ready[session][1]
-                else session.backend.name
-                for session in self._eligible()
-            )
+            scopes = ((session.backend.io_capacity_scope(), self.ready[session][1])
+                      for session in self._eligible())
+            self.contended = frozenset((LOCAL_PUBLICATION, scope) if local else scope
+                                       for scope, local in scopes)
 
     def unstaffed(self, session):
         """Whether the session is queued while the pool has no worker thread.
@@ -500,7 +485,7 @@ class _DownloadPool:
         with self.condition:
             if self.threads or (self.limit is not None and len(self.running) >= self.limit):
                 return None
-            turns, ranged = self._member_loads()
+            turns, ranged = self._capacity_loads()
             if session is None:
                 session = next((queued for queued, (_, local) in self.ready.items()
                                 if local and self._turn_fits(queued, True, turns, ranged)), None)
@@ -518,7 +503,7 @@ class _DownloadPool:
         with self.condition:
             if self.running.get(session) is False:
                 self.running[session] = True
-                # A member slot came free: a queued range read may now run.
+                # A range slot came free: a queued read may now run.
                 self._grow()
                 self._refresh_contention()
                 self.condition.notify_all()
@@ -531,9 +516,9 @@ class _DownloadPool:
         if self.limit is not None and len(self.running) >= self.limit:
             return None
         local = active = closed = None
-        # Member headroom is based on in-flight work. Each priority gets
+        # Transport headroom is based on in-flight work. Each priority gets
         # its first choice of that headroom before either is selected.
-        turns, ranged = self._member_loads()
+        turns, ranged = self._capacity_loads()
         for session, (has_reader, is_local) in self.ready.items():
             if local is not None and active is not None and closed is not None:
                 break
@@ -1463,7 +1448,7 @@ class StreamingReadManager:
                 )
                 transient.extend(uncached)
             except Exception as exc:
-                self.logger.warning("streaming foreground range failed errno=%d", streaming_errno(exc))
+                self.logger.warning("streaming foreground range failed errno=%d", member_failure_errno(exc))
                 with session.lock:
                     if session.error is None:
                         session.error = exc
@@ -2262,10 +2247,9 @@ class StreamingReadManager:
 
         After DOWNLOAD_TURN_YIELD_SECONDS of the turn's wait with other
         work waiting for a worker, the stat gives up and the turn queues
-        the publication again behind that work. Other work means another
-        member's session or publication: a publication on the same member
-        needs the same channel, so it is no reason to yield (two of them
-        would trade the worker forever).
+        the publication again behind that work. A session or publication
+        sharing the same transport needs the same channel capacity, so it
+        is no reason to yield and trade the worker back and forth.
 
         The wait is bounded across yields by the member's
         interactive_wait_budget (its connect deadline): a yielded turn's
@@ -2278,8 +2262,8 @@ class StreamingReadManager:
         each attempt waits out the member's own deadline.
         """
         pool = self._download_pool
-        member = session.backend.name
-        own_publications = (LOCAL_PUBLICATION, member)
+        scope = session.backend.io_capacity_scope()
+        own_publications = (LOCAL_PUBLICATION, scope)
         budget = session.backend.interactive_wait_budget()
         # Acquisition token -> its measured wait, for this turn. Touched
         # only by the turn's own thread (the acquiring one).
@@ -2299,7 +2283,7 @@ class StreamingReadManager:
                 session.confirmation_timed_out = True
                 return "streaming publication's channel wait budget"
             if (turn_waited >= DOWNLOAD_TURN_YIELD_SECONDS
-                    and pool.contended - {member, own_publications}):
+                    and pool.contended - {scope, own_publications}):
                 session.confirmation_waited += turn_waited
                 return "streaming publication yielded to other work"
             return None
@@ -2323,20 +2307,19 @@ class StreamingReadManager:
         turn waits, and a complete file needs no bulk channel, only
         publication (whose confirming stat is an interactive request).
         Otherwise it ends a wait that has lasted DOWNLOAD_TURN_YIELD_SECONDS
-        while other work has no worker: another member's runnable session,
-        or a queued publication on any member. Without that, every worker
-        can sit behind one member's bulk leases (held by sync, say) while
-        files on other members get no turn. The yielded session claimed no
-        range and is queued again behind the work it yielded to. Two
-        members that are both out of leases trade the worker once per
-        interval.
+        while other work has no worker: a runnable session with separate
+        channel capacity, or a queued publication. Without that, every
+        worker can sit behind one transport's bulk leases (held by sync,
+        say) while other transports get no turn. The yielded session
+        claimed no range and is queued again behind the work it yielded to.
+        Two transports that are out of leases trade the worker once per interval.
 
         restart starts the interval again; the turn calls it once it holds
         a lease, so an acquisition retried after a lost connection is not
         charged for the earlier wait.
         """
         pool = self._download_pool
-        member = session.backend.name
+        scope = session.backend.io_capacity_scope()
         waiting_since = None
 
         def probe():
@@ -2348,7 +2331,7 @@ class StreamingReadManager:
             now = time.monotonic()
             if waiting_since is None:
                 waiting_since = now
-            elif now - waiting_since >= DOWNLOAD_TURN_YIELD_SECONDS and pool.contended - {member}:
+            elif now - waiting_since >= DOWNLOAD_TURN_YIELD_SECONDS and pool.contended - {scope}:
                 return "streaming turn yielded to other work"
             return None
 
@@ -2460,7 +2443,7 @@ class StreamingReadManager:
                     self._unregister_and_unlink(session)
                 self._record_streaming_stat("streaming_failed_sessions_replaced")
                 self.logger.info(
-                    "streaming replacing failed session errno=%d", streaming_errno(session.error),
+                    "streaming replacing failed session errno=%d", member_failure_errno(session.error),
                 )
                 return None
             session.refcount += 1
@@ -2479,7 +2462,7 @@ class StreamingReadManager:
         return True
 
     def report_open_error(self, reason: str, exc: Exception):
-        error = streaming_errno(exc)
+        error = member_failure_errno(exc)
         if error in (errno.EMFILE, errno.ENFILE):
             reason = "descriptors"
         elif error == errno.ENOSPC and reason in ("cache_prepare", "cache_register", "cache_open"):
@@ -2581,7 +2564,7 @@ class StreamingReadManager:
             # recompute the file).
             if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
                 return StreamingOpen.CACHED
-            raise StreamSourceError(streaming_errno(exc), "streaming source probe failed") from exc
+            raise StreamSourceError(member_failure_errno(exc), "streaming source probe failed") from exc
         if source is None:
             if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
                 return StreamingOpen.CACHED

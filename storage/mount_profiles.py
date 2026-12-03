@@ -7,7 +7,7 @@ import re
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from .backends.local import LocalBackend
-from .backends.ssh import SSHBackend
+from .backends.ssh import SSHBackend, SSHTransportRegistry
 from .checksum_queue import DEFAULT_CHECKSUM_REVERIFY_INTERVAL
 from .foreground_admission import validate_cap
 from .namespace import DEFAULT_LISTING_MAX_STALE
@@ -77,6 +77,8 @@ class ResolvedMountConfig:
     # A size string, or a TOML integer of bytes; parse_read_ahead_window
     # validates either form when the mount starts.
     streaming_read_ahead_window: Optional[Union[str, int]] = None
+    progressive_listings: bool = False
+    ssh_transport: str = "paramiko"
 
     @property
     def member_specs(self) -> Tuple[str, ...]:
@@ -94,6 +96,7 @@ class ResolvedMemberConfig:
     member_display_names: Tuple[Optional[str], ...] = ()
     # The profile's mountpoint as configured; None without a profile.
     mountpoint: Optional[str] = None
+    ssh_transport: str = "paramiko"
 
 
 def default_mount_config_paths() -> Tuple[Path, ...]:
@@ -349,6 +352,7 @@ def create_storage_members(
     member_names: Optional[Sequence[str]] = None,
     display_names: Optional[Sequence[Optional[str]]] = None,
     bulk_capacity_wait_timeout: Optional[float] = None,
+    ssh_transport: str = "paramiko",
 ):
     backends = {}
     resolved_names = tuple(member_names) if member_names is not None else _default_member_names(member_specs)
@@ -364,6 +368,7 @@ def create_storage_members(
         raise click.ClickException("Duplicate display name")
     labels = tuple(label.strip() if label is not None else None for label in labels)
 
+    transport_registry = SSHTransportRegistry()
     local_index = 0
     remote_index = 0
     for index, (name, spec) in enumerate(zip(resolved_names, member_specs)):
@@ -393,7 +398,11 @@ def create_storage_members(
                         username=username,
                         key_filename=key_file,
                         speed_priority=priority,
-                        control_sockets=shared_control_sockets(),
+                        transport_registry=transport_registry,
+                        ssh_transport=ssh_transport,
+                        port=None if ssh_transport == "openssh" else 22,
+                        control_sockets=(shared_control_sockets() if ssh_transport == "paramiko" else None),
+                        bulk_capacity_wait_timeout=bulk_capacity_wait_timeout,
                     )
                     backend.display_name = labels[index]
                     if announce:
@@ -409,6 +418,9 @@ def create_storage_members(
                         username=username,
                         key_filename=key_file,
                         speed_priority=priority,
+                        transport_registry=transport_registry,
+                        ssh_transport=ssh_transport,
+                        port=None if ssh_transport == "openssh" else 22,
                         bulk_capacity_wait_timeout=bulk_capacity_wait_timeout,
                     )
                     backend.display_name = labels[index]
@@ -507,6 +519,7 @@ def resolve_member_configuration(
             member_specs=resolved_specs,
             member_names=_default_member_names(resolved_specs),
             key_file=key_file or settings["key_file"],
+            ssh_transport=settings["ssh_transport"],
             cache_root=(cache_root or Path(settings["cache"])).resolve(),
             profile_name=profile_name,
             profile_source=profile_source,
@@ -546,7 +559,13 @@ def _mount_profile_settings(config_profile: Dict[str, Any], profile_name: str) -
     remote_entries = [(spec, label) for spec, label in entries if spec.startswith(("ssh://", "rsync://"))]
     config_backing_paths = tuple(spec for spec, _ in local_entries)
     config_remote = tuple(spec for spec, _ in remote_entries)
+    ssh_transport = _optional_profile_string(config_profile, "ssh_transport", profile_name)
+    if ssh_transport is None:
+        ssh_transport = "paramiko"
+    if ssh_transport not in ("paramiko", "openssh"):
+        raise click.ClickException(f"Mount profile '{profile_name}' ssh_transport must be 'paramiko' or 'openssh'")
     return {
+        "ssh_transport": ssh_transport,
         "mountpoint": _require_profile_string(config_profile, "mountpoint", profile_name),
         "cache": _require_profile_string(config_profile, "cache", profile_name),
         "cache_size": _optional_profile_string(config_profile, "cache_size", profile_name),
@@ -576,6 +595,7 @@ def _mount_profile_settings(config_profile: Dict[str, Any], profile_name: str) -
         "streaming_read_ahead_window": _optional_profile_size(
             config_profile, "streaming_read_ahead_window", profile_name
         ),
+        "progressive_listings": _optional_profile_bool(config_profile, "progressive_listings", profile_name),
         "readdir_ttl": _optional_profile_float(config_profile, "readdir_ttl", profile_name),
         "enable_watchers": _optional_profile_bool(config_profile, "enable_watchers", profile_name),
         "revalidate_after": _optional_profile_float(config_profile, "revalidate_after", profile_name),
@@ -696,8 +716,10 @@ def resolve_mount_configuration(
     max_download_workers: Optional[int] = None,
     max_retained_streaming_sessions: Optional[int] = None,
     streaming_read_ahead_window: Optional[str] = None,
+    progressive_listings: Optional[bool] = None,
 ) -> ResolvedMountConfig:
     config_values = {
+        "ssh_transport": "paramiko",
         "mountpoint": None,
         "cache": None,
         "cache_size": None,
@@ -719,6 +741,7 @@ def resolve_mount_configuration(
         "enable_watchers": None,
         "revalidate_after": None,
         "listing_max_stale": None,
+        "progressive_listings": None,
         **{key: None for key in KERNEL_TIMEOUT_KEYS},
         "fuse_threads": None,
         "bulk_capacity_wait_timeout": None,
@@ -830,6 +853,7 @@ def resolve_mount_configuration(
     )
 
     return ResolvedMountConfig(
+        ssh_transport=config_values["ssh_transport"],
         max_download_workers=download_worker_limit,
         obsolete_streaming_limits=ignored,
         mountpoint=mountpoint,
@@ -896,6 +920,8 @@ def resolve_mount_configuration(
                 config_values["bulk_capacity_wait_timeout"]
             ),
         ),
+        progressive_listings=(progressive_listings if progressive_listings is not None
+                              else bool(config_values["progressive_listings"])),
         listing_max_stale=_validated_seconds(
             "listing_max_stale", config_values["listing_max_stale"]
         ) if config_values["listing_max_stale"] is not None else DEFAULT_LISTING_MAX_STALE,

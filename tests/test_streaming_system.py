@@ -297,6 +297,9 @@ class TestStreamingSystemRegression(unittest.TestCase):
         block = os.statvfs(self.cache_dir).f_frsize
         (self.backend_dir / "warm.bin").write_bytes(b"w" * block)
         (self.backend_dir / "recipe.bin").write_bytes(b"r" * block)
+        self.prefix_payload = b"p" * 4096 + b"tail" * 8192
+        # The setup readdir records fresh absence for other member names.
+        (self.backend_dir / "prefix.bin").write_bytes(self.prefix_payload)
 
         payload_size = 12 * 1024 * 1024
         unit = b"abcdefghijklmnopqrstuvwxyz012345"
@@ -393,14 +396,7 @@ class TestStreamingSystemRegression(unittest.TestCase):
     def test_cached_prefix_reopen_reads_to_member_eof(self):
         name = "prefix.bin"
         path = "/" + name
-        payload = b"p" * 4096 + b"tail" * 8192
-        # The promoted prefix can mask a saved listing miss for this late
-        # arrival. A buffered read may ask for attributes after open drops it.
-        self.assertNotIn(name, os.listdir(self.mount_dir))
-        with self.assertRaises(FuseOSError) as missing:
-            self.fs.getattr(path)
-        self.assertEqual(missing.exception.errno, errno.ENOENT)
-        (self.backend_dir / name).write_bytes(payload)
+        payload = self.prefix_payload
         cache_path = self.cache_dir / name
         partial = self.cache_dir / (name + self.fs._PARTIAL_SUFFIX)
         read_file = self.backend.read_file
@@ -421,6 +417,22 @@ class TestStreamingSystemRegression(unittest.TestCase):
             self.assertTrue(self._wait_for(lambda: cache_path.exists() and not partial.exists()))
             self.assertEqual(cache_path.read_bytes(), payload[:4096])
             self.assertIn(PREFIX_XATTR, os.listxattr(cache_path))
+
+        # The member temporarily omitted this file after its prefix was
+        # promoted. The saved miss can survive after the source returns and
+        # the buffered open puts the prefix aside.
+        member_path = self.backend_dir / name
+        parked_path = Path(self.temp_dir) / name
+        member_path.rename(parked_path)
+        try:
+            self.fs.namespace.invalidate_dir_cache_entry("/")
+            self.fs.readdir("/", None)
+            self.assertEqual(
+                self.fs.namespace.read_source_hints(self.fs._resolve_path(path)),
+                ({}, {self.backend.name}),
+            )
+        finally:
+            parked_path.rename(member_path)
 
         self.assertTrue(self.backend.is_available())
         # A preceding stat can put the short size in the kernel. Use the

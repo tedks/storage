@@ -3,15 +3,17 @@ import shutil
 import threading
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import paramiko
 from click.testing import CliRunner
 
 from storage.backends.local import LocalBackend
 from storage.backends.base import is_interactive_request
-from storage.backends.ssh import SSHBackend
+from storage.backends.ssh import SSHBackend, SSHProbeCleanupError, SSHTransportRegistry
 from storage.cli import main
 from storage.cli_mount import shared_filesystems
 
@@ -28,6 +30,7 @@ class TestMountConfigCLI(unittest.TestCase):
         profile = self.temp_dir / "storage.toml"
         profile.write_text(f'''
 [mounts.named]
+progressive_listings = true
 mountpoint = "{self.temp_dir / "mount"}"
 cache = "{self.temp_dir / "cache"}"
 backends = [
@@ -39,6 +42,7 @@ backends = [
              patch("storage.cli_mount.shared_filesystems", return_value=[]):
             result = self.runner.invoke(main, ["mount", "--config", str(profile), "named"])
         self.assertEqual(0, result.exit_code, result.output)
+        self.assertTrue(mock_mount.call_args.kwargs["progressive_listings"])
         backends = mock_mount.call_args.args[3]
         self.assertEqual(("remote0", "remote1"), tuple(backends))
         self.assertEqual("Archive", backends["remote0"].display_name)
@@ -133,7 +137,7 @@ backends = [
         with patch("storage.cli_mount.mount_storage") as mock_mount:
             result = self.runner.invoke(
                 main,
-                ["mount", "--config", str(config_path), "example-media"],
+                ["mount", "--progressive-listings", "--config", str(config_path), "example-media"],
             )
 
         self.assertEqual(result.exit_code, 0, msg=result.output)
@@ -150,6 +154,7 @@ backends = [
         self.assertEqual("storage-host.example", args[3]["remote0"].host)
         self.assertEqual("/srv/raid/media", str(args[3]["remote0"].remote_path))
         self.assertTrue(kwargs["foreground"])
+        self.assertTrue(kwargs["progressive_listings"])
         self.assertTrue(kwargs["streaming_reads"])
         self.assertEqual(2 * 1024 ** 2, kwargs["streaming_chunk_size"])
         self.assertNotIn("max_streaming_sessions", kwargs)
@@ -802,49 +807,89 @@ backends = ["{self.temp_dir}"]
 
 
 class _FakeChannel:
-    def __init__(self, rc):
-        self.exit_status = rc
+    def __init__(self, transport):
+        self.transport = transport
         self.status_event = threading.Event()
-        if rc is not None:
-            self.status_event.set()
+        self.exit_status = None
+        self.out = b""
+        self.closed = threading.Event()
 
     def settimeout(self, _t):
         pass
 
+    def get_transport(self):
+        return self.transport
 
-class _FakeStdout:
-    def __init__(self, out, rc):
-        self._out = out
-        self.channel = _FakeChannel(rc)
+    def exec_command(self, command):
+        member = self.transport.member
+        member.commands.append(command)
+        if getattr(member, "held_probe_command", None) == command:
+            self.closed.wait(timeout=5)
+        if getattr(member, "lost_probe_command", None) == command:
+            self.transport.active = False
+            raise EOFError("probe transport lost")
+        rc, self.out = member.probe_results.get(command, member.fs)
+        self.exit_status = rc
+        if rc is not None:
+            self.status_event.set()
 
-    def read(self, _n):
-        return self._out
+    def recv(self, _n):
+        out, self.out = self.out, b""
+        return out
+
+    def close(self):
+        self.closed.set()
+
+
+class _FakeProbeTransport:
+    def __init__(self, member):
+        self.member = member
+        self.member.joined = []
+        self.channels = []
+        self.joined = False
+        self.active = True
+
+    def open_session(self, timeout):
+        if not self.active:
+            raise EOFError("probe transport lost")
+        if any(not chan.closed.is_set() for chan in self.channels):
+            raise RuntimeError("the previous channel was left open")
+        channel = _FakeChannel(self)
+        self.channels.append(channel)
+        return channel
+
+    def join(self, timeout):
+        self.member.joined.append(timeout)
+        self.joined = True
+
+    def is_alive(self):
+        return not self.joined or getattr(self.member, "probe_thread_stuck", False)
+
+    def is_active(self):
+        return self.active
 
 
 class _FakeClient:
     """Stands in for the paramiko client the probe opens and must close."""
 
     def __init__(self, member):
-        self.member = member
+        self.transport = _FakeProbeTransport(member)
         self.closed = False
 
-    def exec_command(self, cmd, timeout=None):
-        self.member.commands.append(cmd)
-        rc, out = self.member.fs
-        return None, _FakeStdout(out, rc), None
-
     def get_transport(self):
-        self.member.joined = []
-        return SimpleNamespace(join=self.member.joined.append, is_alive=lambda: False)
+        return self.transport
 
     def close(self):
         self.closed = True
 
 
-def _fake(name, host, port=22, fs_output=b"1\n", rc=0, fail=False):
-    member = SSHBackend(name, host, "/srv/root", "u", port=port)
+def _fake(name, host, port=22, fs_output=b"1\n", rc=0, fail=False, *,
+          path="/srv/root", registry=None, timeout=10):
+    member = SSHBackend(name, host, path, "u", port=port, connect_timeout=timeout,
+                        transport_registry=registry)
     member.fs = (rc, fs_output)
     member.commands = []
+    member.probe_results = {}
     member.clients = []
 
     def open_client():
@@ -920,6 +965,171 @@ class TestSharedFilesystems(unittest.TestCase):
         member.connect_timeout = 0.05
         self.assertIsNone(member.filesystem_identity())
 
+    def test_stalled_probe_releases_channel_for_healthy_roots(self):
+        registry = SSHTransportRegistry()
+        options = {"registry": registry, "timeout": 0.1}
+        blocked = _fake("blocked", "h.example", path="/srv/blocked", **options)
+        blocked.held_probe_command = "stat -L -c %d -- /srv/blocked"
+        left = _fake("left", "h.example", path="/srv/left", **options)
+        right = _fake("right", "h.example", path="/srv/right", **options)
+        backends = {"blocked": blocked, "left": left, "right": right}
+        self.assertEqual([["left", "right"]], shared_filesystems(backends))
+        self.assertEqual([1, 0, 0], [member.probes for member in backends.values()])
+        channels = blocked.clients[0].transport.channels
+        self.assertEqual(3, len(channels))
+        self.assertTrue(all(channel.closed.is_set() for channel in channels))
+
+    def test_shared_probe_reconnects_only_after_transport_loss(self):
+        for transport_lost in (False, True):
+            with self.subTest(transport_lost=transport_lost):
+                registry = SSHTransportRegistry()
+                bad = _fake("bad", "h.example", path="/srv/bad", registry=registry,
+                            rc=1, fs_output=b"")
+                bad.probe_results = {
+                    "stat -L -c %d -- /srv/left": (0, b"7\n"),
+                    "stat -L -c %d -- /srv/right": (0, b"7\n"),
+                }
+                if transport_lost:
+                    bad.lost_probe_command = "stat -L -c %d -- /srv/bad"
+                left = _fake("left", "h.example", path="/srv/left", registry=registry,
+                             fs_output=b"7\n")
+                right = _fake("right", "h.example", path="/srv/right", registry=registry,
+                              fs_output=b"7\n")
+                backends = {"bad": bad, "left": left, "right": right}
+
+                self.assertEqual([["left", "right"]], shared_filesystems(backends))
+                self.assertEqual((1, int(transport_lost), 0),
+                                 (bad.probes, left.probes, right.probes))
+                self.assertTrue(all(client.closed for client in bad.clients + left.clients))
+
+    def test_openssh_replacement_waits_for_probe_cleanup(self):
+        for cleanup_fails in (False, True):
+            with self.subTest(cleanup_fails=cleanup_fails):
+                registry = SSHTransportRegistry()
+                backends = {
+                    name: SSHBackend(name, "h.example", f"/srv/{name}", "u",
+                                     transport_registry=registry, ssh_transport="openssh")
+                    for name in ("bad", "left", "right")
+                }
+                events = []
+
+                class FakeMaster:
+                    def __init__(self, *args, **kwargs):
+                        self.active = True
+
+                    def generation(self):
+                        events.append("open")
+                        return self
+
+                    def is_active(self):
+                        return self.active
+
+                    def open_command(self, command, *args):
+                        events.append(command)
+                        if command.endswith("/srv/bad"):
+                            self.active = False
+                            raise EOFError("probe transport lost")
+                        return 0, b"7\n"
+
+                    def close(self):
+                        if not self.active and cleanup_fails:
+                            events.append("cleanup failed")
+                            raise OSError("probe owner did not stop")
+                        events.append("closed")
+
+                def run_command(open_command, command, remaining, *, output_limit):
+                    return open_command(command, None, None, None)
+
+                with patch("storage.backends.openssh.OpenSSHMaster", FakeMaster), patch(
+                    "storage.backends.openssh_pool.run_mux_command", side_effect=run_command,
+                ):
+                    if cleanup_fails:
+                        with self.assertRaisesRegex(SSHProbeCleanupError, "Could not stop"):
+                            shared_filesystems(backends)
+                    else:
+                        self.assertEqual([["left", "right"]], shared_filesystems(backends))
+
+                expected = ["open", "stat -L -c %d -- /srv/bad"]
+                if cleanup_fails:
+                    expected.append("cleanup failed")
+                else:
+                    expected.extend([
+                        "closed", "open", "stat -L -c %d -- /srv/left",
+                        "stat -L -c %d -- /srv/right", "closed",
+                    ])
+                self.assertEqual(expected, events)
+
+    def test_openssh_probe_replaces_live_owner_only_on_session_open_timeout(self):
+        for open_times_out in (False, True):
+            with self.subTest(open_times_out=open_times_out):
+                registry = SSHTransportRegistry()
+                backends = {
+                    name: SSHBackend(name, "h.example", f"/srv/{name}", "u",
+                                     transport_registry=registry, ssh_transport="openssh")
+                    for name in ("bad", "left", "right")
+                }
+                events = []
+
+                class FakeMaster:
+                    def generation(self):
+                        events.append("open master")
+                        return self
+
+                    def is_active(self):
+                        return True
+
+                    def open_command(self, command, stdin_fd, stdout_fd, stderr_fd, timeout):
+                        root = command.rsplit("/", 1)[-1]
+                        events.append(f"open {root}")
+                        if root == "bad" and open_times_out:
+                            raise TimeoutError("OpenSSH mux response timed out")
+
+                        def wait(timeout):
+                            if root == "bad":
+                                raise TimeoutError("OpenSSH session wait timed out")
+                            return 0
+
+                        @contextmanager
+                        def session():
+                            if root != "bad":
+                                os.write(stdout_fd, b"7\n")
+                            yield SimpleNamespace(wait=wait)
+
+                        return session()
+
+                    def close(self):
+                        events.append("close master")
+
+                with patch("storage.backends.openssh.OpenSSHMaster",
+                           side_effect=lambda *args, **kwargs: FakeMaster()):
+                    self.assertEqual([["left", "right"]], shared_filesystems(backends))
+
+                expected = ["open master", "open bad"]
+                if open_times_out:
+                    expected.extend(["close master", "open master"])
+                expected.extend(["open left", "open right", "close master"])
+                self.assertEqual(expected, events)
+
+    def test_shared_failed_connect_skips_only_its_identity(self):
+        registry = SSHTransportRegistry()
+        bad = _fake("bad", "h.example", registry=registry, fail=True)
+        skipped = _fake("skipped", "h.example", registry=registry)
+        left = _fake("left", "h.example", registry=registry, timeout=1)
+        right = _fake("right", "h.example", registry=registry, timeout=1)
+        backends = {"bad": bad, "skipped": skipped, "left": left, "right": right}
+
+        self.assertEqual([["left", "right"]], shared_filesystems(backends))
+        self.assertEqual((1, 0, 1, 0), (bad.probes, skipped.probes, left.probes, right.probes))
+
+    def test_startup_stops_if_probe_transport_thread_does_not_exit(self):
+        member = _fake("a", "h.example")
+        member.probe_thread_stuck = True
+        peer = _fake("b", "h.example")
+        with self.assertRaisesRegex(RuntimeError, "probe.*stop"):
+            shared_filesystems({"a": member, "b": peer})
+        self.assertTrue(member.clients[0].closed)
+        self.assertEqual([member.connect_timeout], member.joined)
+
     def test_probe_uses_its_own_connection_and_closes_it(self):
         member = _fake("a", "h.example", fs_output=b"7\n")
         other = _fake("b", "h.example", fs_output=b"7\n")
@@ -970,6 +1180,61 @@ backends = ["{self.temp_dir / 'a'}", "{self.temp_dir / 'b'}"]
         self.assertEqual(result.exit_code, 0, msg=result.output + result.stderr)
         mount.assert_called_once()
         return result
+
+    def test_mount_recovers_from_unanswered_channel_open(self):
+        config = self.temp_dir / "storage.toml"
+        config.write_text(f"""
+[mounts.sh]
+mountpoint = "{self.temp_dir / 'mnt'}"
+cache = "{self.temp_dir / 'cache'}"
+backends = [
+  "ssh://u@h.example:/bad",
+  "ssh://u@h.example:/left",
+  "ssh://u@h.example:/right",
+]
+""")
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                clients = []
+                opened = []
+
+                def open_client(backend):
+                    self.assertTrue(all(c.closed and c.transport.joined for c in clients))
+                    member = SimpleNamespace(commands=[], probe_results={}, fs=(0, b"7\n"))
+                    client = _FakeClient(member)
+                    clients.append(client)
+                    opened.append(str(backend.remote_path))
+                    if len(clients) == 1:
+                        open_session = client.transport.open_session
+
+                        def first_transport_open(timeout):
+                            if not refused:
+                                assert client.transport.is_active()
+                                raise paramiko.SSHException("Timeout opening channel.")
+                            client.transport.open_session = open_session
+                            raise paramiko.ChannelException(1, "Administratively prohibited")
+
+                        client.transport.open_session = first_transport_open
+                    return client
+
+                def mount_storage(*args, **kwargs):
+                    self.assertTrue(all(c.closed and c.transport.joined for c in clients))
+
+                with patch.object(SSHBackend, "_open_client", autospec=True,
+                                  side_effect=open_client), \
+                     patch("storage.cli_mount.mount_storage", side_effect=mount_storage) as mount:
+                    result = CliRunner().invoke(main, ["mount", "--config", str(config), "sh"])
+
+                self.assertEqual(0, result.exit_code, result.output)
+                mount.assert_called_once()
+                expected_opens = ["/bad"] if refused else ["/bad", "/left"]
+                self.assertEqual(expected_opens, opened)
+                self.assertEqual(
+                    ["stat -L -c %d -- /left", "stat -L -c %d -- /right"],
+                    [command for client in clients for command in client.transport.member.commands],
+                )
+                self.assertIn("Warning: members remote1, remote2 store on the same filesystem",
+                              result.stderr)
 
     def test_warns_by_name_on_stderr_without_paths(self):
         result = self._mount()
