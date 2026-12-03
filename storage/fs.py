@@ -3094,6 +3094,10 @@ class StorageFS(Operations):
                 installed = self._ensure_file_in_cache(
                     resolved, replace_identity=refresh, reads_bytes=reads_bytes)
             except BulkCapacityCancelled:
+                # A cancelled transfer may already have observed a read
+                # denial. Preserve it if the older inode stayed named.
+                if refresh is not None and self.cache_manager.fill_read_denied():
+                    self._invalidate_read_denied(resolved, witness)
                 raise
             except Exception as exc:
                 if refresh is None or not self.cache_manager.is_cached(resolved.requested_path):
