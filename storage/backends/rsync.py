@@ -94,7 +94,8 @@ class RsyncBackend(SSHBackend):
     rsync_args : list, optional
         Extra arguments passed to rsync (e.g. ['--bwlimit=1000']). A mount
         validates their upload behavior and rejects options it cannot
-        safely probe.
+        safely probe. Owned OpenSSH also requires probe-safe arguments
+        for direct backend construction.
     compress : bool
         Enable rsync compression (-z). Default True for remote transfers.
     control_sockets : ControlSockets, optional
@@ -114,6 +115,10 @@ class RsyncBackend(SSHBackend):
                  bulk_capacity_wait_timeout: Optional[float] = None,
                  transport_registry: Optional[SSHTransportRegistry] = None,
                  ssh_transport: str = "paramiko"):
+        # Take an immutable snapshot before validating or registering a root.
+        args = tuple(rsync_args or ())
+        if ssh_transport == "openssh":
+            self._check_probe_argv(name, args)
         super().__init__(
             name=name,
             host=host,
@@ -129,9 +134,7 @@ class RsyncBackend(SSHBackend):
             ssh_transport=ssh_transport,
         )
         self.backend_type = BackendType.RSYNC
-        # A later mutation of the caller's list must not change the options
-        # after startup has validated them.
-        self._rsync_args = tuple(rsync_args or ())
+        self._rsync_args = args
         self._compress = compress
         self._control_sockets = control_sockets
         self.logger = logging.getLogger(__name__)
@@ -187,9 +190,10 @@ class RsyncBackend(SSHBackend):
         cmd.extend([src, dst])
         return cmd
 
-    def _check_probe_argv(self) -> None:
+    @staticmethod
+    def _check_probe_argv(name, rsync_args) -> None:
         """Reject options that cannot be safely tested in isolated scratch."""
-        for index, arg in enumerate(self._rsync_args, start=1):
+        for index, arg in enumerate(rsync_args, start=1):
             if isinstance(arg, str) and arg in _PROBE_SAFE_FLAGS:
                 continue
             if isinstance(arg, str) and re.fullmatch(r"--bwlimit=[0-9]+[kKmMgG]?", arg):
@@ -202,7 +206,7 @@ class RsyncBackend(SSHBackend):
                 if re.fullmatch(r"--[a-z][a-z-]*", name):
                     label = f" ({name})"
             raise RsyncUploadContractError(
-                f"rsync member {self.name}: argument {index}{label} cannot be "
+                f"rsync member {name}: argument {index}{label} cannot be "
                 "safely validated for selected uploads"
             )
 
@@ -214,7 +218,7 @@ class RsyncBackend(SSHBackend):
         A local passing probe checks selection semantics, not remote host
         availability or remote rsync compatibility.
         """
-        self._check_probe_argv()
+        self._check_probe_argv(self.name, self._rsync_args)
         stamp = 1_700_000_000_000_000_000
         cases = (
             ("equal-size-mtime", b"new bytes", b"old bytes", stamp, stamp),

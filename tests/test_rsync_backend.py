@@ -28,6 +28,32 @@ from storage.backends.ssh_pool import MemberUnavailable
 class TestRsyncBackendInit(TestCase):
     """Test RsyncBackend construction."""
 
+    def test_owned_openssh_rejects_arguments_that_override_attachment(self):
+        registry = SSHTransportRegistry()
+        for args in (
+            ["-e", "ssh"], ["-essh"], ["--rsh=ssh"], ["--rsync-path=/bin/false"],
+        ):
+            with self.subTest(args=args), mock.patch.object(
+                    registry, "attach", wraps=registry.attach) as attach:
+                with self.assertRaises(RsyncUploadContractError):
+                    backend = RsyncBackend(
+                        name="test", host="host.invalid", remote_path="/unused",
+                        username="user", rsync_args=args, ssh_transport="openssh",
+                        transport_registry=registry,
+                    )
+                    self.addCleanup(backend.close)
+                attach.assert_not_called()
+
+    def test_owned_openssh_accepts_mount_compatible_bandwidth_option(self):
+        backend = RsyncBackend(
+            name="test", host="host.invalid", remote_path="/unused",
+            username="user", rsync_args=["--bwlimit=1000"], ssh_transport="openssh",
+        )
+        self.addCleanup(backend.close)
+        argv = backend._rsync_argv("/src", "/dst", ssh_cmd="attach-only-shell")
+        self.assertIn("--bwlimit=1000", argv)
+        self.assertEqual(argv[argv.index("-e") + 1], "attach-only-shell")
+
     def test_backend_type_is_rsync(self):
         with tempfile.TemporaryDirectory() as tmp:
             backend = RsyncBackend(
