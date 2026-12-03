@@ -20,7 +20,21 @@ The first milestone shares the SFTP and metadata transport used by SSH and rsync
 
 ## Release evidence
 
- On one synthetic sshd put three roots behind one identity, give each a distinct sentinel, and start reads concurrently. Count authenticated connections on the server while channels are active. Read another root while bulk requests are queued and while a bulk transfer moves bytes. Run the latter under matched fixture and network conditions against separate per-member connections. Record a latency allowance for those conditions before the run, compare foreground latency distributions, and stop rollout if the allowance is exceeded. Take one root offline, close a member with a sibling in flight, and repeat after transport recovery. Confirm that a failed mux-only attachment cannot open a replacement connection.
+For each milestone, put three roots behind one synthetic SSH identity, give
+each a distinct sentinel, and start reads concurrently. Count authenticated
+connections on the server while channels are active. Take one root offline,
+close a member with a sibling in flight, and repeat after transport recovery.
+
+For each transport being qualified, read another root while bulk requests are
+queued and while a transfer moves bytes. Run the active-transfer case under
+matched fixture and network conditions against separate per-member
+connections. Declare a foreground latency allowance before the run, compare
+the observed distributions, and stop that transport's rollout if it exceeds
+the allowance.
+
+For the owned OpenSSH opt-in, verify that a failed mux-only attachment cannot
+open a replacement connection. Exercise SFTP, watcher and rsync traffic
+concurrently on the owned transport.
 
 | Traffic during the server-side count | Expected steady-state connections |
 | --- | --- |
