@@ -6311,6 +6311,94 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 finally:
                     self.backend.set_available(True)
 
+    def test_prefix_refill_source_denial_survives_offline_reopen(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        manager = self.fs._streaming_manager
+        select = manager.select_stream_source
+        member_stat = self.backend.stat
+        for phase in ("selection", "range-retry", "whole-confirmation"):
+            with self.subTest(phase=phase):
+                name = phase + ".bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                (self.backend_dir / name).write_bytes(b"prefix and remainder")
+                path = resolved.requested_path
+                original = cache_path.stat().st_ino
+                attempts = 0
+
+                def probe(canonical_path):
+                    nonlocal attempts
+                    attempts += 1
+                    if phase == "selection" or attempts == 2:
+                        raise PermissionError(errno.EPERM, "member refused selection")
+                    return select(canonical_path)
+
+                def confirm(canonical_path):
+                    if phase == "whole-confirmation" and not cache_path.exists():
+                        raise PermissionError(errno.EPERM, "member refused confirmation")
+                    return member_stat(canonical_path)
+
+                try:
+                    with patch.object(self.fs, "_streaming_reads", phase != "whole-confirmation"), \
+                            patch.object(manager, "select_stream_source", side_effect=probe), \
+                            patch.object(self.backend, "stat", side_effect=confirm), \
+                            self.assertRaises(FuseOSError) as denied:
+                        self.fs.open(path, os.O_RDONLY)
+                    self.assertEqual(denied.exception.errno, errno.EPERM)
+                    self._assert_prefix_restored(cache_path)
+                    self.assertEqual(cache_path.stat().st_ino, original)
+                    self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+                    self.backend.set_available(False)
+                    with self.assertRaises(FuseOSError) as denied:
+                        self.fs.open(path, os.O_RDONLY)
+                    self.assertEqual(denied.exception.errno, errno.EACCES)
+                finally:
+                    self.backend.set_available(True)
+                self.assertEqual(self._read_whole(path, 64), b"prefix and remainder")
+
+    def test_denied_prefix_keeps_its_marker_when_restoration_cannot_name_it(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        cache_path, resolved = self._prefix_and_resolved("saved-denial.bin")
+        (self.backend_dir / cache_path.name).write_bytes(b"prefix and remainder")
+        manager = self.fs._streaming_manager
+        select = manager.select_stream_source
+        attempts = 0
+
+        def refuse_retry(canonical_path):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise PermissionError(errno.EACCES, "member refused retry")
+            return select(canonical_path)
+
+        with patch.object(manager, "select_stream_source", side_effect=refuse_retry), \
+                patch.object(self.fs, "_put_back_prefix", return_value=False), \
+                self.assertRaises(FuseOSError) as denied:
+            self.fs.open(resolved.requested_path, os.O_RDONLY)
+        self.assertEqual(denied.exception.errno, errno.EACCES)
+        self.assertFalse(cache_path.exists())
+        saved, = self.cache_dir.glob(".storage-prefix-*")
+        self.assertEqual(saved.read_bytes(), b"prefix")
+        self.assertEqual(os.getxattr(saved, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+    def test_online_prefix_reserves_a_witness_before_member_selection(self):
+        cache_path, resolved = self._prefix_and_resolved("witness-cap.bin")
+        (self.backend_dir / cache_path.name).write_bytes(b"prefix and remainder")
+        manager = self.fs._streaming_manager
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming), \
+                    patch.object(self.fs, "_streaming_reads", streaming), \
+                    patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0), \
+                    patch.object(manager, "select_stream_source") as range_probe, \
+                    patch.object(self.fs, "_select_backend_for_read") as whole_probe, \
+                    self.assertRaises(FuseOSError) as refused:
+                self.fs.open(resolved.requested_path, os.O_RDONLY)
+            self.assertEqual(refused.exception.errno, errno.EAGAIN)
+            range_probe.assert_not_called()
+            whole_probe.assert_not_called()
+            self._assert_prefix_restored(cache_path)
+
     def test_ranged_refetch_restores_prefix_when_retry_and_recompute_fail(self):
         cache_path, resolved = self._prefix_and_resolved("ranged-outage.bin")
         path = resolved.requested_path
