@@ -1,0 +1,18 @@
+id: mount-control-execplan-rebased-reference
+title: Correct the cancellation helper reference in the mount-control plan
+desc: Fresh Opus review of https://github.com/tedks/storage/pull/186 at cf43785 found
+  an obsolete 5acb47a reference in .planning/mount-control.md. Replace it with the
+  stable helper name or the integrated commit 385ba7e, which adds cancel_download_session_with_reason.
+type: task
+component: streaming
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:28:02-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:28:02-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
