@@ -2403,9 +2403,15 @@ class StorageFS(Operations):
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
         try:
             stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
-            if (check_late_prefix and isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
+            if ((check_late_prefix or stream == StreamingOpen.PREFIX_CACHED)
+                    and isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
                     and self._has_known_offline_prefix(resolved)):
-                return StreamingOpen.PREFIX_CACHED
+                if check_late_prefix:
+                    return StreamingOpen.PREFIX_CACHED
+                # This open already committed to a full refill. If the
+                # source became unavailable, keep its cached prefix and
+                # return the outage before switching to a new range session.
+                raise FuseOSError(errno.EHOSTUNREACH)
             if stream != StreamingOpen.PREFIX_CACHED:
                 return stream
             check_late_prefix = False  # A failed online refill returns its error after restore.
