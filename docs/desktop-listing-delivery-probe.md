@@ -4,8 +4,8 @@ The stock local-file monitor on the tested Linux stack does not deliver a
 late FUSE listing addition to an already-open Nautilus directory. A scratch
 client-side monitor bridge did deliver the addition on the existing `file://`
 path. Production desktop delivery remains unsupported pending agreement on
-an opt-in client component. Progressive listing publication can proceed
-independently and is observable on the next enumeration.
+an opt-in client component. The fixture published the change independently
+and confirmed it through lookup and metadata. The open view did not re-enumerate.
 
 ## Scratch capability test
 
