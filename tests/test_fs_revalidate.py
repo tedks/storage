@@ -1437,13 +1437,14 @@ class TestLiveRead(RevalidateTestBase):
         real_open = os.open
 
         def failing(path, flags, *a, **kw):
-            if flags & os.O_TRUNC and str(path) == str(cached):
+            if flags & os.O_ACCMODE == os.O_RDWR and str(path) == str(cached):
                 raise OSError(errno.EMFILE, "too many open files")
             return real_open(path, flags, *a, **kw)
 
         with patch.object(fs_module.os, "open", side_effect=failing):
-            with self.assertRaises(FuseOSError):
+            with self.assertRaises(FuseOSError) as raised:
                 self.fs.open("/live.log", os.O_RDWR | os.O_TRUNC)
+            self.assertEqual(raised.exception.errno, errno.EMFILE)
         with self.assertRaises(FuseOSError) as raised:
             self.fs.open("/live.log", os.O_RDWR)
         self.assertEqual(raised.exception.errno, errno.EAGAIN)
