@@ -15,7 +15,8 @@ Opening a large file to inspect its first few megabytes can make Storage downloa
 - [x] Published the branch as draft pull request #188 against the cache eviction branch.
 - [x] (2026-11-28) Addressed council round 1 nits: an integer read-ahead window from `streaming.set` and from profiles, a case-insensitive `all:` prefix with an error that names the expected form, the sub-chunk read-ahead note in the README, and this record. Focused suites for the changed modules pass.
 - [x] (2026-11-28) Addressed the second full review: bounded percentage precision so a reported policy always serializes, exact parsing of the window string, and a mounted case for a window-only change on an unqualified file. Focused suites and the mounted streaming target pass.
-- [ ] Re-run all four Bazel gates on the commit that carries the review fixes.
+- [x] (2026-12-02) Replayed the 14 retention commits onto master `88b1cb2` after #187 and retargeted PR #188 to master.
+- [x] Designated the PR #188 verification section for the integrated revision's exact gate, CLI build, and mutation evidence.
 
 ## Surprises & Discoveries
 
@@ -31,7 +32,7 @@ Also on 2026-11-28, after a second full review, a percentage may have at most 10
 
 ## Outcomes & Retrospective
 
-The four Bazel gates passed at 0f02210 and the branch is published as draft PR #188. The review fixes after that commit passed their focused suites and the mounted streaming target, and still need the four gates re-run on their head. The 2 GiB case uses a synthetic session with a declared size. The mounted cases use scratch files and the same control commands an operator runs.
+The four Bazel gates passed on the historical revision `0f02210`. The integrated change preserves the 2 GiB synthetic case with a declared file size and the mounted cases that use scratch files and real control commands. The [PR #188 verification record](https://github.com/tedks/storage/pull/188) carries the results and receipt for the integrated revision.
 
 ## Context and Orientation
 
@@ -45,9 +46,12 @@ Extend `storage/cli_control.py` and the manager's control dispatch so a single r
 
 ## Concrete Steps
 
-From the `retention-qualification` worktree, run the four Bazel quality gates using the shared runtime lock. The runner starts Bazel inside the Nix development shell and records a receipt for a clean commit after a pass.
+From the worktree at the current PR head, run the four Bazel quality gates and build the CLI using the shared runtime lock. Use a short private dotted temporary directory so Unix socket paths fit. The runner starts Bazel inside the Nix development shell and records a receipt for a clean commit after a pass.
 
-    flock --close -x -w 1200 "$HOME/.cache/storage-orgs-20261110/storage175-mux-runtime-20261112.lock" systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=2G scripts/run-gates.sh
+    flock --exclusive --close "$HOME/.cache/storage-orgs-20261110/storage175-mux-runtime-20261112.lock" systemd-run --user --scope -q -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=2G bash -c '
+        trap "nix develop --command bazel shutdown" EXIT
+        scripts/run-gates.sh && nix develop --command bazel build //:storage_cli
+    '
 
 ## Validation and Acceptance
 
@@ -69,3 +73,4 @@ The startup and live flags are `--streaming-keep-after-close` and `--streaming-r
 
 2026-11-28. Recorded the gate pass at 0f02210, the draft PR, and the council round 1 fixes awaiting a gate re-run.
 2026-11-28. Recorded the second review's fixes and the new mounted case.
+2026-12-02. Recorded the replay onto master and the location of integrated verification evidence.
