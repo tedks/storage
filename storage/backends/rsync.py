@@ -177,7 +177,7 @@ class RsyncBackend(SSHBackend):
 
     def _rsync_argv(self, src: str, dst: str, *,
                     extra_args=(), ssh_cmd: Optional[str] = None) -> List[str]:
-        """Pure argv construction shared by remote uploads and local probes."""
+        """Build the command for a remote upload or local probe."""
         cmd = ["rsync", "-a", f"--partial-dir={_PARTIAL_DIR}", "-s"]
         if self._compress:
             cmd.append("-z")
@@ -185,6 +185,11 @@ class RsyncBackend(SSHBackend):
             cmd.extend(["-e", ssh_cmd])
         cmd.extend(self._rsync_args)
         cmd.extend(extra_args)
+        if self._uses_openssh:
+            # A local filename can start with a dash or contain a colon.
+            # Keep it local and outside rsync's option parsing.
+            src = str(Path(src).absolute())
+            cmd.append("--")
         cmd.extend([src, dst])
         return cmd
 

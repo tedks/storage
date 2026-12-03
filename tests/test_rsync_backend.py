@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -422,6 +423,26 @@ class TestOpenSSHRsyncLifecycle(TestCase):
         generation = SimpleNamespace(is_active=lambda: True, attach_options=list)
         self.budget = _Budget(generation, limit=2)
         self.pool._budget = self.budget
+
+    def test_upload_keeps_relative_local_names_as_rsync_operands(self):
+        popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            target = Path(tmp) / "target"
+            for name in ("-payload", "payload:part"):
+                with self.subTest(name=name):
+                    source = Path(name)
+                    source.write_bytes(name.encode())
+
+                    def start(argv, **kwargs):
+                        self.assertEqual(argv.count("-e"), 1)
+                        self.assertEqual(argv[-3:], ["--", str(source.absolute()), str(target)])
+                        return popen(argv, **kwargs)
+
+                    with mock.patch.object(self.upload, "_with_sftp"), \
+                            mock.patch.object(self.upload, "_remote_spec", return_value=str(target)), \
+                            mock.patch("subprocess.Popen", side_effect=start):
+                        self.upload.copy_from_local(source, "/target")
+                    self.assertEqual(target.read_bytes(), source.read_bytes())
 
     def _assert_revoked_before_launch(self, revoke, error):
         def build_args(*args, **kwargs):
