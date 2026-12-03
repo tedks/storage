@@ -1497,6 +1497,12 @@ class TestCacheAccounting(unittest.TestCase):
         self.assertEqual(outcomes, [True])
 
     def test_confirmation_retry_cannot_unlink_while_eviction_is_applying(self):
+        self._check_confirmation_retry_waits_for_eviction(finishing=False)
+
+    def test_confirmation_retry_cannot_unlink_while_copy_growth_is_evicting(self):
+        self._check_confirmation_retry_waits_for_eviction(finishing=True)
+
+    def _check_confirmation_retry_waits_for_eviction(self, *, finishing):
         manager = self.cache_manager
         block = manager.block_size
         victim, writer, gate, errors = self._full_with_victim(2)
@@ -1523,10 +1529,14 @@ class TestCacheAccounting(unittest.TestCase):
                     self.assertFalse(retrying.is_set())
                     original_unlink(path, cache_path)
 
-                with self._partial("stream") as (_, fd), \
-                        patch.object(manager, "_lock", ObservedLock()), \
+                with patch.object(manager, "_lock", ObservedLock()), \
                         patch.object(manager, "_unlink_eviction_victim", side_effect=unlink):
-                    self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
+                    if finishing:
+                        (self.backend_dir / "grown").write_bytes(b"g" * block)
+                        self.assertTrue(manager.fetch_into_cache(self.backend, "/grown", self.cache_dir / "grown"))
+                    else:
+                        with self._partial("stream") as (_, fd):
+                            self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
                 self.assertFalse(victim.exists())
                 self.assertTrue(retrying.wait(5.0))
                 self.assertFalse(temp.exists())
@@ -1575,6 +1585,65 @@ class TestCacheAccounting(unittest.TestCase):
         finally:
             gate.set()
             writer.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
+    def test_confirmation_retry_makes_whole_copy_wait_for_just_the_allowance(self):
+        self._check_confirmation_retry_with_zero_base_for_whole_copy(combined_fits=False)
+
+    def test_confirmation_retry_leaves_room_for_whole_copy_and_allowance(self):
+        self._check_confirmation_retry_with_zero_base_for_whole_copy(combined_fits=True)
+
+    def _check_confirmation_retry_with_zero_base_for_whole_copy(self, *, combined_fits):
+        manager = self.cache_manager
+        manager.ALLOWANCE_WAIT_SECONDS = 5.0
+        block = manager.block_size
+        victim, writer, gate, errors = self._full_with_victim(2)
+        free_after_retry = 2 if combined_fits else 1
+        manager.max_size_bytes += free_after_retry * block
+        destination = self.cache_dir / "grown"
+        payload = b"g" * block
+        (self.backend_dir / "grown").write_bytes(payload)
+        waiting = threading.Event()
+        outcomes = []
+        real_wait = manager._settled.wait
+
+        def fetch():
+            try:
+                outcomes.append(manager.fetch_into_cache(self.backend, "/grown", destination))
+            except OSError as exc:
+                outcomes.append(exc)
+
+        def wait(seconds):
+            waiting.set()
+            return real_wait(seconds)
+
+        copy = threading.Thread(target=fetch)
+        try:
+            with self._whole_copy_awaiting_confirmation(free_after_retry) as (_, temp, confirm, retrying), \
+                    patch.object(manager._settled, "wait", side_effect=wait):
+                confirm.set()
+                self.assertTrue(retrying.wait(5.0))
+                self.assertFalse(temp.exists())
+                copy.start()
+                if not combined_fits:
+                    self.assertTrue(waiting.wait(5.0))
+                    self.assertFalse(destination.exists())
+                    self.assertTrue(victim.exists())
+                    self.assertIsNone(manager._shortfall)
+                    gate.set()
+                    writer.join(timeout=5.0)
+                copy.join(timeout=5.0)
+                self.assertFalse(copy.is_alive())
+                self.assertEqual(outcomes, [True])
+                self.assertEqual(destination.read_bytes(), payload)
+                self.assertTrue(victim.exists())
+                self.assertIsNone(manager._shortfall)
+                self.assertEqual(waiting.is_set(), not combined_fits)
+        finally:
+            gate.set()
+            writer.join(timeout=5.0)
+            if copy.ident is not None:
+                copy.join(timeout=5.0)
         self.assertEqual(errors, [])
 
     def test_confirmation_retry_shortens_the_victim_prefix_for_whole_copy_growth(self):
