@@ -12,7 +12,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define MAX_PATH_BYTES 768
+#include "nautilus_control.h"
+
 #define MAX_NAME_BYTES 255
 #define MAX_VIEW_NAMES 8192
 #define MAX_RESPONSE_BYTES (5 * 1024 * 1024)
@@ -76,7 +77,7 @@ static void additions_free(gpointer data)
     g_free(additions);
 }
 
-static char *hex_encode(const char *raw)
+char *storage_hex_encode(const char *raw)
 {
     static const char alphabet[] = "0123456789abcdef";
     gsize length = strlen(raw);
@@ -187,20 +188,20 @@ static gboolean socket_ready(GSocket *socket, GIOCondition mode, gint64 deadline
 
 /* Resolve in the worker. NO_XDEV relative to the selected FUSE root
  * rejects nested mounts, and NO_SYMLINKS keeps the virtual key literal. */
-static guint64 mount_id(const Subscription *sub)
+guint64 storage_mount_id(const char *mount, const char *relative)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
         .resolve = RESOLVE_NO_SYMLINKS,
     };
-    int root = syscall(SYS_openat2, AT_FDCWD, sub->mount, &how, sizeof(how));
+    int root = syscall(SYS_openat2, AT_FDCWD, mount, &how, sizeof(how));
     if (root < 0)
         return 0;
     struct statfs fs;
     struct statx info;
     guint64 id = 0;
     how.resolve |= RESOLVE_NO_XDEV | RESOLVE_BENEATH;
-    int directory = syscall(SYS_openat2, root, sub->relative, &how, sizeof(how));
+    int directory = syscall(SYS_openat2, root, relative, &how, sizeof(how));
     if (directory >= 0 && fstatfs(root, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC &&
         statx(root, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_MNT_ID, &info) == 0 &&
         (info.stx_mask & STATX_MNT_ID))
@@ -211,12 +212,12 @@ static guint64 mount_id(const Subscription *sub)
     return id;
 }
 
-static Additions *request_additions(const Subscription *sub)
+char *storage_control_frame(const char *endpoint, const char *request, gsize limit, gsize *length)
 {
     g_autoptr(GSocketClient) client = g_socket_client_new();
     g_socket_client_set_enable_proxy(client, FALSE);
     g_socket_client_set_timeout(client, 1);
-    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(sub->endpoint);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(endpoint);
     g_autoptr(GSocketConnection) connection =
         g_socket_client_connect(client, G_SOCKET_CONNECTABLE(address), NULL, NULL);
     if (connection == NULL)
@@ -226,6 +227,38 @@ static Additions *request_additions(const Subscription *sub)
     if (peer == NULL || g_credentials_get_unix_user(peer, NULL) != geteuid())
         return NULL;
 
+    g_socket_set_blocking(socket, FALSE);
+    gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+    gsize sent = 0;
+    gsize request_length = strlen(request);
+    while (sent < request_length && socket_ready(socket, G_IO_OUT, deadline)) {
+        gssize written = g_socket_send(socket, request + sent, request_length - sent, NULL, NULL);
+        if (written <= 0)
+            return NULL;
+        sent += written;
+    }
+    if (sent != request_length)
+        return NULL;
+
+    g_autoptr(GByteArray) frame = g_byte_array_sized_new(MIN(limit, 4096));
+    while (frame->len < limit && socket_ready(socket, G_IO_IN, deadline)) {
+        char buffer[4096];
+        gsize available = MIN(sizeof(buffer), limit - frame->len);
+        gssize count = g_socket_receive(socket, buffer, available, NULL, NULL);
+        if (count <= 0)
+            return NULL;
+        char *lf = memchr(buffer, '\n', count);
+        g_byte_array_append(frame, (guint8 *)buffer, lf != NULL ? lf - buffer : count);
+        if (lf != NULL) {
+            *length = frame->len;
+            return (char *)g_byte_array_free(g_steal_pointer(&frame), FALSE);
+        }
+    }
+    return NULL;
+}
+
+static Additions *request_additions(const Subscription *sub)
+{
     g_autofree char *cursor = sub->generation == NULL
         ? g_strdup_printf("\"revision\":%" G_GINT64_FORMAT, sub->revision)
         : g_strdup_printf("\"generation\":\"%s\",\"revision\":%" G_GINT64_FORMAT,
@@ -234,32 +267,9 @@ static Additions *request_additions(const Subscription *sub)
         g_strdup_printf("{\"command\":\"desktop.changes.v2\",\"mount_hex\":\"%s\","
                         "\"directory_hex\":\"%s\",%s}\n",
                         sub->mount_hex, sub->directory_hex, cursor);
-    g_socket_set_blocking(socket, FALSE);
-    gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
-    gsize sent = 0;
-    gsize length = strlen(request);
-    while (sent < length && socket_ready(socket, G_IO_OUT, deadline)) {
-        gssize written = g_socket_send(socket, request + sent, length - sent, NULL, NULL);
-        if (written <= 0)
-            return NULL;
-        sent += written;
-    }
-    if (sent != length)
-        return NULL;
-
-    g_autoptr(GByteArray) frame = g_byte_array_sized_new(4096);
-    while (frame->len < MAX_RESPONSE_BYTES && socket_ready(socket, G_IO_IN, deadline)) {
-        char buffer[4096];
-        gsize available = MIN(sizeof(buffer), MAX_RESPONSE_BYTES - frame->len);
-        gssize count = g_socket_receive(socket, buffer, available, NULL, NULL);
-        if (count <= 0)
-            return NULL;
-        char *lf = memchr(buffer, '\n', count);
-        g_byte_array_append(frame, (guint8 *)buffer, lf != NULL ? lf - buffer : count);
-        if (lf != NULL)
-            return parse_additions((const char *)frame->data, frame->len, sub);
-    }
-    return NULL;
+    gsize length;
+    g_autofree char *frame = storage_control_frame(sub->endpoint, request, MAX_RESPONSE_BYTES, &length);
+    return frame != NULL ? parse_additions(frame, length, sub) : NULL;
 }
 
 static void worker(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
@@ -267,12 +277,12 @@ static void worker(GTask *task, gpointer source, gpointer data, GCancellable *ca
     (void)source;
     (void)cancellable;
     const Subscription *sub = data;
-    guint64 id = mount_id(sub);
+    guint64 id = storage_mount_id(sub->mount, sub->relative);
     Additions *additions = NULL;
     if (id != 0 && (sub->mount_id == 0 || id == sub->mount_id)) {
         additions = request_additions(sub);
         if (additions != NULL) {
-            if (additions->entries != NULL && id != mount_id(sub))
+            if (additions->entries != NULL && id != storage_mount_id(sub->mount, sub->relative))
                 g_clear_pointer(&additions, additions_free);
             else
                 additions->mount_id = id;
@@ -369,15 +379,86 @@ static gboolean poll_subscription(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-static gboolean is_nautilus(void)
+static char *bridge_mount;
+static char *bridge_socket;
+
+static gboolean has_loader_substitution(const char *path)
 {
-    static gsize checked = 0;
-    if (g_once_init_enter(&checked)) {
-        g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
-        g_autofree char *name = exe != NULL ? g_path_get_basename(exe) : NULL;
-        g_once_init_leave(&checked, g_strcmp0(name, "nautilus") == 0 ? 1 : 2);
+    static const char *const tokens[] = { "ORIGIN", "LIB", "PLATFORM" };
+
+    // glibc expands only these tokens. Unbraced names end at a
+    // non-identifier character; other dollar signs are literal.
+    for (const char *dollar = strchr(path, '$'); dollar != NULL;
+         dollar = strchr(dollar + 1, '$')) {
+        gboolean braced = dollar[1] == '{';
+        const char *name = dollar + (braced ? 2 : 1);
+        for (gsize i = 0; i < G_N_ELEMENTS(tokens); i++) {
+            if (!g_str_has_prefix(name, tokens[i]))
+                continue;
+            char next = name[strlen(tokens[i])];
+            if (braced ? next == '}' : !g_ascii_isalnum(next) && next != '_')
+                return TRUE;
+        }
     }
-    return checked == 1;
+    return FALSE;
+}
+
+static void __attribute__((constructor)) initialize_bridge(void)
+{
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree char *name = exe != NULL ? g_path_get_basename(exe) : NULL;
+    if (g_strcmp0(name, "nautilus") != 0)
+        return;
+
+    // Capture settings before Nautilus starts. Other preload constructors must not
+    // race environment access from their own threads.
+    bridge_mount = g_strdup(g_getenv("STORAGE_NAUTILUS_MOUNT"));
+    bridge_socket = g_strdup(g_getenv("STORAGE_NAUTILUS_SOCKET"));
+    g_unsetenv("STORAGE_NAUTILUS_MOUNT");
+    g_unsetenv("STORAGE_NAUTILUS_SOCKET");
+    storage_observe_reload(bridge_mount, bridge_socket);
+
+    const char *preload = g_getenv("LD_PRELOAD");
+    Dl_info self;
+    if (preload == NULL || !dladdr(&bridge_mount, &self) || self.dli_fname == NULL)
+        return;
+
+    // Match the loaded object, including filesystem aliases, without using its basename.
+    struct stat image;
+    gboolean have_image = stat(self.dli_fname, &image) == 0;
+    g_autofree char *entries = g_strdup(preload);
+    g_autoptr(GString) kept = g_string_new(NULL);
+    gboolean removed = FALSE;
+    gboolean has_other_entry = FALSE;
+    // Drop the separator after a removed token, or the one before it if
+    // the token is last. Preserve the rest of the caller's list verbatim.
+    for (char *next = entries; next != NULL;) {
+        char *entry = next;
+        next = strpbrk(entry, " :");
+        char separator = next != NULL ? *next : '\0';
+        if (next != NULL)
+            *next++ = '\0';
+        struct stat candidate;
+        if (!has_loader_substitution(entry) &&
+            (strcmp(entry, self.dli_fname) == 0 ||
+             (have_image && strchr(entry, '/') != NULL && stat(entry, &candidate) == 0 &&
+              image.st_dev == candidate.st_dev && image.st_ino == candidate.st_ino))) {
+            removed = TRUE;
+            if (separator == '\0' && kept->len != 0)
+                g_string_truncate(kept, kept->len - 1);
+            continue;
+        }
+        g_string_append(kept, entry);
+        if (separator != '\0')
+            g_string_append_c(kept, separator);
+        has_other_entry |= *entry != '\0';
+    }
+    if (removed) {
+        if (!has_other_entry)
+            g_unsetenv("LD_PRELOAD");
+        else if (!g_setenv("LD_PRELOAD", kept->str, TRUE))
+            g_warning("Storage desktop additions could not update LD_PRELOAD");
+    }
 }
 
 GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
@@ -394,10 +475,9 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     }
 
     GFileMonitor *monitor = ((MonitorDirectory)symbol)(file, flags, cancellable, error);
-    const char *mount = g_getenv("STORAGE_NAUTILUS_MOUNT");
-    const char *socket = g_getenv("STORAGE_NAUTILUS_SOCKET");
-    if (monitor == NULL || mount == NULL || socket == NULL || !is_nautilus() ||
-        !g_file_is_native(file))
+    const char *mount = bridge_mount;
+    const char *socket = bridge_socket;
+    if (monitor == NULL || mount == NULL || socket == NULL || !g_file_is_native(file))
         return monitor;
 
     g_autofree char *path = g_file_get_path(file);
@@ -423,8 +503,8 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     sub->directory = g_object_ref(file);
     sub->mount = g_strdup(mount);
     sub->relative = g_strdup(path[base] == '\0' ? "." : path + base + 1);
-    sub->mount_hex = hex_encode(mount);
-    sub->directory_hex = hex_encode(relative);
+    sub->mount_hex = storage_hex_encode(mount);
+    sub->directory_hex = storage_hex_encode(relative);
     sub->endpoint = g_strdup(socket);
     GSource *poll = g_timeout_source_new(POLL_MS);
     g_source_set_callback(poll, poll_subscription, sub, subscription_unref);

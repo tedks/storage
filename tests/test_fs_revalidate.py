@@ -198,6 +198,7 @@ class RevalidateTestBase(unittest.TestCase):
     revalidate_after = 60.0
     backend_class = LocalBackend
     read_open_flags = os.O_RDONLY
+    desktop_refresh = False
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp())
@@ -218,6 +219,7 @@ class RevalidateTestBase(unittest.TestCase):
             num_sync_workers=1,
             start_sync=start_sync,
             revalidate_after=self.revalidate_after,
+            desktop_mountpoint=self.temp_dir / "mount" if self.desktop_refresh else None,
         )
 
     def tearDown(self):
@@ -266,6 +268,8 @@ class RevalidateTestBase(unittest.TestCase):
 
 
 class TestCacheFirstReadOnly(RevalidateTestBase):
+    desktop_refresh = True
+
     def tearDown(self):
         self.fs.destroy("/")
         shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -278,6 +282,87 @@ class TestCacheFirstReadOnly(RevalidateTestBase):
                     return
             time.sleep(0.01)
         self.fail("validation never completed")
+
+    def test_open_after_refresh_retries_an_older_in_flight_validation(self):
+        path = "/f.txt"
+        old, new = b"first generation", b"later generation is longer"
+        self.rewrite_member("f.txt", old, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), old)
+        self.age_checks()
+        entered, release = threading.Event(), threading.Event()
+        stat_member = self.member.stat
+        copy_to_local = self.member.copy_to_local
+        copied_at = []
+
+        def hold_old_stat(requested):
+            observation = stat_member(requested)
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release the old stat")
+            return observation
+
+        def record_copy(source, staged):
+            copied_at.append(time.monotonic())
+            return copy_to_local(source, staged)
+
+        namespace = self.fs.namespace
+        scope = {"mount_hex": os.fsencode(self.temp_dir / "mount").hex(),
+                 "directory_hex": os.fsencode("/").hex()}
+        cached = self.cache_dir / "f.txt"
+        with patch.object(self.member, "stat", side_effect=hold_old_stat), \
+             patch.object(self.member, "copy_to_local", side_effect=record_copy):
+            try:
+                self.assertEqual(self.read_through(path), old)
+                self.assertTrue(entered.wait(5), "ordinary validation did not reach the member")
+                reader = self.fs.open(path, os.O_RDONLY)
+                try:
+                    self.rewrite_member("f.txt", new, mtime=1_700_000_100)
+                    request = namespace.refresh_desktop_directory(
+                        {**scope, "since_us": time.monotonic_ns() // 1000},
+                    )
+                    self.assertEqual("queued", request["status"])
+                    deadline = time.monotonic() + 5
+                    status = "queued"
+                    while status == "queued" and time.monotonic() < deadline:
+                        receipt = namespace.refresh_desktop_directory({**scope, "id": request["id"]})
+                        status = receipt["status"]
+                        if status == "queued":
+                            time.sleep(0.01)
+                    self.assertEqual("ok", status)
+
+                    # The post-publication open serves local bytes even while
+                    # the old stat is blocked. It also owes newer validation.
+                    with concurrent.futures.ThreadPoolExecutor() as pool:
+                        opener = pool.submit(self.read_through, path)
+                        try:
+                            self.assertEqual(opener.result(timeout=1), old)
+                        finally:
+                            release.set()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        with self.fs._member_checks_lock:
+                            if path in self.fs._deferred_validations:
+                                break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("validation did not defer to the open generation")
+                    self.assertEqual(self.fs.read(path, 1024, 0, reader), old)
+                    self.assertEqual(cached.read_bytes(), old)
+                finally:
+                    self.fs.release(path, reader)
+
+                deadline = time.monotonic() + 5
+                while cached.read_bytes() != new and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.wait_validation(path)
+                self.assertEqual(self.read_through(path), new)
+                self.assertEqual(len(copied_at), 1)
+                checked_at = self.fs._member_checks[path].verified_at
+                self.assertGreaterEqual(checked_at, namespace.last_explicit_refresh("/").published_at)
+                self.assertLessEqual(checked_at, copied_at[0])
+            finally:
+                release.set()
 
     def test_restart_and_overlapping_hits_preserve_reader_generations(self):
         path = "/f.txt"

@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from uuid import uuid4
 
 from fuse import FuseOSError
 
@@ -20,6 +21,7 @@ from .cache_metadata import (
     cached_member_attributes, legacy_member_mtime, regular_file_stat,
 )
 from .checksums import ChecksumBasis, ChecksumRecord
+from .control import ControlError
 from .desktop_additions import DesktopAdditions
 from .models import SyncStatus
 from .pathing import ResolvedPath, canonicalize_virtual_path
@@ -48,6 +50,8 @@ DEFAULT_STAT_MEMO_LIMIT = 8192
 # Child names remembered per directory while a listing of it is in flight
 # (see _note_child_race_locked); past this the listing is dropped instead.
 _MAX_CHILD_RACES = 1024
+_MAX_EXPLICIT_REFRESHES = 8
+_MAX_REFRESH_RECEIPTS = 32
 
 
 # rename(2) errors that mean it refused and changed nothing.
@@ -85,6 +89,16 @@ class _ListingTicket(NamedTuple):
     generation: int
     child_seq: int
 
+
+class _ExplicitRefresh(NamedTuple):
+    path: str
+    id: str
+    done: concurrent.futures.Future
+
+
+class _ExplicitPublication(NamedTuple):
+    listed_at: float
+    published_at: float
 
 
 def _member_mutation(path_args: int):
@@ -228,6 +242,11 @@ class NamespaceService:
         self._child_races: Dict[str, Dict[str, int]] = {}
         # Directories with a background refresh queued or running: one each.
         self._background_refreshes: Set[str] = set()
+        # Explicit requests are bounded and leave small pollable receipts.
+        # Publication times age only the direct children's open checks.
+        self._explicit_pending: Dict[str, _ExplicitRefresh] = {}
+        self._explicit_receipts: Dict[str, _ExplicitRefresh] = {}
+        self._explicit_at: Dict[str, _ExplicitPublication] = {}
         # When the member reads behind each directory's published listing
         # began (monotonic). A background refresh and a foreground listing
         # of one directory share a generation, so a listing that began
@@ -561,10 +580,13 @@ class NamespaceService:
     def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int, at: float,
                        answered_by: str):
         with self.listing_lock:
+            parent, _, name = path.rpartition("/")
+            refresh = self._explicit_at.get(parent or "/") if name else None
             if (
                 self.readdir_snapshot_ttl <= 0
                 or self._stat_floor > epoch
                 or self._stat_dropped.get(path, 0) > epoch
+                or (refresh is not None and at < refresh.published_at)
             ):
                 return
             by_hint = self._stat_memo.get(path, {})
@@ -1090,7 +1112,10 @@ class NamespaceService:
             if name not in listing[2]:
                 inputs = self._view_inputs.get(parent)
                 names = inputs[1] if inputs else {}
-                result = self._walk_listing_locked(listing, name, online, names)
+                fresh = [member for member in online if member in self._fresh_members.get(parent, ())]
+                result = self._walk_listing_locked(listing, name, fresh, names)
+                if result in (None, LISTED_MISSING) and fresh != online:
+                    result = self._walk_listing_locked(listing, name, online, names)
                 if result in (None, LISTED_MISSING) and online != members:
                     result = self._walk_listing_locked(listing, name, members, names)
                 if result is LISTED_MISSING and (
@@ -1201,11 +1226,20 @@ class NamespaceService:
             snapshot = self.readdir_snapshot.get(path)
             listing = self.entry_attrs.get(path)
             incomplete = len(self._fresh_members.get(path, ())) < len(self.backends)
+            explicit = self._explicit_pending.get(path)
+            published = self._explicit_at.get(path)
             self._touch_listing_locked(path)
-        if snapshot and listing and self.readdir_snapshot_ttl > 0:
+        if snapshot and listing and (self.readdir_snapshot_ttl > 0 or explicit is not None):
             now = time.monotonic()
-            retry_due = incomplete and now - snapshot[0] >= self.refresh_member_timeout
-            if snapshot[0] == float("-inf") or now - snapshot[0] > self.readdir_snapshot_ttl or retry_due:
+            # Give a completed partial scan time to settle before its desktop
+            # reload can trigger the next ordinary retry.
+            retry_from = (published.published_at
+                          if published is not None and published.listed_at == snapshot[0]
+                          else snapshot[0])
+            if (explicit is None and (
+                now - retry_from > self.readdir_snapshot_ttl
+                or (incomplete and now - retry_from >= self.refresh_member_timeout)
+            )):
                 self._schedule_refresh(path)
             return self._served_snapshot(path, snapshot)
 
@@ -1217,7 +1251,11 @@ class NamespaceService:
         if self.progressive_listings and len(self.backends) > 1:
             return self._progressive_readdir(path)
 
-        ticket = self._begin_listing(path)
+        with self.listing_lock:
+            explicit = self._explicit_pending.get(path)
+            ticket = self._begin_listing_locked(path) if explicit is None else None
+        if explicit is not None:
+            return self._await_explicit_listing(explicit)
         try:
             return self._list_members(path, ticket)
         finally:
@@ -1226,15 +1264,20 @@ class NamespaceService:
     def _progressive_readdir(self, path: str):
         """Return after a successful member listing. Publish later unions on completion."""
         with self.listing_lock:
+            explicit = self._explicit_pending.get(path)
             current = self._first_publications.get(path)
             generation = self._listing_generation.get(path, 0)
-            if current is not None and current[0] == generation and not current[1].done():
+            if explicit is not None:
+                ticket = None
+            elif current is not None and current[0] == generation and not current[1].done():
                 first = current[1]
                 ticket = None
             else:
                 ticket = self._begin_listing_locked(path)
                 first = concurrent.futures.Future()
                 self._first_publications[path] = (ticket.generation, first)
+        if explicit is not None:
+            return self._await_explicit_listing(explicit)
         if ticket is None:
             return first.result()
 
@@ -1316,6 +1359,93 @@ class NamespaceService:
             self._schedule_refresh(path)
         return response
 
+    def refresh_desktop_directory(self, arguments):
+        """Start or poll an explicit refresh without blocking the control server."""
+        scope = {"mount_hex", "directory_hex"}
+        if set(arguments) not in (scope | {"since_us"}, scope | {"id"}):
+            raise ControlError("Invalid desktop refresh request")
+        path = self.desktop_additions.directory_for_mount(arguments)
+        with self.listing_lock:
+            if "id" in arguments:
+                job_id = arguments["id"]
+                if not isinstance(job_id, str):
+                    raise ControlError("Invalid desktop refresh ID")
+                job = self._explicit_receipts.get(job_id)
+                if job is None or job.path != path:
+                    return {"status": "expired"}
+                return {"status": job.done.result() if job.done.done() else "queued", "id": job.id}
+            since = arguments["since_us"]
+            if type(since) is not int or not 0 <= since <= time.monotonic_ns() // 1000:
+                raise ControlError("Invalid desktop refresh gesture time")
+            if since < self.desktop_additions.started_us:
+                return {"status": "expired"}
+            active = self._explicit_pending.get(path)
+            if active is not None:
+                return {"status": "queued", "id": active.id}
+            if path in self._listings_in_flight or len(self._explicit_pending) >= _MAX_EXPLICIT_REFRESHES:
+                return {"status": "busy"}
+            if self._listing_shut_down:
+                return {"status": "unavailable"}
+            if len(self._explicit_receipts) >= _MAX_REFRESH_RECEIPTS:
+                oldest = next(key for key, job in self._explicit_receipts.items() if job.done.done())
+                del self._explicit_receipts[oldest]
+            job = _ExplicitRefresh(path, uuid4().hex, concurrent.futures.Future())
+            self._explicit_receipts[job.id] = self._explicit_pending[path] = job
+            ticket = self._begin_listing_locked(path)
+
+        executor = self._background_executor()
+        try:
+            future = executor.submit(self._run_explicit_refresh, job, ticket) if executor else None
+        except RuntimeError:
+            future = None  # shutdown raced submit
+        if future is None:
+            self._finish_explicit_refresh(job, "unavailable")
+        else:
+            future.add_done_callback(
+                lambda f: self._finish_explicit_refresh(job, "unavailable") if f.cancelled() else None
+            )
+        return {"status": "queued", "id": job.id}
+
+    def _run_explicit_refresh(self, job, ticket):
+        result = {"status": "unavailable"}
+        try:
+            self._list_members(job.path, ticket, background=True, explicit_result=result)
+        except Exception as exc:
+            self.logger.debug("explicit refresh failed for %s: %s", job.path, exc)
+        finally:
+            self._finish_explicit_refresh(job, result["status"])
+
+    def _finish_explicit_refresh(self, job, status):
+        self._end_listing(job.path)
+        with self.listing_lock:
+            job.done.set_result(status)
+            del self._explicit_pending[job.path]
+
+    def _await_explicit_listing(self, job):
+        try:
+            job.done.result(timeout=self.refresh_member_timeout)
+        except concurrent.futures.TimeoutError:
+            # A cold readdir waits at most one member deadline even if
+            # this job is still queued behind other background work.
+            pass
+        with self.listing_lock:
+            snapshot = self.readdir_snapshot.get(job.path)
+        if snapshot is not None:
+            return self._served_snapshot(job.path, snapshot)
+        # A failed scan does not publish, but readdir can still use its
+        # usual cache and last-known member-name fallback.
+        with self.dir_cache_lock:
+            previous = dict(self.dir_cache.get(job.path, {}))
+        entries = self._local_listing(job.path).union(*previous.values())
+        return sorted(self._apply_conflict_view(job.path, entries, previous))
+
+    def last_explicit_refresh(self, path):
+        """Observation and publication times of this directory's last explicit scan."""
+        if self.desktop_additions is None:
+            return None
+        with self.listing_lock:
+            return self._explicit_at.get(path)
+
     def _current_desktop_addition(self, path, revision, name):
         snapshot = self.readdir_snapshot.get(path)
         listing = self.entry_attrs.get(path)
@@ -1394,6 +1524,7 @@ class NamespaceService:
             first = self._first_publications.get(path)
             current_first = first is not None and first[0] == self._listing_generation.get(path)
             if (path in self._background_refreshes or current_first
+                    or path in self._explicit_pending
                     or len(self._background_refreshes) >= 64):
                 return
             self._background_refreshes.add(path)
@@ -1577,7 +1708,7 @@ class NamespaceService:
         return queued
 
     def _list_members(self, path: str, ticket: _ListingTicket, *, background: bool = False,
-                      verify_out: Optional[Dict[str, List[str]]] = None) -> List[str]:
+                      verify_out: Optional[Dict[str, List[str]]] = None, explicit_result=None) -> List[str]:
         """List the cache and every member, and publish the result unless an
         invalidation of the directory raced it, or a listing that began
         later was published first. Children invalidated meanwhile are
@@ -1595,15 +1726,17 @@ class NamespaceService:
         futures = self._submit_member_listings(path, background)
         deadline = started_at + self.refresh_member_timeout if background else None
 
-        try:
-            cache_names = self._local_listing(path)
-        except BaseException:
-            # No member listing outlives the readdir that started it, so
-            # nothing is in flight once FUSE moves on (shutdown() relies on it).
-            concurrent.futures.wait([f for f in futures.values() if f is not None])
-            raise
+        cache_names = set()
+        if explicit_result is None:
+            try:
+                cache_names = self._local_listing(path)
+            except BaseException:
+                # No member listing outlives the readdir that started it, so
+                # nothing is in flight once FUSE moves on (shutdown() relies on it).
+                concurrent.futures.wait([f for f in futures.values() if f is not None])
+                raise
 
-        if background and self.progressive_listings:
+        if background and self.progressive_listings and explicit_result is None:
             return self._publish_refresh_as_members_answer(
                 path, ticket, started_at, listed_wall, cache_names, futures, deadline,
             )
@@ -1636,8 +1769,16 @@ class NamespaceService:
                 # Cancelled by shutdown().
                 outcomes[backend_name] = exc
 
+        if explicit_result is not None:
+            if self._listing_shut_down or all(isinstance(outcome, Exception) for outcome in outcomes.values()):
+                return []
+            # Read the local overlay just before publication. Listing
+            # generations fence concurrent namespace mutations.
+            cache_names = self._local_listing(path)
+            explicit_result["status"] = "superseded"
         return self._publish_listing(
-            path, ticket, started_at, listed_wall, cache_names, outcomes, verify_out=verify_out,
+            path, ticket, started_at, listed_wall, cache_names, outcomes,
+            verify_out=verify_out, explicit_result=explicit_result,
         )
 
     def _publish_refresh_as_members_answer(self, path, ticket, started_at, listed_wall,
@@ -1675,7 +1816,7 @@ class NamespaceService:
         return entries
 
     def _publish_listing(self, path, ticket, started_at, listed_wall, cache_names, outcomes,
-                         *, complete=True, verify_out=None, late_member_names=()):
+                         *, complete=True, verify_out=None, late_member_names=(), explicit_result=None):
         entries = set(cache_names)
         backend_attrs: Dict[str, Dict[str, dict]] = {}
         member_entries: Dict[str, Set[str]] = {}
@@ -1727,7 +1868,7 @@ class NamespaceService:
                     if member in published[1]:
                         split_attrs[member] = dict(published[1][member])
         size_splits = self._size_splits(member_entries, split_attrs)
-        if complete:
+        if complete and explicit_result is None:
             queued = self._schedule_directory_checksums(
                 path,
                 {name: names for name, names in member_entries.items()
@@ -1756,6 +1897,9 @@ class NamespaceService:
             with self.listing_lock:
                 if (
                     self._listing_generation[path] == ticket.generation
+                    # Manual checksum verification may scan concurrently,
+                    # but its older observation cannot settle this view.
+                    and (explicit_result is not None or path not in self._explicit_pending)
                     and started_at >= self._listing_as_of.get(path, float("-inf"))
                     # A name split by size was split from sizes read before a
                     # change to it: the listing would show the conflict view
@@ -1792,6 +1936,20 @@ class NamespaceService:
                     self._fresh_members[path] = fresh_members
                     if self.desktop_additions is not None:
                         self.desktop_additions.published(path, self.listing_limit)
+                    if explicit_result is not None:
+                        # Any verifier already in flight keeps its hash work
+                        # but cannot publish a listing over this refresh.
+                        self._listing_generation[path] += 1
+                        # Discard only this directory's child stats. The
+                        # publication time also fences stats still in flight.
+                        for key in list(self._stat_memo):
+                            if key != "/" and (key.rpartition("/")[0] or "/") == path:
+                                del self._stat_memo[key]
+                        self._explicit_at.pop(path, None)
+                        self._explicit_at[path] = _ExplicitPublication(started_at, time.monotonic())
+                        if len(self._explicit_at) > self.listing_limit:
+                            del self._explicit_at[next(iter(self._explicit_at))]
+                        explicit_result["status"] = "partial" if failed else "ok"
                     if (
                         self.desktop_additions is not None and late_member_names
                         and previous_snapshot is not None and previous_snapshot[0] == started_at

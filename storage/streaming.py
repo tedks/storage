@@ -166,6 +166,7 @@ class PrefetchSession:
     # The member's stat at session start (None when the member has no
     # stat); handed to on_finalized as the revalidation baseline.
     member_stat: Optional[object] = None
+    member_observed_at: float = field(default_factory=time.monotonic)
     # Demand access can arrive before the index row exists. Carry the last
     # timestamp into the new row even if the pending index batch has flushed.
     last_access: float = 0.0
@@ -341,6 +342,7 @@ class StreamingReadManager:
         max_download_workers: Optional[int] = None,
         read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
         poll_desktop_additions: Optional[Callable[[dict], dict]] = None,
+        refresh_desktop_directory: Optional[Callable[[dict], dict]] = None,
     ):
         self.cache_manager = cache_manager
         # Called once the complete file is in the cache (StorageFS records
@@ -388,6 +390,7 @@ class StreamingReadManager:
             "background_fetches": 0,
         }
         self._poll_desktop_additions = poll_desktop_additions
+        self._refresh_desktop_directory = refresh_desktop_directory
         self._control_server = ControlServer(
             self.cache_manager.cache_root, self._handle_control_request, self.logger,
         )
@@ -800,6 +803,10 @@ class StreamingReadManager:
             if self._poll_desktop_additions is None:
                 raise ControlError("Desktop listing delivery is disabled on this mount")
             return self._poll_desktop_additions(arguments)
+        if command == "desktop.refresh.v1":
+            if self._refresh_desktop_directory is None:
+                raise ControlError("Desktop refresh is disabled on this mount")
+            return self._refresh_desktop_directory(arguments)
         if command == "status":
             return {
                 "stats": self._streaming_stats_snapshot(),
@@ -1705,6 +1712,10 @@ class StreamingReadManager:
                 if existing is not None:
                     return self._attach_for_open(existing)
 
+        # The source stat below is the evidence for the completed cache
+        # file. Its freshness starts before that probe, even if a refresh
+        # publishes during the transfer.
+        member_observed_at = time.monotonic()
         try:
             source = self.select_backend_for_read(canonical_path)
         except Exception as exc:
@@ -1764,6 +1775,7 @@ class StreamingReadManager:
                 io_fd=io_fd,
                 refcount=1,
                 member_stat=member_stat,
+                member_observed_at=member_observed_at,
             )
         except BaseException as exc:
             self._discard_staging_file(io_fd, staging_path)

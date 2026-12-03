@@ -20,6 +20,43 @@ sh_test(
     timeout = "moderate",
 )
 
+sh_test(
+    name = "refresh_rows",
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    srcs = ["refresh_rows.sh"],
+    data = [
+        ":caller_preload",
+        ":held_mount",
+        "refresh_rows.py",
+        "visible_rows.py",
+    ],
+    tags = ["local", "manual"],
+    timeout = "moderate",
+)
+
+genrule(
+    name = "caller_preload",
+    srcs = ["caller_preload.c"],
+    outs = ["caller-preload.so"],
+    cmd = "/usr/bin/cc -shared -fPIC -nostdlib -Wall -Wextra -Werror -o $@ $<",
+    local = True,
+    tags = ["manual"],
+)
+
+sh_test(
+    name = "child_preloads",
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    srcs = ["visible_rows.sh"],
+    args = ["--caller-preload", "caller-preload.so"],
+    data = [
+        ":caller_preload",
+        ":held_mount",
+        "visible_rows.py",
+    ],
+    tags = ["local", "manual"],
+    timeout = "moderate",
+)
+
 genrule(
     name = "monitor_probe_binary",
     srcs = ["monitor_probe.c"],
@@ -38,6 +75,7 @@ sh_test(
     srcs = ["visible_rows.sh"],
     args = ["--monitor-probe", "probe/nautilus"],
     data = [
+        ":caller_preload",
         ":held_mount",
         ":monitor_probe_binary",
         "visible_rows.py",

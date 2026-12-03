@@ -123,14 +123,17 @@ class DesktopAdditions:
         self.dropped = self.through
         self.dropped_us = time.monotonic_ns() // 1000
 
+    def directory_for_mount(self, arguments):
+        if _native_path(arguments.get("mount_hex")) != self.mount:
+            raise ControlError("Desktop listing mount does not match control socket")
+        return os.fsdecode(_native_path(arguments.get("directory_hex")))
+
     def poll(self, arguments, current):
         """Return only additions still backed by the originating snapshot."""
         fields = set(arguments) - {"mount_hex", "directory_hex"}
         if fields not in ({"since_us"}, {"generation", "after"}):
             raise ControlError("Invalid desktop listing request")
-        if _native_path(arguments.get("mount_hex")) != self.mount:
-            raise ControlError("Desktop listing mount does not match control socket")
-        path = _native_path(arguments.get("directory_hex"))
+        path = os.fsencode(self.directory_for_mount(arguments))
         status = "ok"
         events = ()
         if "since_us" in arguments:

@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 from storage.fs import StorageFS
 from storage.backends.local import LocalBackend
+from storage.control import request_control_payload
 from storage.models import SyncStatus
 from tests.fuse_mount import run_fuse, stop_fuse
 
@@ -38,6 +39,7 @@ class _MountedCase(unittest.TestCase):
     START_SYNC = True
     FS_KWARGS: dict = {}
     KERNEL_OPTIONS: dict = {}
+    DESKTOP_CONTROL = False
     # Every suite also runs with the multithreaded loop (subclasses below).
     fuse_threads = False
 
@@ -70,6 +72,7 @@ class _MountedCase(unittest.TestCase):
             cache_size=50 * 1024 * 1024,  # 50MB cache
             num_sync_workers=2,
             start_sync=self.START_SYNC,
+            desktop_mountpoint=self.mount_dir if self.DESKTOP_CONTROL else None,
             **self.FS_KWARGS,
         )
         if not self.START_SYNC:
@@ -454,6 +457,7 @@ class TestKernelCacheRefetch(_MountedCase):
 
     START_SYNC = False
     FS_KWARGS = {"revalidate_after": 1.0}
+    DESKTOP_CONTROL = True
     # Names kept far longer than the revalidation age, as on a real mount.
     KERNEL_OPTIONS = {"entry_timeout": 60.0}
 
@@ -479,7 +483,24 @@ class TestKernelCacheRefetch(_MountedCase):
         self.assertEqual(target.read_bytes(), new)
         self.assertEqual(len(new), os.stat(target).st_size)
 
-    def _generation_probe(self, name, page_delta, *, direct=False):
+    def _force_root_refresh(self):
+        scope = {"command": "desktop.refresh.v1",
+                 "mount_hex": os.fsencode(self.mount_dir).hex(), "directory_hex": "2f"}
+
+        def request(**arguments):
+            return request_control_payload(self.cache_dir, json.dumps(scope | arguments).encode(), 2)
+
+        accepted = request(since_us=time.monotonic_ns() // 1000)
+        self.assertEqual(accepted["status"], "queued")
+
+        def finish():
+            status = request(id=accepted["id"])["status"]
+            return status if status != "queued" else None
+
+        self.assertTrue(self._wait_for(finish))
+        self.assertEqual(finish(), "ok")
+
+    def _generation_probe(self, name, page_delta, *, direct=False, explicit=False):
         page = mmap.PAGESIZE
         old = b"".join(bytes([0x11 + i]) * page for i in range(4))
         new = b"".join(bytes([0x71 + i]) * page for i in range(4 + page_delta))
@@ -513,11 +534,14 @@ class TestKernelCacheRefetch(_MountedCase):
             else:
                 self.assertEqual(request("mapped", 0), old[:32])
             self._change_on_member(name, new)
-            with self.fs._member_checks_lock:
-                check = self.fs._member_checks["/" + name]
-                self.fs._member_checks["/" + name] = dataclasses.replace(
-                    check, verified_at=time.monotonic() - 30,
-                )
+            if explicit:
+                self._force_root_refresh()
+            else:
+                with self.fs._member_checks_lock:
+                    check = self.fs._member_checks["/" + name]
+                    self.fs._member_checks["/" + name] = dataclasses.replace(
+                        check, verified_at=time.monotonic() - 30,
+                    )
             with target.open("rb", buffering=0):
                 pass
             legacy = not hasattr(self.fs, "_deferred_validations")
@@ -578,6 +602,11 @@ class TestKernelCacheRefetch(_MountedCase):
         for page_delta in (0, 1, -1):
             with self.subTest(page_delta=page_delta):
                 self._generation_probe(f"mapped-{page_delta}.bin", page_delta)
+
+    def test_explicit_refresh_honors_buffered_mapping_at_high_ttl(self):
+        with patch.object(self.fs, "_revalidate_after", 86400), \
+             patch.object(self.fs.namespace, "readdir_snapshot_ttl", 86400):
+            self._generation_probe("force-mapped.bin", -1, explicit=True)
 
     def test_experimental_direct_reader_generations(self):
         for page_delta in (0, 1, -1):

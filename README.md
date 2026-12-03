@@ -324,6 +324,13 @@ directories can use separate SFTP channels, and background refreshes use
 bounded queues. The opted-in [Nautilus bridge](desktop/README.md) can
 reconcile an already-open directory after later publications.
 
+With the [Nautilus bridge](desktop/README.md), press Ctrl+R or F5 three times
+within five seconds in the same tab and folder to refresh it from Storage's
+members. Nautilus reloads the view after the scan publishes. A new read-only
+open can start background validation of a clean cached child even within
+`revalidate_after`. Later opens see an updated copy after the old buffered
+handles and mappings release and validation finishes.
+
 Member requests for a browse of one directory, 2 SSH members, 20 entries,
 a 6 s window (the remote gate's `test_mounted_browse_request_budget`):
 
@@ -707,6 +714,7 @@ Implemented:
 - Local, SSH/SFTP and rsync storage members (SFTP for reads, rsync for writes); one Paramiko connection per compatible SSH identity within the mount, with a shared pool of SFTP channels
 - Persisted directory observations and cache-first positive lookups, with background refresh and first-member publication on a cold mount
 - Local cache with LRU eviction and asynchronous validation for complete read-only hits. Buffered descriptors and mappings retain their generation until the final release. Cold reads support range streaming and bounded read-ahead.
+- Opt-in Nautilus server refresh for the current folder, with direct-child revalidation on the next new open
 - Member timestamps and stat attributes preserved on regular-file cache fills, including streaming reads. Legacy CLEAN cache entries report recovered source mtime when their recorded evidence agrees.
 - Background sync workers with retry; N-way replication configured per directory through xattrs
 - Conflict detection on sync, and `storage conflicts` to list and resolve conflicts (`--verify` to hash a directory's duplicates again first); a conflict view in listings that splits copies of different sizes from the listing alone and hashes equal-size copies in the background on the members, never by download, keeping hashes across remounts, recording what sync uploads and re-verifying recorded hashes slowly

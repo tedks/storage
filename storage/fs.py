@@ -92,11 +92,15 @@ class MemberCheck:
     cache_identity: Tuple[int, int, int]
     verified_at: float
     members: Dict[str, Tuple[int, float]] = field(default_factory=dict)
+    # A listing verifies from its observation time, which predates commit.
+    # Record that publication separately so it satisfies the explicit refresh.
+    verified_refresh_at: Optional[float] = None
 
 
 @dataclass
 class PendingValidation:
     removal_only: bool
+    refresh_at: Optional[float]
     cancelled: threading.Event = field(default_factory=threading.Event)
     follow_up: Optional[bool] = None  # True checks absence only, False includes content.
 
@@ -363,10 +367,10 @@ class StorageFS(Operations):
         # queries until one of those holders answers again or the age
         # passes. Under _member_checks_lock.
         self._revalidate_unreachable: Dict[str, Tuple[float, Tuple[str, ...]]] = {}
-        # The stat that found the change, kept with the pin so the refetch
-        # takes its baseline from it instead of stat-ing the member again.
+        # The stat and observation time that found the change. Keep them
+        # with the pin so the refetch needn't stat the member again.
         # Same lifetime as the pin (dropped when open() ends).
-        self._pinned_stats: Dict[str, Tuple[Backend, os.stat_result]] = {}
+        self._pinned_stats: Dict[str, Tuple[Backend, os.stat_result, float]] = {}
 
         # Background sync manager
         self.sync_manager = SyncManager(
@@ -486,12 +490,14 @@ class StorageFS(Operations):
             read_ahead_window=streaming_read_ahead_window,
             on_finalized=lambda session: self._record_fetched(
                 session.canonical_path, session.final_cache_path,
-                session.backend, session.member_stat,
+                session.backend, session.member_stat, session.member_observed_at,
             ),
             partial_suffix=self._PARTIAL_SUFFIX,
             stream_state_xattr=self._STREAM_STATE_XATTR,
             poll_desktop_additions=(self.namespace.poll_desktop_additions
                                     if desktop_mountpoint is not None else None),
+            refresh_desktop_directory=(self.namespace.refresh_desktop_directory
+                                       if desktop_mountpoint is not None else None),
         )
         self._streaming_reads = self._streaming_manager.streaming_reads
         self._streaming_chunk_size = self._streaming_manager.chunk_size
@@ -1420,12 +1426,12 @@ class StorageFS(Operations):
             raise OSError(errno.EHOSTUNREACH, "streaming source may be unavailable")
         return None
 
-    def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[os.stat_result]:
-        """The stat revalidation just took of backend, when this open is refetching from it."""
+    def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[Tuple[os.stat_result, float]]:
+        """The member stat and its observation time, for a pinned refetch."""
         with self._member_checks_lock:
             held = self._pinned_stats.get(canonical_path)
         if held is not None and held[0] is backend:
-            return held[1]
+            return held[1], held[2]
         return None
 
     def _clear_recheck(self, canonical_path: str, backend_name: str):
@@ -1559,7 +1565,8 @@ class StorageFS(Operations):
                             updates: Dict[str, Tuple[int, float]], *, replace: bool = False,
                             drop: Tuple[str, ...] = (),
                             drop_unless_checked_since: Optional[MemberCheck] = None,
-                            verified_at: Optional[float] = None):
+                            verified_at: Optional[float] = None,
+                            verified_refresh_at: Optional[float] = None):
         """Record a check, merging member baselines, in memory and on the cache file.
 
         The check is dated now, or verified_at (a time.monotonic() value).
@@ -1611,7 +1618,8 @@ class StorageFS(Operations):
             check = MemberCheck(
                 cache_identity=identity,
                 verified_at=time.monotonic() if verified_at is None else verified_at,
-                members=members)
+                members=members,
+                verified_refresh_at=verified_refresh_at)
             self._member_checks[canonical_path] = check
             if (members or dropped) and (previous is None or previous.cache_identity != identity
                                          or previous.members != members):
@@ -1625,13 +1633,17 @@ class StorageFS(Operations):
                     self.logger.debug("could not persist member baseline: %r", exc)
 
     def _record_fetched(self, canonical_path: str, cache_path: Path, backend: Backend,
-                        member_stat: Optional[os.stat_result]):
+                        member_stat: Optional[os.stat_result], observed_at: float):
         """A full fetch from backend just finished; member_stat was taken before it.
 
         Stat before copy: a change landing in between leaves a baseline older
         than the copy, which costs one needless refetch at the next check;
         the other order could pair a new baseline with old bytes and never
         see the change.
+
+        Date the evidence from before the member probe. A refresh can publish
+        while this copy is in progress, and completion says nothing about
+        whether the bytes reflect the newer listing.
 
         Also called off the FUSE thread, from a stream's on_finalized. It can
         then land after the FUSE thread's own refetch of the same path and
@@ -1647,7 +1659,8 @@ class StorageFS(Operations):
         size, mtime = getattr(member_stat, "st_size", None), getattr(member_stat, "st_mtime", None)
         if size is not None and mtime is not None:
             members[backend.name] = (size, mtime)
-        self._store_member_check(canonical_path, cache_path, identity, members, replace=True)
+        self._store_member_check(canonical_path, cache_path, identity, members,
+                                 replace=True, verified_at=observed_at)
         self._clear_recheck(canonical_path, backend.name)
         with self._member_checks_lock:
             self._revalidate_unreachable.pop(canonical_path, None)
@@ -1684,6 +1697,7 @@ class StorageFS(Operations):
                 had_baseline = backend.name in check.members
             else:
                 had_baseline = backend.name in self._load_persisted_members(cache_path, identity)
+        checked_at = time.monotonic()
         try:
             member_stat = backend.stat(virtual_path)
         except Exception as exc:
@@ -1691,11 +1705,13 @@ class StorageFS(Operations):
             self._record_uploaded_checksum(virtual_path, backend.name, None, None)
             if had_baseline:
                 self._store_member_check(virtual_path, cache_path, identity, {},
-                                         drop=(backend.name,), drop_unless_checked_since=check)
+                                         drop=(backend.name,), drop_unless_checked_since=check,
+                                         verified_at=checked_at)
             return
         self._record_uploaded_checksum(virtual_path, backend.name, checksum, member_stat)
         self._store_member_check(virtual_path, cache_path, identity,
-                                 {backend.name: (member_stat.st_size, member_stat.st_mtime)})
+                                 {backend.name: (member_stat.st_size, member_stat.st_mtime)},
+                                 verified_at=checked_at)
 
     def _record_uploaded_checksum(self, virtual_path: str, backend_name: str,
                                   checksum: Optional[str], member_stat):
@@ -1785,7 +1801,7 @@ class StorageFS(Operations):
         return False
 
     def _listing_confirms_baseline(self, resolved: ResolvedPath, backend: Backend,
-                                   members: Dict[str, Tuple[int, float]]) -> Optional[float]:
+                                   members: Dict[str, Tuple[int, float]], refresh) -> Optional[float]:
         """The start time of a recent listing of the parent that shows backend's copy at its baseline.
 
         Saves a stat per file when a tree is walked: the listing (a member
@@ -1817,27 +1833,39 @@ class StorageFS(Operations):
         if listed is None:
             return None
         listed_at, attrs = listed
+        if (refresh is not None and listed_at != refresh.listed_at
+                and listed_at < refresh.published_at):
+            return None
         if (attrs.get("st_size"), attrs.get("st_mtime")) != baseline:
             return None
         return listed_at
 
+    def _member_check_is_fresh(self, check: Optional[MemberCheck], refresh) -> bool:
+        return (check is not None and time.monotonic() - check.verified_at < self._revalidate_after
+                and (refresh is None or check.verified_at >= refresh.published_at
+                     or check.verified_refresh_at == refresh.published_at))
+
     def _schedule_cached_validation(self, resolved: ResolvedPath, *, removal_only=False, resume=False):
         path = resolved.canonical_path
+        refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+        refresh_at = refresh.published_at if refresh is not None else None
         with self._member_checks_lock:
             check = self._member_checks.get(path)
-            if check is not None and time.monotonic() - check.verified_at < self._revalidate_after:
+            if self._member_check_is_fresh(check, refresh):
                 if resume:
                     self._deferred_validations.discard(path)
                 return
             pending = self._pending_validations.get(path)
             if pending is not None:
-                if pending.cancelled.is_set() or (pending.removal_only and not removal_only):
+                if (pending.cancelled.is_set()
+                        or (pending.removal_only and not removal_only)
+                        or (refresh_at is not None and pending.refresh_at != refresh_at)):
                     pending.follow_up = removal_only and pending.follow_up is not False
                 return
             if len(self._pending_validations) >= 64 or (path in self._deferred_validations) != resume:
                 return
             self._deferred_validations.discard(path)
-            pending = PendingValidation(removal_only)
+            pending = PendingValidation(removal_only, refresh_at)
             self._pending_validations[path] = pending
 
         def finished(future=None):
@@ -1851,7 +1879,7 @@ class StorageFS(Operations):
 
         try:
             future = self._validation_executor.submit(
-                self._validate_complete_copy, resolved, pending.cancelled, removal_only,
+                self._validate_complete_copy, resolved, pending.cancelled, removal_only, refresh,
             )
         except RuntimeError:  # shutdown raced the request
             finished()
@@ -1883,7 +1911,7 @@ class StorageFS(Operations):
         return True
 
     def _validate_complete_copy(self, resolved: ResolvedPath, cancelled: threading.Event,
-                                removal_only: bool):
+                                removal_only: bool, refresh):
         """Check and stage off the path lock. Commit only against the observed local copy."""
         path, cache_path = resolved.canonical_path, resolved.cache_path
         try:
@@ -1909,18 +1937,21 @@ class StorageFS(Operations):
                 if check is not None and check.cache_identity == identity:
                     members = dict(check.members)
                 forced = backend.name in self._recheck.get(path, ())
-            listed_at = None if forced else self._listing_confirms_baseline(resolved, backend, members)
+            listed_at = self._listing_confirms_baseline(resolved, backend, members, refresh)
             if listed_at is not None:
-                self._finish_cached_validation(path, cache_path, old, row, cancelled,
-                                               {backend.name: members[backend.name]}, listed_at)
+                self._finish_cached_validation(
+                    resolved, old, row, cancelled, {backend.name: members[backend.name]}, listed_at,
+                    verified_refresh_at=refresh.published_at if refresh is not None else None,
+                )
                 return
 
+            checked_at = time.monotonic()
             try:
                 observed = backend.stat(path)
             except FileNotFoundError:
                 if forced and self._absent_on_every_member(path):
-                    self._finish_cached_validation(path, cache_path, old, row, cancelled,
-                                                   {}, time.monotonic(), remove=True)
+                    self._finish_cached_validation(resolved, old, row, cancelled,
+                                                   {}, checked_at, remove=True)
                 return
             if removal_only:
                 return
@@ -1933,8 +1964,8 @@ class StorageFS(Operations):
             changed = stamp != baseline if baseline is not None else (
                 observed.st_size != old.st_size or observed.st_mtime > old.st_mtime)
             if not forced and not changed:
-                self._finish_cached_validation(path, cache_path, old, row, cancelled,
-                                               {backend.name: stamp}, time.monotonic())
+                self._finish_cached_validation(resolved, old, row, cancelled,
+                                               {backend.name: stamp}, checked_at)
                 return
 
             if cancelled.is_set() or self._destroying.is_set() or not backend.is_available():
@@ -1948,17 +1979,25 @@ class StorageFS(Operations):
             ) as staged:
                 if member_generation(backend.stat(path)) != generation:
                     return
-                self._finish_cached_validation(path, cache_path, old, row, cancelled,
-                                               {}, time.monotonic(), staged, backend, observed)
+                self._finish_cached_validation(resolved, old, row, cancelled,
+                                               {}, checked_at, staged, backend, observed)
         except Exception as exc:
             self.logger.debug("Cached file validation did not publish for %s: %r", path, exc)
 
-    def _finish_cached_validation(self, path, cache_path, old, row, cancelled, baselines,
-                                  checked_at, staged=None, backend=None, observed=None, *, remove=False):
+    def _finish_cached_validation(self, resolved, old, row, cancelled, baselines, checked_at,
+                                  staged=None, backend=None, observed=None, *, remove=False,
+                                  verified_refresh_at=None):
+        path, cache_path = resolved.canonical_path, resolved.cache_path
         with self._path_locked(path), self._validation_commit_lock:
             if cancelled.is_set() or self._destroying.is_set():
                 return
             with self.cache_manager.cache_size_change(), self.state_manager.metadata_lock, self._fd_lock:
+                refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+                # A newer publication can supersede a stat or staged copy
+                # even when the local inode and dirty generation are unchanged.
+                if (refresh is not None and checked_at < refresh.published_at
+                        and verified_refresh_at != refresh.published_at):
+                    return
                 current = regular_file_stat(cache_path)
                 metadata = self.state_manager.get_file_metadata(path)
                 repairs = self.cache_manager.member_repairs
@@ -1979,7 +2018,8 @@ class StorageFS(Operations):
                     self._forget_member_check(path, path_gone=True)
                 elif staged is None:
                     self._store_member_check(path, cache_path, self._cache_identity(current),
-                                             baselines, verified_at=checked_at)
+                                             baselines, verified_at=checked_at,
+                                             verified_refresh_at=verified_refresh_at)
                     return
                 else:
                     if (self._defer_for_buffered_reader_locked(path) or current.st_nlink != 1
@@ -1998,14 +2038,14 @@ class StorageFS(Operations):
                     self.cache_manager.sync_cache_metadata(path, metadata, cache_path=staged)
                     os.replace(staged, cache_path)
                     self.state_manager.set_file_metadata(metadata)
-                    self._record_fetched(path, cache_path, backend, observed)
+                    self._record_fetched(path, cache_path, backend, observed, checked_at)
             if remove:
                 self.namespace.record_local_child(self._resolve_path(path))
 
     def _revalidate_cached_file(self, resolved: ResolvedPath):
         """Refetch a CLEAN cached file whose member copy changed.
 
-        Called by open() for a canonical path. Within revalidate_after of the
+        Called by write-capable open() for a canonical path. Within revalidate_after of the
         last check this is a dict lookup. Past it, and only for a CLEAN row,
         it costs one stat of one member (with the FUSE loop single-threaded
         this blocks every other operation; with fuse_threads, only this
@@ -2044,7 +2084,8 @@ class StorageFS(Operations):
         cache_path = resolved.cache_path
         with self._member_checks_lock:
             check = self._member_checks.get(canonical_path)
-        if check is not None and time.monotonic() - check.verified_at < self._revalidate_after:
+        refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+        if self._member_check_is_fresh(check, refresh):
             return
         if self._holders_still_unreachable(canonical_path):
             return
@@ -2075,7 +2116,7 @@ class StorageFS(Operations):
                         time.monotonic(), tuple(unavailable))
             return
 
-        listed_at = self._listing_confirms_baseline(resolved, backend, members)
+        listed_at = self._listing_confirms_baseline(resolved, backend, members, refresh)
         if listed_at is not None:
             # Dated from the member read behind the listing, not from now:
             # a stat at that moment would have expired at listed_at + age,
@@ -2085,9 +2126,11 @@ class StorageFS(Operations):
             # worst costs one refetch.
             self._store_member_check(canonical_path, cache_path, identity,
                                      {backend.name: members[backend.name]},
-                                     verified_at=listed_at)
+                                     verified_at=listed_at,
+                                     verified_refresh_at=refresh.published_at if refresh is not None else None)
             return
 
+        checked_at = time.monotonic()
         try:
             member_stat = backend.stat(canonical_path)
         except FileNotFoundError:
@@ -2095,13 +2138,13 @@ class StorageFS(Operations):
             # may be the only one left, so it stays.
             self.logger.info("revalidate: %s no longer has %s; keeping the cached copy",
                              backend.label, canonical_path)
-            self._store_member_check(canonical_path, cache_path, identity, {})
+            self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
             return
         except Exception as exc:
             # Counts as a check, so a member that fails without being marked
             # unavailable is not stat'd at every open.
             self._note_revalidation_outage(backend.name, f"stat failed: {exc!r}")
-            self._store_member_check(canonical_path, cache_path, identity, {})
+            self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
             return
         if backend.name in self._revalidate_outages:
             self._revalidate_outages.discard(backend.name)
@@ -2121,7 +2164,7 @@ class StorageFS(Operations):
                        or member_stat.st_mtime > cache_stat.st_mtime)
         if not changed:
             self._store_member_check(canonical_path, cache_path, identity,
-                                     {backend.name: observed})
+                                     {backend.name: observed}, verified_at=checked_at)
             return
 
         self.logger.info("revalidate: %s changed on %s; refetching", canonical_path, backend.label)
@@ -2129,7 +2172,7 @@ class StorageFS(Operations):
             # A recheck mark stays until this member supplies the bytes
             # (_clear_recheck): the invalidation below may be refused.
             self._refetch_pins[canonical_path] = backend
-            self._pinned_stats[canonical_path] = (backend, member_stat)
+            self._pinned_stats[canonical_path] = (backend, member_stat, checked_at)
         self._invalidate_file_cache(resolved.requested_path)
         if self.cache_manager.is_cached(resolved.requested_path):
             # Kept (a writer is open, or it turned out to be a lost write):
@@ -2143,7 +2186,7 @@ class StorageFS(Operations):
                 self._refetch_pins.pop(canonical_path, None)
                 self._pinned_stats.pop(canonical_path, None)
             if kept_identity == identity:
-                self._store_member_check(canonical_path, cache_path, identity, {})
+                self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
         else:
             with self._member_checks_lock:
                 self._member_checks.pop(canonical_path, None)
@@ -2308,12 +2351,15 @@ class StorageFS(Operations):
             # revalidation (see _record_fetched); without it the fetch
             # still works, and the first check falls back to comparing the
             # member against the cache file.
-            member_stat = self._pinned_stat(canonical_path, backend)
-            if member_stat is None:
+            pinned = self._pinned_stat(canonical_path, backend)
+            if pinned is None:
+                observed_at = time.monotonic()
                 try:
                     member_stat = backend.stat(canonical_path)
                 except Exception:
                     member_stat = None
+            else:
+                member_stat, observed_at = pinned
             # Download to cache
             outcome = self.cache_manager.cache_file_result(
                 resolved.requested_path, backend, canonical_path, member_stat=member_stat,
@@ -2329,8 +2375,7 @@ class StorageFS(Operations):
                 # and state rows belong to them, even for an unindexed prefix.
                 return True
             if outcome == CacheFetch.INSTALLED:
-                # Fresh from the member: no check needed until revalidate_after.
-                self._record_fetched(canonical_path, cache_path, backend, member_stat)
+                self._record_fetched(canonical_path, cache_path, backend, member_stat, observed_at)
                 # Populate state metadata and locations if missing
                 try:
                     st = os.lstat(str(cache_path))
