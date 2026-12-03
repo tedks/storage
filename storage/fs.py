@@ -2082,11 +2082,11 @@ class StorageFS(Operations):
         self.logger.warning("kept streaming prefix without a known source: %s", resolved.canonical_path)
         raise FuseOSError(errno.EIO)
 
-    def _has_known_offline_prefix(self, resolved: ResolvedPath) -> bool:
-        marker = self._unindexed_prefix_marker(resolved.canonical_path, resolved.cache_path)
+    def _has_known_offline_prefix(self, canonical_path: str, cache_path: Path) -> bool:
+        marker = self._unindexed_prefix_marker(canonical_path, cache_path)
         if marker is None:
             return False
-        source = self._prefix_source(resolved.cache_path, marker)
+        source = self._prefix_source(cache_path, marker)
         backend = self.backends.get(source) if source is not None else None
         return backend is not None and not backend.is_available()
 
@@ -2403,9 +2403,9 @@ class StorageFS(Operations):
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
         try:
             stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
-            if ((check_late_prefix or stream == StreamingOpen.PREFIX_CACHED)
-                    and isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
-                    and self._has_known_offline_prefix(resolved)):
+            if (isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
+                    and (check_late_prefix or stream != StreamingOpen.RANGE_UNSUPPORTED)
+                    and self._has_known_offline_prefix(canonical_path, cache_path)):
                 if check_late_prefix:
                     return StreamingOpen.PREFIX_CACHED
                 # This open already committed to a full refill. If the
@@ -2420,19 +2420,27 @@ class StorageFS(Operations):
             if aside is None and self._is_unindexed_prefix(canonical_path, cache_path):
                 raise FuseOSError(errno.EAGAIN)
             replaced = False
+            stream = None
             try:
                 stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
+                if (aside is not None and stream not in (StreamingOpen.CACHED, StreamingOpen.RANGE_UNSUPPORTED)
+                        and self._has_known_offline_prefix(canonical_path, aside)):
+                    raise FuseOSError(errno.EHOSTUNREACH)
                 if stream == StreamingOpen.PREFIX_CACHED:
                     raise FuseOSError(errno.EAGAIN)
                 replaced = isinstance(stream, PrefetchSession) or stream == StreamingOpen.CACHED
                 return stream
             finally:
-                if aside is not None:
-                    self._restore_set_aside_prefix(
-                        canonical_path, aside, cache_path, restore=not replaced, replace_failed_output=False,
-                    )
+                try:
+                    if aside is not None:
+                        self._restore_set_aside_prefix(
+                            canonical_path, aside, cache_path, restore=not replaced, replace_failed_output=False,
+                        )
+                finally:
+                    if not replaced and isinstance(stream, PrefetchSession):
+                        self._release_prefetch_session(stream)
         except StreamSourceError as exc:
-            if check_late_prefix and self._has_known_offline_prefix(resolved):
+            if check_late_prefix and self._has_known_offline_prefix(canonical_path, cache_path):
                 return StreamingOpen.PREFIX_CACHED
             # Restore the prefix before trying recompute so it observes the
             # same protection as recompute after a failed whole-file copy.

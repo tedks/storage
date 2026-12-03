@@ -5313,33 +5313,41 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self._assert_prefix_restored(cache_path)
 
     def test_existing_prefix_survives_source_outage_during_ranged_selection(self):
-        name = "known-prefix-online-then-offline.bin"
-        cache_path, resolved = self._prefix_and_resolved(name)
         payload = b"prefix and remainder"
-        (self.backend_dir / name).write_bytes(payload)
         other_dir = self.temp_dir / "replacement-prefix-member"
         other_dir.mkdir()
-        (other_dir / name).write_bytes(payload)
         other = LocalBackend("other", str(other_dir))
         self.fs.backends[other.name] = other
         manager = self.fs._streaming_manager
         select_source = manager.select_stream_source
 
-        def source_goes_offline(canonical_path):
-            self.backend.set_available(False)
-            return select_source(canonical_path)
+        for outcome, disconnect_on in (("first-selection", 1), ("retry", 2), ("missing", 1)):
+            with self.subTest(outcome=outcome):
+                name = f"known-prefix-outage-{outcome}.bin"
+                cache_path, resolved = self._prefix_and_resolved(name)
+                (self.backend_dir / name).write_bytes(payload)
+                if outcome != "missing":
+                    (other_dir / name).write_bytes(payload)
+                probes = []
 
-        try:
-            with patch.object(manager, "select_stream_source", side_effect=source_goes_offline) as select, \
-                    self.assertRaises(FuseOSError) as refused:
-                self.fs.open(resolved.requested_path, os.O_RDONLY)
-            select.assert_called_once()
-            self.assertEqual(refused.exception.errno, errno.EHOSTUNREACH)
-            self._assert_prefix_restored(cache_path)
-            self.assertEqual(self._read_whole(resolved.requested_path, 64), b"prefix")
-        finally:
-            self.backend.set_available(True)
-        self.assertEqual(self._read_whole(resolved.requested_path, 64), payload)
+                def source_goes_offline(canonical_path):
+                    probes.append(canonical_path)
+                    if len(probes) == disconnect_on:
+                        self.backend.set_available(False)
+                    return select_source(canonical_path)
+
+                try:
+                    with patch.object(manager, "select_stream_source", side_effect=source_goes_offline), \
+                            self.assertRaises(FuseOSError) as refused:
+                        self.fs.open(resolved.requested_path, os.O_RDONLY)
+                    self.assertEqual(len(probes), disconnect_on)
+                    self.assertEqual(refused.exception.errno, errno.EHOSTUNREACH)
+                    self._assert_prefix_restored(cache_path)
+                    self.assertFalse(self.fs._partial_cache_path(cache_path).exists())
+                    self.assertEqual(self._read_whole(resolved.requested_path, 64), b"prefix")
+                finally:
+                    self.backend.set_available(True)
+                self.assertEqual(self._read_whole(resolved.requested_path, 64), payload)
 
     def test_failed_probe_does_not_serve_a_prefix_cached_meanwhile(self):
         manager = self.fs._streaming_manager
