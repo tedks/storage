@@ -20,7 +20,7 @@ from storage.backends.base import (
 )
 from storage.backends.local import LocalBackend
 from storage.backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
-from storage.cache_metadata import MEMBER_ATTRS_XATTR
+from storage.cache_metadata import MEMBER_ATTRS_XATTR, PREFIX_XATTR
 from storage.control import CONTROL_SOCKET_NAME, STAGE_PREFIX, ControlError, request_control_payload
 from storage.fs import StorageFS
 from storage.models import SyncStatus
@@ -84,7 +84,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         self.fs = self._make_fs()
 
-    def _make_fs(self, keep_after_close="128K,50%", chunk_size=32 * 1024):
+    def _make_fs(self, keep_after_close="128K,50%", chunk_size=32 * 1024, *, streaming_reads=True):
         return StorageFS(
             cache_root=self.cache_dir,
             state_db=self.db_path,
@@ -92,7 +92,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
             cache_size=32 * 1024 * 1024,
             num_sync_workers=0,
             start_sync=False,
-            streaming_reads=True,
+            streaming_reads=streaming_reads,
             streaming_chunk_size=chunk_size,
             **({
                 "streaming_keep_after_close": parse_keep_after_close(keep_after_close),
@@ -4401,6 +4401,39 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.fs.release('/' + name, vfd)
         go_tail.set()
         return session, in_promote, go_promote, stack
+
+    def test_reopen_promoted_prefix_refills_when_member_returns(self):
+        payload = b"head" * 1024 + b"tail" * (32 * 1024)
+        self.backend.copy_delay = 0
+        for mode in ("range", "whole-file-fallback", "streaming-disabled"):
+            with self.subTest(mode=mode):
+                name = mode + ".bin"
+                path = "/" + name
+                (self.backend_dir / name).write_bytes(payload)
+                session, in_promote, go_promote, stack = self._hold_promotion(name, payload)
+                with stack:
+                    self.assertTrue(in_promote.wait(timeout=3.0))
+                    go_promote.set()
+                    self.assertTrue(session.background_finished.wait(timeout=5.0))
+
+                cache_path = self.cache_dir / name
+                self.assertEqual(cache_path.read_bytes(), payload[:4096])
+                self.assertEqual(os.getxattr(cache_path, PREFIX_XATTR), b"1")
+                self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
+                if mode == "streaming-disabled":
+                    self.fs.destroy("/")
+                    self.fs = self._make_fs(streaming_reads=False)
+
+                self.backend.set_available(False)
+                try:
+                    self.assertEqual(self._read_whole(path, len(payload)), payload[:4096])
+                finally:
+                    self.backend.set_available(True)
+
+                with patch.object(self.backend, "supports_range_reads", return_value=mode == "range"):
+                    result = self._read_whole(path, len(payload))
+                self.assertEqual(len(result), len(payload))
+                self.assertEqual(result, payload)
 
     def test_post_wait_retry_on_a_nonrange_member_does_not_take_the_prefix(self):
         # R3-C1: the open waits out a failed session's cleanup; meanwhile
