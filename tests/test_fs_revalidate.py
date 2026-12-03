@@ -2820,7 +2820,7 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertFalse((self.cache_dir / "f.txt").exists())
         self.assertIsNone(self.fs.state_manager.get_file_metadata("/f.txt"))
 
-    def test_bounded_fill_copies_xattrs_from_the_source_of_its_bytes(self):
+    def test_bounded_fill_reads_xattrs_from_its_open_source_during_a_swap(self):
         from storage.backends import local
 
         src = self.rewrite_member("f.txt", b"original", mtime=1_000_000_000)
@@ -2837,6 +2837,9 @@ class TestRefreshRound5(RevalidateTestBase):
                 os.rename(src, aside)
                 os.replace(replacement, src)
                 swapped = True
+                self.assertIsInstance(entry, int)
+                self.assertEqual(os.getxattr(entry, "user.tag"), b"original attrs")
+                self.assertEqual(os.getxattr(src, "user.tag"), b"replacement attrs")
             return real_list(entry)
 
         def restore_before_confirmation(path):
@@ -2846,8 +2849,12 @@ class TestRefreshRound5(RevalidateTestBase):
 
         with patch.object(local, "_listxattr", side_effect=list_during_swap), \
                 patch.object(self.member, "stat", side_effect=restore_before_confirmation):
-            self.assertEqual(self.read_through("/f.txt"), b"original")
+            # Renaming changed ctime even though the original pathname
+            # identity and mtime were restored before confirmation.
+            self.assert_errno(errno.EAGAIN, self.read_through, "/f.txt")
         self.assertTrue(swapped)
+        self.assertFalse((self.cache_dir / "f.txt").exists())
+        self.assertEqual(self.read_through("/f.txt"), b"original")
         self.assertEqual(os.getxattr(self.cache_dir / "f.txt", "user.tag"), b"original attrs")
 
     def test_path_identity_can_disprove_matching_size_and_mtime(self):
