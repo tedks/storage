@@ -2504,13 +2504,13 @@ class TestRefreshRound5(RevalidateTestBase):
 
         with patch.object(self.member, "copy_to_local", side_effect=grow_and_revoke), \
                 patch.object(self.fs, "_invalidate_file_cache",
-                             side_effect=OSError(errno.EIO, "invalidation failed")), \
-                self.assertRaises(OSError) as raised:
-            self.fs.open(path, os.O_WRONLY)
+                             side_effect=OSError(errno.EIO, "invalidation failed")):
+            with self.assertRaises(OSError) as raised:
+                self.fs.open(path, os.O_WRONLY)
 
-        self.assert_errno(errno.EACCES, self.read_through, path)
-        self.member.set_available(False)
-        self.assert_errno(errno.EACCES, self.read_through, path)
+            self.assert_errno(errno.EACCES, self.read_through, path)
+            self.member.set_available(False)
+            self.assert_errno(errno.EACCES, self.read_through, path)
         self.assertEqual(raised.exception.errno, errno.EACCES)
         cached = self.cache_dir / "live.log"
         self.assertEqual(cached.read_bytes(), b"version 1")
