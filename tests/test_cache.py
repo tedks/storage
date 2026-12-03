@@ -1450,6 +1450,46 @@ class TestCacheAccounting(unittest.TestCase):
             writer.join(timeout=5.0)
         self.assertEqual(errors, [])
 
+    def test_retrying_whole_copy_can_remove_the_reason_to_evict(self):
+        manager = self.cache_manager
+        block = manager.block_size
+        victim, writer, gate, errors = self._full_with_victim(2)
+        manager.max_size_bytes += block
+        temp = self.cache_dir / ".retry.partial"
+        # A whole copy reserved no blocks, then fetched one block before
+        # member confirmation asked it to discard the temp and retry.
+        manager._whole_file_temps[temp] = 0
+        temp.write_bytes(b"t" * block)
+        visits = 0
+
+        @contextmanager
+        def guard(path):
+            nonlocal visits
+            if path == "/victim":
+                visits += 1
+                if visits == 2:
+                    # Confirmed plan is about to be revalidated. The retry
+                    # unlinks its temp outside the cache lock.
+                    temp.unlink()
+            yield True
+
+        try:
+            with self._partial("stream") as (_, fd), patch.object(manager, "path_guard", guard):
+                self.assertFalse(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertEqual(visits, 2)
+                self.assertTrue(victim.exists())
+                self.assertIsNone(manager._shortfall)
+                gate.set()
+                writer.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertTrue(victim.exists())
+        finally:
+            gate.set()
+            writer.join(timeout=5.0)
+            manager._whole_file_temps.pop(temp)
+            temp.unlink(missing_ok=True)
+
     def _touch_victim_before_apply(self):
         visits = 0
 

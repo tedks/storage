@@ -1075,10 +1075,13 @@ class CacheManager:
             if not pending:
                 return self._free_space(self.get_free_space_needed(bytes_needed))
             return self._admit_beside_pending(
-                self.get_free_space_needed(bytes_needed),
-                lambda: self.get_free_space_needed(bytes_needed + pending))
+                pending, lambda: self.get_free_space_needed(bytes_needed + pending),
+            )
 
-    def _admit_beside_pending(self, needed: int, needed_with_pending) -> bool:
+    def _admit_beside_pending(
+        self, pending: int, needed_with_pending: Callable[[], int], *,
+        eviction_limit: Optional[int] = None,
+    ) -> bool:
         """Admit an allocation that needs `needed` bytes freed while direct
         changes in flight hold back their allowances; caller holds the lock.
 
@@ -1091,16 +1094,45 @@ class CacheManager:
         shortfall (the allowance goes when the write settles). An
         allocation that fits only without the allowance evicts nothing.
         """
-        cover = needed_with_pending()
-        if cover <= 0:
-            return True
-        if needed <= 0:
-            self._refused_for_allowance = True
-            return False
-        if not self._free_space(needed, pending_cover=needed_with_pending):
-            return False
-        if needed_with_pending() <= 0:
-            return True
+        def needs():
+            cover = needed_with_pending()
+            needed = max(0, cover - pending)
+            if eviction_limit is not None:
+                needed = min(eviction_limit, needed)
+            return needed, cover
+
+        # An unrelated whole copy can remove its temp to retry confirmation
+        # without taking the cache lock. Derive both shortfalls from one
+        # measurement, and allow one fresh plan if the live need changes.
+        for _ in range(2):
+            needed, cover = needs()
+            if cover == 0:
+                return True
+            if needed == 0:
+                self._refused_for_allowance = True
+                return False
+            if self._known_shortfall(needed):
+                return False
+            stamp = self._eviction_stamp()
+            victims: List[_EvictionVictim] = []
+            freeable = self._measure_eviction(needed, victims)
+            if needs() != (needed, cover):
+                self._shortfall = None
+                continue
+            if freeable is None:
+                return False
+            if freeable < cover:
+                self._refused_for_allowance = True
+                return False
+            applied = self._apply_eviction_plan(victims, stamp, needed, needs)
+            if applied is None:
+                continue
+            if applied and needed_with_pending() > 0:
+                self._refused_for_allowance = True
+                return False
+            return applied
+
+        # A whole copy may retry when the writer settles within its deadline.
         self._refused_for_allowance = True
         return False
 
@@ -1128,7 +1160,7 @@ class CacheManager:
             if os.path.lexists(cache_path):
                 return self._WINNER
 
-    def _free_space(self, needed: int, pending_cover: Optional[Callable[[], int]] = None) -> bool:
+    def _free_space(self, needed: int) -> bool:
         """Evict CLEAN copies in access order until `needed` bytes are freed.
 
         A dry run first keeps useful copies when even every eligible victim
@@ -1143,29 +1175,9 @@ class CacheManager:
             return True
         if self._known_shortfall(needed):
             return False
-        if pending_cover is None:
-            if self._measure_eviction(needed) is None:
-                return False
-            return self._evict_by_access(needed, recomputable=None)
-
-        # A changed plan gets one fresh selection before we defer. Never
-        # reclaim substitutes using a previous plan's allowance coverage.
-        for _ in range(2):
-            stamp = self._eviction_stamp()
-            victims: List[_EvictionVictim] = []
-            freeable = self._measure_eviction(needed, victims)
-            if freeable is None:
-                return False
-            if freeable < pending_cover():
-                self._refused_for_allowance = True
-                return False
-            applied = self._apply_eviction_plan(victims, stamp, pending_cover)
-            if applied is not None:
-                return applied
-        # An unstable allowance plan can retry when the direct write
-        # settles, within the same whole-copy deadline.
-        self._refused_for_allowance = True
-        return False
+        if self._measure_eviction(needed) is None:
+            return False
+        return self._evict_by_access(needed, recomputable=None)
 
     def _eviction_stamp(self) -> Tuple[int, int]:
         return self._evictable_epoch, self.state_manager.content_change_count()
@@ -1187,7 +1199,7 @@ class CacheManager:
 
     def _apply_eviction_plan(
         self, victims: List[_EvictionVictim], stamp: Tuple[int, int],
-        pending_cover: Callable[[], int],
+        needed: int, needs: Callable[[], Tuple[int, int]],
     ) -> Optional[bool]:
         """Revalidate the selected prefix as one batch before removing any inode."""
         with ExitStack() as guards:
@@ -1217,7 +1229,10 @@ class CacheManager:
                     return None
                 if checked != [victim]:
                     return None
-            if sum(victim.allocated_bytes for victim in victims) < pending_cover():
+            live_needed, live_cover = needs()
+            if live_needed != needed:
+                return None
+            if sum(victim.allocated_bytes for victim in victims) < live_cover:
                 self._refused_for_allowance = True
                 return False
             for victim in victims:
@@ -1611,11 +1626,12 @@ class CacheManager:
             self._refused_for_allowance = True  # settles with the write
             return False
         finishing = (temp_path, size)
-        needed = min(excess, self.get_free_space_needed(0, finishing=finishing))
         if not pending:
-            return self._free_space(needed)
+            return self._free_space(min(excess, self.get_free_space_needed(0, finishing=finishing)))
         return self._admit_beside_pending(
-            needed, lambda: self.get_free_space_needed(pending, finishing=finishing))
+            pending, lambda: self.get_free_space_needed(pending, finishing=finishing),
+            eviction_limit=excess,
+        )
 
     def _drop_whole_temp(self, path: Path):
         """Release the temp reservation under the cache lock."""
