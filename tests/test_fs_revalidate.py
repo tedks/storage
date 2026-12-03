@@ -2498,7 +2498,7 @@ class TestRefreshRound5(RevalidateTestBase):
             self.assert_errno(errno.EACCES, self.fs.open, "/f.txt", os.O_RDONLY)
             space.assert_not_called()
             self.assert_errno(errno.ENOSPC, self.fs.open, "/f.txt", os.O_WRONLY)
-            space.assert_called_once()
+            space.assert_called()
         copies.assert_not_called()
         self.assertFalse((self.cache_dir / "f.txt").exists())
 

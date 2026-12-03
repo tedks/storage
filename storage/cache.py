@@ -949,6 +949,8 @@ class CacheManager:
                 self.note_fill_read_denial(errno.EACCES)
             elif bound is not None and bound.source_read_denial is not None:
                 self.note_fill_read_denial(bound.source_read_denial)
+            elif isinstance(exc, BulkCapacityTimeout):
+                self.note_fill_errno(errno.EAGAIN)
             else:
                 # The transfer's own errno, with ENOENT from a transfer
                 # or a staging failure treated as I/O, never absence.
