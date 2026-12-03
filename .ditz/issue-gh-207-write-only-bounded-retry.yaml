@@ -1,0 +1,24 @@
+id: gh-207-write-only-bounded-retry
+title: Allow the bounded changed-version retry for cold write-only opens
+desc: 'PR #208, council round 3df68913422b-20261203T013948Z-e7292e. A cold O_WRONLY
+  open can have a readable transfer credential while source attributes report owner-write
+  only. If copying version A yields a complete changed confirmation for version B,
+  fetch_into_cache stops its otherwise eligible single retry on the mode-only read
+  restriction. The result is safe EAGAIN with no unverified publication. This pre-existing
+  conservative retry behavior is separate from warm write-only revalidation. Keep
+  a definitive source permission error and all installed read restrictions in force.
+  Exercise the case with both the write-only caller and a byte-reading control before
+  changing retry admission.'
+type: bugfix
+component: cache
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T01:41:03-00:00
+references: []
+log_events:
+- time: 2026-12-03T01:41:03-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
