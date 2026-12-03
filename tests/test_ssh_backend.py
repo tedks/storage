@@ -2616,12 +2616,13 @@ class TestSSHBackendOnThePool(_BackendTestCase):
             with self.assertRaises(ChecksumUnavailable):
                 backend.get_fast_checksum("/movie.bin", allow_download=False)
 
-    def test_checksum_without_download_keeps_a_refused_connect_retryable(self):
+    def test_checksum_without_download_keeps_connect_failures_retryable(self):
         refused = ConnectionRefusedError(errno.ECONNREFUSED, "member refused connection")
         combined = ssh_module.paramiko.ssh_exception.NoValidConnectionsError(
             {("127.0.0.1", 22): refused},
         )
-        for error in (refused, combined):
+        unresolved = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+        for error in (refused, combined, unresolved):
             with self.subTest(error=type(error).__name__):
                 backend = self._new_backend()
                 with patch.object(backend._pool, "_connect", side_effect=error), \
