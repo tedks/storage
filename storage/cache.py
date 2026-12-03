@@ -1193,7 +1193,7 @@ class CacheManager:
 
     def create_cached_file(self, virtual_path: str) -> Path:
         """
-        Create a new file in cache
+        Prepare a cache file while leaving any existing inode untouched.
 
         Args:
             virtual_path: Virtual path of file
@@ -1205,7 +1205,11 @@ class CacheManager:
             cache_path = self.get_cache_path(virtual_path)
             existing_size = cache_path.stat().st_size if cache_path.exists() else 0
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.touch()
+            try:
+                cache_path.touch(exist_ok=False)
+            except FileExistsError:
+                # The existing inode has not yet passed discard admission.
+                pass
             new_size = cache_path.stat().st_size if cache_path.exists() else 0
             self._current_size_bytes += (new_size - existing_size)
 
