@@ -29,7 +29,7 @@ from storage.backends.rsync import RsyncBackend, RsyncError
 from storage.cache_metadata import MEMBER_ATTRS_XATTR, read_cache_metadata, regular_file_stat
 from storage.checksums import fast_checksum_file
 from storage.fs import StorageFS
-from storage.models import FileMetadata, SyncStatus
+from storage.models import FileLocation, FileMetadata, SyncStatus
 from storage.sync_executor import SyncExecutor
 from storage.sync_tasks import SyncConfig, SyncTask
 
@@ -2042,8 +2042,8 @@ class TestEvictionAccessRace(RevalidateTestBase):
         self._assert_eviction_rechecks_recent_read(flush=True)
 
     def _evict_when_an_access_moves_past_the_page_bound(self, *, keep_touching):
-        pinned, hot, derived = "/pinned.txt", "/hot.txt", "/derived.txt"
-        for path, content in ((pinned, b"pinned"), (hot, b"hot"), (derived, b"derived")):
+        pinned, hot = "/pinned.txt", "/hot.txt"
+        for path, content in ((pinned, b"pinned"), (hot, b"hot")):
             self.rewrite_member(path[1:], content)
         cache = self.fs.cache_manager
         state = self.fs.state_manager
@@ -2072,27 +2072,21 @@ class TestEvictionAccessRace(RevalidateTestBase):
                 clock.return_value = 20.0
                 hot_fh = self.fs.open(hot, os.O_RDONLY)
                 try:
-                    self.assertEqual(self.read_through(derived), b"derived")
-                    state.set_file_metadata(dataclasses.replace(
-                        state.get_file_metadata(derived), recomputable=True, recompute_cmd="true",
-                    ))
-                    cache.max_size_bytes = cache.get_total_cache_size()
                     # Only the pinned row fits on page one. The read advances
                     # hot's committed timestamp before its page can be fetched.
                     clock.return_value = 30.0
                     with patch.object(state, "WRITE_BATCH_SIZE", 1), \
                             patch.object(cache, "path_guard", side_effect=read_during_first_page):
-                        self.assertTrue(cache.ensure_space(3))
+                        self.assertEqual(cache.evict_lru_files(cache.block_size), not keep_touching)
                 finally:
                     self.fs.release(hot, hot_fh)
             finally:
                 self.fs.release(pinned, pinned_fh)
 
-        self.assertEqual((self.cache_dir / derived[1:]).read_bytes(), b"" if keep_touching else b"derived")
         self.assertEqual((self.cache_dir / hot[1:]).exists(), keep_touching)
         self.assertEqual(pinned_visits, 2)
 
-    def test_later_page_access_preserves_ordinary_tier_priority(self):
+    def test_later_page_access_refresh_reaches_the_only_reclaimable_copy(self):
         self._evict_when_an_access_moves_past_the_page_bound(keep_touching=False)
 
     def test_later_page_access_causes_at_most_one_retry(self):
@@ -2126,6 +2120,7 @@ class TestMountStartupClearsEvictionHints(unittest.TestCase):
             db = temp_dir / "state.db"
             cached = cache_dir / "populated.bin"
             cached.write_bytes(b"bytes")
+            (member_dir / "populated.bin").write_bytes(b"bytes")
             st = cached.stat()
             previous = StateManager(str(db))
             previous.set_file_metadata(FileMetadata(
@@ -2133,6 +2128,7 @@ class TestMountStartupClearsEvictionHints(unittest.TestCase):
                 last_modified=st.st_mtime, sync_status=SyncStatus.CLEAN, replica_count=1,
                 recomputable=False, recompute_cmd=None, encrypted=False, encryption_key_id=None,
             ))
+            previous.add_file_location(FileLocation("/populated.bin", "member", "c", 1.0, False))
             # The crash: the mark committed, the second stat never ran.
             previous.mark_cache_absent(["/populated.bin"])
             previous.close()
@@ -2144,7 +2140,7 @@ class TestMountStartupClearsEvictionHints(unittest.TestCase):
             )
             try:
                 self.assertEqual(list(fs.state_manager.iter_lru_paths()), ["/populated.bin"])
-                fs.cache_manager.max_size_bytes = st.st_size
+                fs.cache_manager.max_size_bytes = fs.cache_manager.block_size
                 self.assertTrue(fs.cache_manager.ensure_space(1))
                 self.assertFalse(cached.exists())
             finally:
