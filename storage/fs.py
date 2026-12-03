@@ -45,7 +45,7 @@ from .locks import NamespaceLock, PathLocks, UploadLocks
 from .cache_metadata import (
     MEMBER_ATTRS_XATTR, MEMBER_STAT_XATTR as CACHE_MEMBER_STAT_XATTR,
     PREFIX_XATTR, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED, XATTR_CACHE_METADATA_NAME,
-    _member_mtime_ns, cache_identity, cache_path_to_virtual_path, forget_cached_member_fields,
+    _member_mtime_ns, cache_identity, forget_cached_member_fields,
     imported_mode_denies, imported_mode_denies_write, read_member_baselines,
     record_native_attributes, regular_file_stat,
     restrict_cached_member_write, scan_cache_entries,
@@ -123,6 +123,16 @@ class MemberCheck:
     mtime_ns: Dict[str, int] = field(default_factory=dict)
 
 
+@dataclass
+class StaleWitness:
+    """An O_PATH reference to the inode being checked, and any unwritten mark."""
+
+    fd: int
+    key: Tuple[int, int]
+    checks: int = 0
+    mark: Optional[bytes] = None
+
+
 class StorageFS(Operations):
     """
     Storage FUSE filesystem
@@ -138,6 +148,7 @@ class StorageFS(Operations):
     VERIFY_XATTR = "user.storage.verify"
     # How long destroy() waits for an in-flight post-crash sweep.
     SWEEP_JOIN_TIMEOUT = 60.0
+    _STALE_WITNESS_LIMIT = 64
     CACHE_STATE_XATTR = "user.storage.cache"
     CACHE_METADATA_XATTR = XATTR_CACHE_METADATA_NAME
     _STUB_XATTR = "user.storage.stub"
@@ -362,9 +373,8 @@ class StorageFS(Operations):
         # cache, index and descriptor locks.
         self._revalidate_after = max(0.0, float(revalidate_after))
         self._member_checks: Dict[str, MemberCheck] = {}
-        # Admission evidence for an inode whose mark could not be written,
-        # or a known read denial whose marker might become unreadable.
-        self._remembered_stale: Dict[str, Tuple[tuple, bytes]] = {}
+        # (device, inode) is valid here only while the O_PATH fd is held.
+        self._stale_witnesses: Dict[Tuple[int, int], StaleWitness] = {}
         self._member_checks_lock = threading.Lock()
         # Members whose failed revalidation has been logged; cleared by the
         # member's next successful stat, so an outage is logged once.
@@ -381,8 +391,8 @@ class StorageFS(Operations):
         self._recheck: Dict[str, Set[str]] = {}
         # Cached copies a revalidation found changed and left named while
         # the open refetches them in place: canonical path -> the copy's
-        # cache identity (_refresh_in_place). Under the path's lock.
-        self._refresh_pending: Dict[str, tuple] = {}
+        # cache identity and restriction witness. Under the path's lock.
+        self._refresh_pending: Dict[str, Tuple[tuple, StaleWitness]] = {}
         # Conflict views whose cached copy has content not yet sent to its
         # member: (cache path, st_ino) -> generation, under _fd_lock. See
         # _mark_view_changed.
@@ -498,6 +508,7 @@ class StorageFS(Operations):
             negative_window=listing_fresh_window(readdir_ttl, revalidate_after),
         )
         self.cache_manager.forget_listed_attrs = self._forget_cached_copy_attrs
+        self.cache_manager.evicted_inode = self._reap_stale_inode
         self.cache_manager.replace_checksum_guard = self._replace_checksum_guard
         self.cache_manager.path_guard = self._try_path_locked
 
@@ -724,6 +735,7 @@ class StorageFS(Operations):
                         # gone and its name still in the parent's listing.
                         self._forget_cached_copy_attrs(virtual_path)
                         cache_path.unlink()
+                        self._reap_stale_inode(st)
                 except OSError:
                     return
 
@@ -1511,8 +1523,8 @@ class StorageFS(Operations):
         old_prefix = old.rstrip("/") + "/"
         new_prefix = new.rstrip("/") + "/"
         with self._member_checks_lock:
-            for table in (self._member_checks, self._remembered_stale, self._refetch_pins,
-                          self._pinned_stats, self._recheck, self._revalidate_unreachable):
+            for table in (self._member_checks, self._refetch_pins, self._pinned_stats,
+                          self._recheck, self._revalidate_unreachable):
                 for key in [k for k in table if k == new or k.startswith(new_prefix)]:
                     del table[key]
                 moved = {}
@@ -1838,7 +1850,7 @@ class StorageFS(Operations):
             return None
         return listed_at
 
-    def _revalidate_cached_file(self, resolved: ResolvedPath,
+    def _revalidate_cached_file(self, resolved: ResolvedPath, witnesses: contextlib.ExitStack,
                                 keep_named: bool = False) -> Optional[OSError]:
         """Refetch a CLEAN cached file whose member copy changed.
 
@@ -1928,6 +1940,9 @@ class StorageFS(Operations):
                                      verified_at=listed_at)
             return
 
+        # Reserve before the probe can learn a denial. Keep the reservation
+        # through any in-place fill, whose confirmation can also deny access.
+        witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, cache_stat))
         try:
             member_stat = backend.stat(canonical_path)
         except FileNotFoundError:
@@ -1941,7 +1956,7 @@ class StorageFS(Operations):
             self._store_member_check(canonical_path, cache_path, identity, {})
             return
         except PermissionError:
-            self._invalidate_read_denied(resolved)
+            self._invalidate_read_denied(resolved, witness)
             raise
         except Exception as exc:
             # Counts as a check, so a member that fails without being marked
@@ -1966,7 +1981,7 @@ class StorageFS(Operations):
             if not mode & stat.S_IRUSR:
                 # The denial is already known. No capacity check or failed
                 # refresh may make the old copy readable again.
-                self._invalidate_read_denied(resolved)
+                self._invalidate_read_denied(resolved, witness)
                 raise FuseOSError(errno.EACCES)
             if not mode & stat.S_IWUSR:
                 restrict_cached_member_write(cache_path, cache_stat)
@@ -2024,7 +2039,7 @@ class StorageFS(Operations):
             # of the replacement or fallback descriptor, even if filling fails.
             with self._fd_lock:
                 self._refreshing.add(canonical_path)
-            marked = self._mark_last_good_stale(cache_path)
+            marked = self._mark_last_good_stale(cache_path, witness)
         else:
             marked = False
         if marked:
@@ -2035,14 +2050,14 @@ class StorageFS(Operations):
             # the copy marked; if the mark cannot be written, the copy takes
             # the invalidation below instead (no writer is ever admitted on
             # unmarked bytes known to be old).
-            self._refresh_pending[canonical_path] = identity
+            self._refresh_pending[canonical_path] = (identity, witness)
             return
         repair_error = self._invalidate_file_cache(resolved.requested_path)
         if repair_error is not None:
             # The member was observed to have another version. A failed
             # repair kept the inode, but cannot make it a writable baseline
             # or count as a fresh check.
-            self._mark_last_good_stale(cache_path)
+            self._mark_last_good_stale(cache_path, witness)
             return repair_error
         if self.cache_manager.is_cached(resolved.requested_path):
             # Kept (a writer is open, or it turned out to be a lost write):
@@ -2078,74 +2093,164 @@ class StorageFS(Operations):
                 and not self._is_read_only_open(entry.flags)
                 for entry in self._fd_map.values())
 
-    def _invalidate_read_denied(self, resolved: ResolvedPath) -> None:
+    def _invalidate_read_denied(self, resolved: ResolvedPath, witness: StaleWitness) -> None:
         # A refused invalidation can retain the bytes, so record the read
         # denial before trying to unlink them.
-        self._mark_last_good_stale(resolved.cache_path, read_denied=True)
+        self._mark_last_good_stale(resolved.cache_path, witness, read_denied=True)
         self._invalidate_file_cache(resolved.requested_path)
-        if not self.cache_manager.is_cached(resolved.requested_path):
-            with self._member_checks_lock:
-                self._remembered_stale.pop(resolved.requested_path, None)
 
-    def _mark_last_good_stale(self, cache_path: Path, *, read_denied: bool = False) -> bool:
-        """Remember this inode's admission restriction. Return whether it persisted."""
-        st = regular_file_stat(cache_path)
-        if st is None:
-            return False
-        denied = read_denied or self._last_good_mark(cache_path) == STALE_READ_DENIED
-        mark = STALE_READ_DENIED if denied else b"1"
-        path = cache_path_to_virtual_path(self.cache_manager.cache_root, cache_path)
-        persisted = False
+    @contextlib.contextmanager
+    def _reserve_stale_witness(self, cache_path: Path, expected: os.stat_result):
+        """Make room to remember a live check even if writing its marker fails."""
+        key = (expected.st_dev, expected.st_ino)
+        with self._member_checks_lock:
+            witness = self._stale_witnesses.get(key)
+            if witness is None:
+                if len(self._stale_witnesses) >= self._STALE_WITNESS_LIMIT:
+                    self._reap_stale_witnesses()
+                if len(self._stale_witnesses) >= self._STALE_WITNESS_LIMIT:
+                    raise FuseOSError(errno.EAGAIN)
+                try:
+                    fd = os.open(cache_path, os.O_PATH | os.O_NOFOLLOW)
+                    try:
+                        actual = os.fstat(fd)
+                        if (actual.st_dev, actual.st_ino) != key:
+                            raise FuseOSError(errno.EAGAIN)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                except OSError as exc:
+                    raise FuseOSError(exc.errno or errno.EIO) from exc
+                witness = self._stale_witnesses[key] = StaleWitness(fd, key)
+            witness.checks += 1
         try:
-            os.setxattr(str(cache_path), STALE_LAST_GOOD_XATTR, mark, follow_symlinks=False)
-            persisted = True
+            yield witness
+        finally:
+            with self._member_checks_lock:
+                witness.checks -= 1
+                self._release_stale_witness(key)
+
+    def _release_stale_witness(self, key: Tuple[int, int]) -> None:
+        """Under the member-check lock, close idle witnesses with no live mark."""
+        witness = self._stale_witnesses.get(key)
+        if (witness is not None and not witness.checks
+                and (witness.mark is None or os.fstat(witness.fd).st_nlink == 0)):
+            os.close(self._stale_witnesses.pop(key).fd)
+
+    def _reap_stale_witnesses(self) -> None:
+        # Also covers eviction or replacement outside the foreground
+        # open/rename/unlink paths. Keep aliases until the last link goes.
+        for key in list(self._stale_witnesses):
+            self._release_stale_witness(key)
+
+    def _reap_stale_inode(self, st: os.stat_result) -> None:
+        with self._member_checks_lock:
+            self._release_stale_witness((st.st_dev, st.st_ino))
+
+    def _close_stale_witnesses(self) -> None:
+        with self._member_checks_lock:
+            for witness in self._stale_witnesses.values():
+                os.close(witness.fd)
+            self._stale_witnesses.clear()
+
+    def _mark_last_good_stale(self, cache_path: Path, witness: StaleWitness,
+                              *, read_denied: bool = False) -> bool:
+        """Remember this inode's admission restriction. Return whether it persisted."""
+        with self._member_checks_lock:
+            if read_denied or witness.mark == STALE_READ_DENIED:
+                witness.mark = STALE_READ_DENIED
+            else:
+                witness.mark = b"1"
+            if self._stale_inode_key(cache_path) != witness.key:
+                # This check's inode stopped being named during the probe.
+                # The pathname is no longer a place to store its restriction.
+                raise FuseOSError(errno.EAGAIN)
+            # A staleness observation cannot narrow a known or unreadable
+            # read-denial marker. Confirmed denial is safe to record directly.
+            if (witness.mark != STALE_READ_DENIED
+                    and self._read_stale_mark(cache_path, witness) == STALE_READ_DENIED):
+                witness.mark = STALE_READ_DENIED
+            return self._persist_stale_witness(cache_path, witness)
+
+    def _persist_stale_witness(self, cache_path: Path, witness: StaleWitness) -> bool:
+        """Persist the effective mark under the member-check lock."""
+        try:
+            os.setxattr(str(cache_path), STALE_LAST_GOOD_XATTR, witness.mark, follow_symlinks=False)
         except OSError as exc:
             self.logger.warning("could not mark %s stale: %s", cache_path, exc)
-        with self._member_checks_lock:
-            if denied or not persisted:
-                self._remembered_stale[path] = (self._cache_identity(st), mark)
-            else:
-                self._remembered_stale.pop(path, None)
-        return persisted
+            return False
+        witness.mark = None  # the inode itself now carries the restriction
+        self._release_stale_witness(witness.key)
+        return True
+
+    @staticmethod
+    def _stale_inode_key(cache_path: Path) -> Optional[Tuple[int, int]]:
+        try:
+            st = os.lstat(cache_path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise FuseOSError(exc.errno or errno.EIO) from exc
+        return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
     def _last_good_mark(self, cache_path: Path) -> Optional[bytes]:
         """Read the persisted or remembered restriction for the named inode."""
-        st = regular_file_stat(cache_path)
-        path = cache_path_to_virtual_path(self.cache_manager.cache_root, cache_path)
-        identity = self._cache_identity(st) if st is not None else None
         with self._member_checks_lock:
-            remembered = self._remembered_stale.get(path)
-            if remembered is not None:
-                if remembered[0] == identity:
-                    return remembered[1]
-                self._remembered_stale.pop(path)
-        if st is None:
-            return None
+            key = self._stale_inode_key(cache_path)
+            if key is None:
+                return None
+            witness = self._stale_witnesses.get(key)
+            mark = self._read_stale_mark(cache_path, witness)
+            if witness is not None and witness.mark is not None:
+                # Retry local persistence even while the member is offline or
+                # a DIRTY row prevents revalidation. An unreadable xattr above
+                # still fails closed without replacing unknown evidence.
+                witness.mark = mark
+                self._persist_stale_witness(cache_path, witness)
+            return mark
+
+    @staticmethod
+    def _read_stale_mark(cache_path: Path, witness: Optional[StaleWitness]) -> Optional[bytes]:
         try:
             mark = os.getxattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
         except OSError as exc:
-            if exc.errno in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
-                return None
-            return b"1"  # an unreadable mark cannot authorize a writer
-        if mark == STALE_READ_DENIED:
-            with self._member_checks_lock:
-                self._remembered_stale[path] = (identity, mark)
+            if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+                raise FuseOSError(exc.errno or errno.EIO) from exc
+            mark = None
+        if witness is not None and (mark is None or witness.mark == STALE_READ_DENIED):
+            return witness.mark
         return mark
 
     def _is_stale_last_good(self, cache_path: Path) -> bool:
         return self._last_good_mark(cache_path) is not None
 
     def _clear_stale_last_good(self, cache_path: Path, *, discarded: bool = False) -> None:
-        if not discarded and self._last_good_mark(cache_path) == STALE_READ_DENIED:
-            return
-        path = cache_path_to_virtual_path(self.cache_manager.cache_root, cache_path)
         with self._member_checks_lock:
-            self._remembered_stale.pop(path, None)
-        try:
-            os.removexattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
-        except OSError as exc:
-            if exc.errno not in (errno.ENODATA, errno.ENOENT, errno.ENOTSUP):
-                self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
+            try:
+                key = self._stale_inode_key(cache_path)
+            except FuseOSError as exc:
+                if not discarded:
+                    raise
+                self.logger.warning("could not identify discarded stale copy %s: %s", cache_path, exc)
+                return
+            if key is None:
+                return
+            witness = self._stale_witnesses.get(key)
+            if not discarded and self._read_stale_mark(cache_path, witness) in (None, STALE_READ_DENIED):
+                return
+            try:
+                os.removexattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno == errno.ENODATA:
+                    pass
+                elif exc.errno in (errno.ENOENT, errno.ENOTSUP):
+                    return
+                else:
+                    self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
+                    return
+            if witness is not None:
+                witness.mark = None
+                self._release_stale_witness(key)
 
     @staticmethod
     def _is_range_available(ranges: List[Tuple[int, int]], start: int, end: int) -> bool:
@@ -2541,6 +2646,8 @@ class StorageFS(Operations):
             self.namespace.unlink(path)
             self._retire_view_inode(cache_path, before)
         finally:
+            if before is not None:
+                self._reap_stale_inode(before)
             canonical_path = self._resolve_path(path).canonical_path
             self._forget_checksums({canonical_path})
             self._forget_member_check(canonical_path, path_gone=True)
@@ -2626,6 +2733,7 @@ class StorageFS(Operations):
                 target_after = regular_file_stat(target_cache)
                 if target_after is None or target_after.st_ino != target_before.st_ino:
                     self._retire_view_inode(target_cache, target_before)
+                    self._reap_stale_inode(target_before)
             # Records are keyed by path, so neither name's records (nor, for a
             # directory, its children's) describe what is there now. Dropping
             # them is always safe, so a failed rename drops them too.
@@ -2824,7 +2932,10 @@ class StorageFS(Operations):
             raise FuseOSError(errno.EBUSY)
 
     def _open(self, path, flags):
-        """Open a file"""
+        with contextlib.ExitStack() as witnesses:
+            return self._open_file(path, flags, witnesses)
+
+    def _open_file(self, path, flags, witnesses: contextlib.ExitStack):
         resolved = self._resolve_path(path)
         read_only = self._is_read_only_open(flags)
         if not read_only:
@@ -2845,7 +2956,7 @@ class StorageFS(Operations):
             # discarded stream leaves the file to fetch again). Otherwise the
             # copy stays named until a verified refetch replaces it.
             streams = self._streaming_reads and read_only
-            repair_error = self._revalidate_cached_file(resolved, keep_named=not streams)
+            repair_error = self._revalidate_cached_file(resolved, witnesses, keep_named=not streams)
             if repair_error is not None and not read_only:
                 raise FuseOSError(_full_fill_errno(repair_error)) from repair_error
         stale_mark = self._last_good_mark(cache_path) if resolved.backend_name is None else None
@@ -2903,7 +3014,8 @@ class StorageFS(Operations):
         # Fallback path: preserve existing full-file cache semantics.
         if prefetch_session is None:
             self.cache_manager.take_fill_errno()
-            refresh = self._refresh_pending.pop(resolved.canonical_path, None)
+            pending_refresh = self._refresh_pending.pop(resolved.canonical_path, None)
+            refresh, witness = pending_refresh if pending_refresh is not None else (None, None)
             try:
                 installed = self._ensure_file_in_cache(resolved, replace_identity=refresh)
             except BulkCapacityCancelled:
@@ -2935,7 +3047,7 @@ class StorageFS(Operations):
                     # The member now withholds read: the copy goes (a CLEAN
                     # one, the member holds its bytes), so later opens ask
                     # the member again rather than read it.
-                    self._invalidate_read_denied(resolved)
+                    self._invalidate_read_denied(resolved, witness)
                 elif kept:
                     if code == errno.ENOENT and absent:
                         # The member it was pinned to no longer has the file:
@@ -2943,7 +3055,7 @@ class StorageFS(Operations):
                         # (as a revalidation that finds it gone keeps it).
                         self._clear_stale_last_good(resolved.cache_path)
                     else:
-                        self._mark_last_good_stale(resolved.cache_path)
+                        self._mark_last_good_stale(resolved.cache_path, witness)
                     self._store_member_check(resolved.canonical_path, resolved.cache_path,
                                              refresh, {})
                 if kept and code == errno.ENOENT and absent:
@@ -2956,12 +3068,18 @@ class StorageFS(Operations):
                     cache_path = resolved.cache_path
                 else:
                     raise FuseOSError(code)
-            if not self._is_read_only_open(flags):
+            if refresh is not None:
+                # A failed fill can leave the original inode named. Recheck
+                # the restriction on the actual result, including a denial
+                # that could not be lifted by the member's absence.
+                mark = self._last_good_mark(cache_path)
+                if reads_bytes and mark == STALE_READ_DENIED:
+                    raise FuseOSError(errno.EACCES)
+                if not read_only and mark is not None:
+                    raise FuseOSError(errno.EAGAIN)
+            if not read_only:
                 self._require_imported_write_permission(cache_path)
             if reads_bytes:
-                if (stale_mark == STALE_READ_DENIED
-                        and self._last_good_mark(cache_path) == STALE_READ_DENIED):
-                    raise FuseOSError(errno.EACCES)
                 self._require_imported_permission(cache_path, stat.S_IRUSR)
 
         try:
@@ -3884,6 +4002,7 @@ class StorageFS(Operations):
         if self._foreground_admission is not None:
             self._foreground_admission.close()
         self._destroying.set()
+        self._close_stale_witnesses()
         self._streaming_manager.destroy()
         self._stop_watchers()
 

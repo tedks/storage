@@ -2412,6 +2412,10 @@ class TestRefreshRound5(RevalidateTestBase):
     partials = TestLiveRead.partials
     stale_copy = TestLiveRead.stale_copy
 
+    def tearDown(self):
+        self.fs._close_stale_witnesses()
+        super().tearDown()
+
     def stale_mark(self, name="live.log"):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR
         try:
@@ -2421,7 +2425,7 @@ class TestRefreshRound5(RevalidateTestBase):
         return True
 
     def assert_errno(self, code, fn, *args):
-        with self.assertRaises(FuseOSError) as raised:
+        with self.assertRaises(OSError) as raised:
             fn(*args)
         self.assertEqual(raised.exception.errno, code)
 
@@ -2702,7 +2706,7 @@ class TestRefreshRound5(RevalidateTestBase):
             self.assert_errno(errno.EAGAIN, self.fs.open, "/live.log", os.O_RDWR)
         self.assertFalse((self.cache_dir / "live.log").exists())
 
-    def test_an_unreadable_stale_mark_refuses_writes(self):
+    def test_an_unreadable_stale_mark_refuses_cached_admission(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR
         self.stale_copy()
         getxattr = os.getxattr
@@ -2713,8 +2717,40 @@ class TestRefreshRound5(RevalidateTestBase):
             return getxattr(path, name, *args, **kwargs)
 
         with patch.object(os, "getxattr", side_effect=read):
-            self.assert_errno(errno.EAGAIN, self.fs.open, "/live.log", os.O_RDWR)
-            self.assertEqual(self.read_through("/live.log"), b"version 1")
+            self.assert_errno(errno.EIO, self.fs.open, "/live.log", os.O_RDWR)
+            self.assert_errno(errno.EIO, self.read_through, "/live.log")
+        self.assertEqual(self.read_through("/live.log"), b"version 1")
+
+    def test_unreadable_persisted_denial_is_unknown_after_restart(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        source = self.rewrite_member("live.log", b"last good")
+        self.assertEqual(self.read_through(path), b"last good")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.restart()
+        getxattr = os.getxattr
+
+        def unreadable(target, name, *args, **kwargs):
+            if Path(target) == cached and name == STALE_LAST_GOOD_XATTR:
+                raise OSError(errno.EIO, "cannot examine access marker")
+            return getxattr(target, name, *args, **kwargs)
+
+        self.member.set_available(False)
+        with patch.object(os, "getxattr", side_effect=unreadable):
+            self.assert_errno(errno.EIO, self.read_through, path)
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        self.member.set_available(True)
+        for source_present in (True, False):
+            with self.subTest(source_present=source_present):
+                if not source_present:
+                    source.unlink()
+                self.age_checks()
+                with patch.object(os, "getxattr", side_effect=unreadable):
+                    self.assert_errno(errno.EIO, self.read_through, path)
+                self.assertEqual(getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), b"last good")
 
     def test_older_same_size_evidence_does_not_clear_a_mark_without_a_baseline(self):
         cached = self.stale_copy()
@@ -3005,6 +3041,189 @@ class TestRefreshRound5(RevalidateTestBase):
         self.rewrite_member("live.log", b"version 3 is newest", mtime=1_200_000_000)
         self.assertEqual(self.read_through(path), b"version 3 is newest")
         self.assertFalse(self.fs._is_stale_last_good(cached))
+
+    def unwritable_access_marker(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        setxattr = os.setxattr
+
+        def refuse_marker(target, name, *args, **kwargs):
+            if name == STALE_LAST_GOOD_XATTR:
+                raise OSError(errno.ENOSPC, "cannot persist access marker")
+            return setxattr(target, name, *args, **kwargs)
+
+        return patch.object(os, "setxattr", side_effect=refuse_marker)
+
+    def deny_read_with_unwritable_marker(self, path):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        self.age_checks()
+        with self.unwritable_access_marker(), patch.object(
+                self.member, "stat", side_effect=PermissionError(errno.EACCES, "revoked")):
+            with self.assertRaises(PermissionError) as denied:
+                self.fs.open(path, os.O_RDONLY)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+        cached = self.cache_dir / path.lstrip("/")
+        with self.assertRaises(OSError) as absent:
+            os.getxattr(cached, STALE_LAST_GOOD_XATTR)
+        self.assertEqual(absent.exception.errno, errno.ENODATA)
+
+    def test_unpersisted_denial_survives_a_held_writer_changing_size(self):
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        fh = self.fs.open(path, os.O_WRONLY)
+        try:
+            self.deny_read_with_unwritable_marker(path)
+            with self.unwritable_access_marker():
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            self.assertEqual(self.fs.write(path, b" plus local edit", 8, fh), 16)
+            self.assertEqual(self.fs.state_manager.get_file_metadata(path).sync_status,
+                             SyncStatus.DIRTY)
+        finally:
+            self.fs.release(path, fh)
+
+        self.member.set_available(False)
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY)
+        self.assertEqual((self.cache_dir / "live.log").read_bytes(), b"original plus local edit")
+
+    def test_unpersisted_denial_survives_a_failed_rename_after_local_move(self):
+        path, moved = "/live.log", "/moved.log"
+        source = self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        inode = self.cache_inode("live.log")
+        fh = self.fs.open(path, os.O_WRONLY)
+        try:
+            self.deny_read_with_unwritable_marker(path)
+        finally:
+            self.fs.release(path, fh)
+
+        with patch.object(self.fs.namespace, "_propagate_dir_operation",
+                          side_effect=OSError(errno.EIO, "member propagation failed")) as propagate:
+            self.assert_errno(errno.EIO, self.fs.rename, path, moved)
+        propagate.assert_called_once()
+        self.assertTrue(source.exists())
+        self.assertFalse((self.cache_dir / "live.log").exists())
+        self.assertEqual(self.cache_inode("moved.log"), inode)
+
+        self.member.set_available(False)
+        self.assert_errno(errno.EACCES, self.read_through, moved)
+        self.assert_errno(errno.EAGAIN, self.fs.open, moved, os.O_WRONLY)
+        self.assertEqual((self.cache_dir / "moved.log").read_bytes(), b"original")
+
+    def test_volatile_denial_protects_alias_until_last_link_is_unlinked(self):
+        path, alias = "/live.log", "/alias.log"
+        cached = self.cache_dir / "live.log"
+        aliased = self.cache_dir / "alias.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        os.link(cached, aliased)
+        fh = self.fs.open(path, os.O_WRONLY)
+        try:
+            self.deny_read_with_unwritable_marker(path)
+        finally:
+            self.fs.release(path, fh)
+        witness, = self.fs._stale_witnesses.values()
+        self.assertEqual(os.fstat(witness.fd).st_nlink, 2)
+
+        self.rewrite_member("live.log", b"verified replacement")
+        with self.unwritable_access_marker():
+            self.assertEqual(self.read_through(path), b"verified replacement")
+        self.assertNotEqual(cached.stat().st_ino, aliased.stat().st_ino)
+        self.assertEqual(os.fstat(witness.fd).st_nlink, 1)
+
+        self.member.set_available(False)
+        with self.unwritable_access_marker():
+            self.assert_errno(errno.EACCES, self.read_through, alias)
+        self.assertEqual(aliased.read_bytes(), b"original")
+        self.fs.unlink(alias)
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assert_errno(errno.EBADF, os.fstat, witness.fd)
+
+    def test_witness_budget_stops_new_probes_without_losing_offline_dirty_or_denial(self):
+        denied, due, dirty = "/denied.log", "/due.log", "/dirty.log"
+        self.rewrite_member("denied.log", b"restricted")
+        self.rewrite_member("due.log", b"warm")
+        self.assertEqual(self.read_through(denied), b"restricted")
+        self.assertEqual(self.read_through(due), b"warm")
+        fh = self.fs.create(dirty, 0o644)
+        self.assertEqual(self.fs.write(dirty, b"local edit", 0, fh), 10)
+        self.fs.release(dirty, fh)
+
+        with patch.object(self.fs, "_STALE_WITNESS_LIMIT", 1):
+            fh = self.fs.open(denied, os.O_WRONLY)
+            try:
+                self.deny_read_with_unwritable_marker(denied)
+            finally:
+                self.fs.release(denied, fh)
+            witness, = self.fs._stale_witnesses.values()
+
+            with self.count_stats() as stats:
+                self.assert_errno(errno.EAGAIN, self.read_through, due)
+            stats.assert_not_called()
+
+            self.rewrite_member("cold.log", b"cold")
+            self.assertEqual(self.read_through("/cold.log"), b"cold")
+            self.member.set_available(False)
+            self.assertEqual(self.read_through(dirty), b"local edit")
+            self.assertEqual(self.fs.state_manager.get_file_metadata(dirty).sync_status,
+                             SyncStatus.DIRTY)
+            with self.unwritable_access_marker():
+                self.assert_errno(errno.EACCES, self.read_through, denied)
+            self.assertEqual(len(self.fs._stale_witnesses), 1)
+
+            # The denied inode becomes durable when its marker can be written.
+            self.assert_errno(errno.EACCES, self.read_through, denied)
+            self.assertEqual(self.fs._stale_witnesses, {})
+            self.assert_errno(errno.EBADF, os.fstat, witness.fd)
+            self.member.set_available(True)
+            self.assertEqual(self.read_through(due), b"warm")
+            self.assertEqual(self.fs._stale_witnesses, {})
+
+    def test_witness_emfile_does_not_probe_or_mutate_the_cached_inode(self):
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        self.age_checks()
+        real_open = os.open
+
+        def no_witness(target, flags, *args, **kwargs):
+            if flags & os.O_PATH:
+                raise OSError(errno.EMFILE, "descriptor table exhausted")
+            return real_open(target, flags, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=no_witness), self.count_stats() as stats:
+            self.assert_errno(errno.EMFILE, self.read_through, path)
+        stats.assert_not_called()
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assertEqual((self.cache_dir / "live.log").read_bytes(), b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+
+    def test_witness_cleanup_after_eviction_and_unmount(self):
+        path = "/live.log"
+        cached = self.cache_dir / "live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+
+        for evict in (True, False):
+            with self.subTest(evict=evict):
+                fh = self.fs.open(path, os.O_WRONLY)
+                try:
+                    self.deny_read_with_unwritable_marker(path)
+                finally:
+                    self.fs.release(path, fh)
+                witness, = self.fs._stale_witnesses.values()
+                if evict:
+                    self.assertEqual(self.fs.cache_manager._evict_if_still_clean(path, cached), 8)
+                    self.assertFalse(cached.exists())
+                else:
+                    self.fs.destroy("/")
+                    self.assertEqual(cached.read_bytes(), b"original")
+                self.assertEqual(self.fs._stale_witnesses, {})
+                self.assert_errno(errno.EBADF, os.fstat, witness.fd)
+                if evict:
+                    self.assertEqual(self.read_through(path), b"original")
 
     def test_unreadable_recovery_record_does_not_make_a_refresh_dirty(self):
         from storage.cache_metadata import XATTR_CACHE_METADATA_NAME
