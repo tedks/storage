@@ -2505,7 +2505,7 @@ class StreamingReadManager:
         virtual_path: str,
         canonical_path: str,
         *,
-        probe_existing_prefix: bool = True,
+        prepare_prefix_probe: Optional[Callable[[], bool]] = None,
     ) -> PrefetchSession | StreamingOpen:
         """Attach to the file's session or start one; see StreamingOpen for the other outcomes.
 
@@ -2517,7 +2517,7 @@ class StreamingReadManager:
         while True:
             try:
                 return self._create_or_attach_once(
-                    virtual_path, canonical_path, probe_existing_prefix=probe_existing_prefix,
+                    virtual_path, canonical_path, prepare_prefix_probe=prepare_prefix_probe,
                 )
             except _CleanupPending as pending:
                 if not self._wait_for_cleanup(pending.session):
@@ -2543,7 +2543,7 @@ class StreamingReadManager:
         virtual_path: str,
         canonical_path: str,
         *,
-        probe_existing_prefix: bool,
+        prepare_prefix_probe: Optional[Callable[[], bool]],
     ) -> PrefetchSession | StreamingOpen:
         """One attempt of _create_or_attach_prefetch_session.
 
@@ -2564,11 +2564,13 @@ class StreamingReadManager:
                 if attached is not None:
                     return attached
 
-        # A cleanup that promoted a prefix removes its session only after
-        # installation. An open that had no witness at its first cache check
-        # must see that prefix before selection can observe a denial.
+        # Claimed cleanup publishes before removing its session, so this
+        # check also sees a prefix promoted while an open waited for cleanup.
         cached = self._cached_outcome(virtual_path, canonical_path)
-        if cached == StreamingOpen.CACHED or (cached is not None and not probe_existing_prefix):
+        if cached == StreamingOpen.CACHED:
+            return cached
+        if (cached == StreamingOpen.PREFIX_CACHED and prepare_prefix_probe is not None
+                and not prepare_prefix_probe()):
             return cached
 
         try:

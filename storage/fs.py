@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 import fuse as fusepy
 from fuse import FUSE as _FusePyFUSE, FuseOSError, Operations
 from pathlib import Path
-from typing import Dict, Optional, Set, List, Tuple
+from typing import Callable, Dict, Optional, Set, List, Tuple
 
 from .backends.base import (
     Backend, ChecksumUnavailable, capacity_wait_cancellation,
@@ -2574,10 +2574,11 @@ class StorageFS(Operations):
         self._streaming_manager._finalize_streaming_session(session)
 
     def _create_or_attach_prefetch_session(
-        self, virtual_path: str, canonical_path: str, *, probe_existing_prefix: bool = True,
+        self, virtual_path: str, canonical_path: str, *,
+        prepare_prefix_probe: Optional[Callable[[], bool]] = None,
     ) -> PrefetchSession | StreamingOpen:
         return self._streaming_manager._create_or_attach_prefetch_session(
-            virtual_path, canonical_path, probe_existing_prefix=probe_existing_prefix,
+            virtual_path, canonical_path, prepare_prefix_probe=prepare_prefix_probe,
         )
 
     def _release_prefetch_session(self, session: PrefetchSession):
@@ -3046,11 +3047,20 @@ class StorageFS(Operations):
         prefix_witness = None
         if not check_late_prefix:
             prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
+
+        def prepare_prefix_probe() -> bool:
+            nonlocal prefix_witness
+            if prefix_witness is None:
+                if check_late_prefix and self._has_known_offline_prefix(canonical_path, cache_path):
+                    return False
+                prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
+            return prefix_witness is not None
+
         aside = None
         try:
             stream = self._create_or_attach_prefetch_session(
                 resolved.requested_path, canonical_path,
-                probe_existing_prefix=prefix_witness is not None,
+                prepare_prefix_probe=prepare_prefix_probe,
             )
             if (isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
                     and (check_late_prefix or stream != StreamingOpen.RANGE_UNSUPPORTED)
