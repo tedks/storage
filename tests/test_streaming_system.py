@@ -509,6 +509,8 @@ with open(path, "rb") as source:
         next_partial = self.cache_dir / (next_name + self.fs._PARTIAL_SUFFIX)
         (self.backend_dir / old_name).write_bytes(old_bytes)
         (self.backend_dir / next_name).write_bytes(next_bytes)
+        self.fs._on_remote_change("/" + old_name)
+        self.fs._on_remote_change("/" + next_name)
         client = self._range_client()
         manager = self.fs._streaming_manager
 

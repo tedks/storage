@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -879,6 +880,55 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 if (self.cache_dir / contender_name).exists():
                     self.fs.unlink(contender_path)
                 self.assertEqual(cache.get_total_cache_size(), 0)
+
+    def test_streaming_close_waits_for_a_published_reader_to_register_its_charge(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+        payload = os.urandom(block)
+        path = '/concurrent-ownership.bin'
+        (self.backend_dir / path[1:]).write_bytes(payload)
+        stream, session = self._stream_whole_file(path[1:], payload)
+        self.assertTrue(session.background_finished.wait(timeout=5))
+        self.assertTrue((self.cache_dir / path[1:]).exists())
+        register = cache.track_cached_descriptor
+        close = cache.close_streaming_fd
+        registering, settling, resume = (threading.Event() for _ in range(3))
+
+        def held_registration(fd):
+            registering.set()
+            self.assertTrue(resume.wait(timeout=5))
+            register(fd)
+
+        def observe_close(fd):
+            settling.set()
+            close(fd)
+
+        with patch.object(cache, "track_cached_descriptor", side_effect=held_registration), \
+                patch.object(cache, "close_streaming_fd", side_effect=observe_close), \
+                ThreadPoolExecutor(max_workers=3) as calls:
+            opening = calls.submit(self.fs.open, path, os.O_RDONLY)
+            try:
+                self.assertTrue(registering.wait(timeout=5))
+                closing = calls.submit(self.fs.release, path, stream)
+                self.assertTrue(settling.wait(timeout=5))
+                # Settlement waits for registration, with no allocation
+                # lock held. An unrelated grant can still be evaluated.
+                self.assertFalse(calls.submit(cache.ensure_space, block).result(timeout=2))
+                with self.assertRaises(TimeoutError):
+                    closing.result(timeout=0.2)
+            finally:
+                resume.set()
+            ordinary = opening.result(timeout=5)
+            closing.result(timeout=5)
+
+        self.fs.unlink(path)
+        cache.mark_cache_size_dirty()
+        self.assertFalse(cache.ensure_space(block))
+        self.assertEqual(self.fs.read(path, block, 0, ordinary), payload)
+        self.fs.release(path, ordinary)
+        self.assertTrue(cache.ensure_space(block))
+        self.assertEqual(cache.get_total_cache_size(), 0)
 
     def test_a_reader_gets_its_bytes_while_a_held_charge_is_unmeasurable(self):
         """R6: an installed download's session descriptor (its reader still

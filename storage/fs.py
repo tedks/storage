@@ -2892,32 +2892,32 @@ class StorageFS(Operations):
                           else contextlib.nullcontext())
             check_prefix = not read_only or (require_whole and real_fd < 0)
             index_guard = self.state_manager.metadata_lock if check_prefix else contextlib.nullcontext()
-            with allocation, index_guard, self._fd_lock:
-                if real_fd < 0:
-                    if not read_only:
-                        self._refuse_prefix_write(resolved)
-                    elif require_whole and self._is_unindexed_prefix(resolved.canonical_path, cache_path):
-                        raise FuseOSError(errno.EAGAIN)
-                    real_fd = os.open(str(cache_path), flags)
+            accounting = (self.cache_manager.descriptor_accounting_lock if prefetch_session is None
+                          else contextlib.nullcontext())
+            with allocation, accounting:
+                with index_guard, self._fd_lock:
+                    if real_fd < 0:
+                        if not read_only:
+                            self._refuse_prefix_write(resolved)
+                        elif require_whole and self._is_unindexed_prefix(resolved.canonical_path, cache_path):
+                            raise FuseOSError(errno.EAGAIN)
+                        real_fd = os.open(str(cache_path), flags)
 
-                vfd = self._fd_counter
-                self._fd_counter += 1
-                entry = FDEntry(
-                    virtual_path=resolved.requested_path,
-                    cache_path=cache_path,
-                    real_fd=real_fd,
-                    flags=flags,
-                    backend_name=resolved.backend_name,
-                    canonical_path=resolved.canonical_path,
-                    prefetch_session=prefetch_session,
-                    view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
-                )
-                self._fd_map[vfd] = entry
-            # A normal open of a published inode owns its own descriptor.
-            # Keep the streaming charge alive across either close order.
-            # Cache accounting takes its lock outside index and fd locks.
-            if prefetch_session is None:
-                self.cache_manager.track_cached_descriptor(real_fd)
+                    vfd = self._fd_counter
+                    self._fd_counter += 1
+                    entry = FDEntry(
+                        virtual_path=resolved.requested_path,
+                        cache_path=cache_path,
+                        real_fd=real_fd,
+                        flags=flags,
+                        backend_name=resolved.backend_name,
+                        canonical_path=resolved.canonical_path,
+                        prefetch_session=prefetch_session,
+                        view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
+                    )
+                    self._fd_map[vfd] = entry
+                if prefetch_session is None:
+                    self.cache_manager.track_cached_descriptor(real_fd)
         except BaseException as e:
             # Until the descriptor table holds them, the descriptor and the
             # session ref are this open's to give back, whatever was raised.
@@ -2963,22 +2963,29 @@ class StorageFS(Operations):
         cache_path = self.cache_manager.create_cached_file(resolved.requested_path)
 
         try:
-            with self.cache_manager.cache_size_change(cache_path), self.state_manager.metadata_lock, self._fd_lock:
-                self._refuse_prefix_write(resolved)
-                real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-                vfd = self._fd_counter
-                self._fd_counter += 1
-                self._fd_map[vfd] = FDEntry(
-                    virtual_path=resolved.requested_path,
-                    cache_path=cache_path,
-                    real_fd=real_fd,
-                    flags=os.O_WRONLY,
-                    backend_name=resolved.backend_name,
-                    canonical_path=resolved.canonical_path,
-                    prefetch_session=None,
-                    view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
-                )
-            self.cache_manager.track_cached_descriptor(real_fd)
+            with self.cache_manager.cache_size_change(cache_path), self.cache_manager.descriptor_accounting_lock:
+                with self.state_manager.metadata_lock, self._fd_lock:
+                    self._refuse_prefix_write(resolved)
+                    real_fd = os.open(str(cache_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                    vfd = self._fd_counter
+                    self._fd_counter += 1
+                    self._fd_map[vfd] = FDEntry(
+                        virtual_path=resolved.requested_path,
+                        cache_path=cache_path,
+                        real_fd=real_fd,
+                        flags=os.O_WRONLY,
+                        backend_name=resolved.backend_name,
+                        canonical_path=resolved.canonical_path,
+                        prefetch_session=None,
+                        view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
+                    )
+                try:
+                    self.cache_manager.track_cached_descriptor(real_fd)
+                except OSError:
+                    with self._fd_lock:
+                        self._fd_map.pop(vfd, None)
+                    os.close(real_fd)
+                    raise
             if resolved.backend_name:
                 # A create truncates or makes the view's copy: content to send.
                 self._mark_view_changed(cache_path, self._fd_map[vfd].view_ino)

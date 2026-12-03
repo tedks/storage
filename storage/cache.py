@@ -235,6 +235,9 @@ class CacheManager:
         self._whole_file_temps: dict[Path, int] = {}
         self._streaming_fds: dict[int, _PartialCharge] = {}
         self._cached_streaming_descriptors: dict[int, _PartialCharge] = {}
+        # Serialize opening an ordinary handle with settling its session's
+        # charge. Allocation itself does not wait for this lock.
+        self.descriptor_accounting_lock = threading.Lock()
         # Direct changes between their measurements: token -> _InFlight.
         # Their allowances hold back admits until they settle
         # (_admit_pending). Before the first scan, which reads it.
@@ -1257,16 +1260,21 @@ class CacheManager:
         return True
 
     def track_cached_descriptor(self, fd: int):
-        """Remember an ordinary open of an inode still charged to streaming."""
+        """Remember an ordinary open of an inode still charged to streaming.
+
+        Caller holds descriptor_accounting_lock across local open and this
+        registration. A visible streaming inode already has its charge.
+        Other sessions can add charges while we copy the table. Close and
+        transfer wait for registration.
+        """
         if not self._streaming_fds:
             return
-        with self._lock:
-            st = os.fstat(fd)
-            identity = st.st_dev, st.st_ino
-            for charge in self._streaming_fds.values():
-                if charge.identity == identity:
-                    self._cached_streaming_descriptors[fd] = charge
-                    break
+        st = os.fstat(fd)
+        identity = st.st_dev, st.st_ino
+        for charge in self._streaming_fds.copy().values():
+            if charge.identity == identity:
+                self._cached_streaming_descriptors[fd] = charge
+                break
 
     def close_cached_descriptor(self, fd: int):
         # Registration is complete before this descriptor is returned to a
@@ -1293,7 +1301,7 @@ class CacheManager:
         (whose settlement then rescans), the next allocation rescans. Either way a copy may
         be evictable now, so a remembered shortfall is forgotten.
         """
-        with self._lock:
+        with self.descriptor_accounting_lock, self._lock:
             self._cached_streaming_descriptors.pop(fd, None)
             charge = self._streaming_fds.pop(fd, None)
             try:
