@@ -3050,6 +3050,64 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(self.partials(), [])
         self.assertEqual(self.fs.cache_manager._whole_file_temps, {})
 
+    def assert_failed_refresh_revoked_writes(self):
+        path = "/live.log"
+        self.member.set_available(False)
+        self.assertEqual(self.read_through(path), b"version 1")
+        self.assert_errno(errno.EACCES, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+        self.assertEqual((self.cache_dir / "live.log").read_bytes(), b"version 1")
+        self.assertEqual(self.partials(), [])
+
+    def test_refresh_growth_denial_survives_retry_enospc(self):
+        self.changed_v1()
+        cache = self.fs.cache_manager
+        cache.max_size_bytes = cache.get_total_cache_size() + cache.block_size
+        copy = self.member.copy_to_local
+
+        def grow_and_revoke(path, staging):
+            copy(path, staging)
+            self.rewrite_member("live.log", b"+" * (cache.block_size + 1),
+                                mtime=1_200_000_000).chmod(0o444)
+
+        with patch.object(self.member, "copy_to_local", side_effect=grow_and_revoke) as copies:
+            self.assert_errno(errno.ENOSPC, self.fs.open, "/live.log", os.O_RDWR)
+        copies.assert_called_once()
+        self.assert_failed_refresh_revoked_writes()
+
+    def test_refresh_confirmation_denial_survives_retry_io_error(self):
+        self.changed_v1()
+        copy = self.member.copy_to_local
+        source = self.member_dir / "live.log"
+
+        def revoke_then_fail(path, staging):
+            if copies.call_count == 2:
+                source.chmod(0o644)  # a later grant cannot override the denial on a failed fill
+                raise OSError(errno.EIO, "retry transfer failed")
+            copy(path, staging)
+            source.chmod(0o444)
+
+        with patch.object(self.member, "copy_to_local", side_effect=revoke_then_fail) as copies:
+            self.assert_errno(errno.EIO, self.fs.open, "/live.log", os.O_RDWR)
+        self.assertEqual(copies.call_count, 2)
+        self.assert_failed_refresh_revoked_writes()
+
+    def test_refresh_descriptor_denial_survives_cancelled_transfer(self):
+        from storage.backends.ssh_pool import BulkCapacityCancelled
+
+        self.changed_v1()
+        copy = self.member.copy_to_local
+        source = self.member_dir / "live.log"
+
+        def revoke_and_cancel(path, staging):
+            source.chmod(0o444)
+            copy(path, staging)
+            source.chmod(0o644)  # only the copied descriptor observed the denial
+            raise BulkCapacityCancelled("cancelled during transfer")
+
+        with patch.object(self.member, "copy_to_local", side_effect=revoke_and_cancel):
+            self.assert_errno(errno.EINTR, self.fs.open, "/live.log", os.O_RDONLY)
+        self.assert_failed_refresh_revoked_writes()
+
     def test_aged_same_version_write_denial_survives_the_read_that_observed_it(self):
         src = self.rewrite_member("f.txt", b"original", mtime=1_000_000_000)
         src.chmod(0o644)
