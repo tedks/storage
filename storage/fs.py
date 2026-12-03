@@ -2082,6 +2082,14 @@ class StorageFS(Operations):
         self.logger.warning("kept streaming prefix without a known source: %s", resolved.canonical_path)
         raise FuseOSError(errno.EIO)
 
+    def _has_known_offline_prefix(self, resolved: ResolvedPath) -> bool:
+        marker = self._unindexed_prefix_marker(resolved.canonical_path, resolved.cache_path)
+        if marker is None:
+            return False
+        source = self._prefix_source(resolved.cache_path, marker)
+        backend = self.backends.get(source) if source is not None else None
+        return backend is not None and not backend.is_available()
+
     def _set_aside_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> Optional[Path]:
         """Set a known-clean prefix aside under the promotion and descriptor locks.
 
@@ -2384,7 +2392,7 @@ class StorageFS(Operations):
         # File not available
         return False
 
-    def _open_stream(self, resolved: ResolvedPath):
+    def _open_stream(self, resolved: ResolvedPath, *, check_late_prefix: bool):
         """Attach to or start the file's streaming session; FuseOSError on failure.
 
         A promoted prefix can serve an offline open when its source has
@@ -2395,8 +2403,12 @@ class StorageFS(Operations):
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
         try:
             stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
-            if stream != StreamingOpen.PREFIX_CACHED or not self._prefix_needs_refetch(resolved):
+            if (check_late_prefix and isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
+                    and self._has_known_offline_prefix(resolved)):
+                return StreamingOpen.PREFIX_CACHED
+            if stream != StreamingOpen.PREFIX_CACHED:
                 return stream
+            check_late_prefix = False  # A failed online refill returns its error after restore.
             self._record_streaming_stat("streaming_prefix_refetches", 1)
             aside = self._set_aside_unindexed_prefix(canonical_path, cache_path)
             if aside is None and self._is_unindexed_prefix(canonical_path, cache_path):
@@ -2414,6 +2426,8 @@ class StorageFS(Operations):
                         canonical_path, aside, cache_path, restore=not replaced, replace_failed_output=False,
                     )
         except StreamSourceError as exc:
+            if check_late_prefix and self._has_known_offline_prefix(resolved):
+                return StreamingOpen.PREFIX_CACHED
             # Restore the prefix before trying recompute so it observes the
             # same protection as recompute after a failed whole-file copy.
             if self._try_recompute(resolved):
@@ -2809,7 +2823,7 @@ class StorageFS(Operations):
             self._streaming_reads
             and require_whole
         ):
-            stream = self._open_stream(resolved)
+            stream = self._open_stream(resolved, check_late_prefix=not cached_read)
             if stream is None:
                 pass  # recomputed into the cache path
             elif isinstance(stream, PrefetchSession):

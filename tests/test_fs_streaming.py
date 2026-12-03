@@ -5255,27 +5255,31 @@ class TestFSStreamingIntegration(unittest.TestCase):
         finally:
             self.backend.set_available(True)
 
-    def test_late_prefix_from_offline_source_survives_ranged_open(self):
-        name = "late-offline-prefix.bin"
-        path = "/" + name
+    def test_late_prefix_from_offline_source_survives_alternate_source_outcomes(self):
         other_dir = self.temp_dir / "late-prefix-member"
         other_dir.mkdir()
-        (other_dir / name).write_bytes(b"prefix and remainder")
         other = LocalBackend("other", str(other_dir))
         self.fs.backends[other.name] = other
         manager = self.fs._streaming_manager
         select_source = manager.select_stream_source
-
-        def promote_after_selection(canonical_path):
-            source = select_source(canonical_path)
-            self._prefix_and_resolved(name)
-            return source
-
         self.backend.set_available(False)
         try:
-            with patch.object(manager, "select_stream_source", side_effect=promote_after_selection) as select:
-                self.assertEqual(self._read_whole(path, 64), b"prefix")
-            select.assert_called_once()
+            for outcome in ("ranged", "nonrange", "missing", "probe-error"):
+                name = f"late-prefix-{outcome}.bin"
+                if outcome in ("ranged", "nonrange"):
+                    (other_dir / name).write_bytes(b"prefix and remainder")
+
+                def promote_during_selection(canonical_path):
+                    self._prefix_and_resolved(name)
+                    if outcome == "probe-error":
+                        raise OSError(errno.EACCES, "alternate probe failed")
+                    return select_source(canonical_path)
+
+                with self.subTest(outcome=outcome), \
+                        patch.object(other, "supports_range_reads", return_value=outcome != "nonrange"), \
+                        patch.object(manager, "select_stream_source", side_effect=promote_during_selection) as select:
+                    self.assertEqual(self._read_whole("/" + name, 64), b"prefix")
+                    select.assert_called_once()
         finally:
             self.backend.set_available(True)
 
