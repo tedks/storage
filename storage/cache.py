@@ -1035,6 +1035,11 @@ class CacheManager:
                 cache_path = self.get_cache_path(virtual_path)
                 with self._path_guard(virtual_path) as free:
                     if not free:
+                        if victims is not None:
+                            # A busy older path may become eligible again
+                            # without changing any index or access stamp.
+                            deferred = True
+                            break
                         continue
                     if regular_file_stat(cache_path) is None:
                         absent.append((virtual_path, cache_path))
@@ -1052,6 +1057,10 @@ class CacheManager:
                         continue
                 if reclaimed is None:
                     deferred = True
+                    if victims is not None:
+                        # A newer stamp may still belong in this prefix.
+                        # Refresh its position before counting substitutes.
+                        break
                 else:
                     freed += reclaimed
                 if freed >= bytes_needed:

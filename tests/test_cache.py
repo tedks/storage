@@ -1367,7 +1367,8 @@ class TestCacheAccounting(unittest.TestCase):
             self._assert_total(2 * block)
             self.assertFalse(manager.write_streaming_chunk(b, 0, b"b"))
 
-    def _full_with_victim(self, victim_blocks, dirty_blocks=2, *, before_write=None, second_victim=False):
+    def _full_with_victim(self, victim_blocks, dirty_blocks=2, *, before_write=None,
+                          second_victim=False, second_blocks=1, second_access=2.0):
         """A cache filled exactly by an unevictable dirty file and one
         recoverable CLEAN victim, with a direct write holding back one
         block of allowance (in flight, nothing written yet). before_write
@@ -1379,9 +1380,10 @@ class TestCacheAccounting(unittest.TestCase):
         victim.write_bytes(b"v" * (victim_blocks * block))
         self._clean_row("victim", last_access=1.0)
         if second_victim:
-            (self.cache_dir / "second").write_bytes(b"s" * block)
-            self._clean_row("second", last_access=2.0)
-        manager.max_size_bytes = (dirty_blocks + victim_blocks + second_victim) * block
+            (self.cache_dir / "second").write_bytes(b"s" * (second_blocks * block))
+            self._clean_row("second", last_access=second_access)
+        total_blocks = dirty_blocks + victim_blocks + (second_blocks if second_victim else 0)
+        manager.max_size_bytes = total_blocks * block
         manager.mark_cache_size_dirty()
         self._assert_total(manager.max_size_bytes)
         if before_write is not None:
@@ -1669,7 +1671,7 @@ class TestCacheAccounting(unittest.TestCase):
             writer.join(timeout=5.0)
         self.assertEqual(errors, [])
 
-    def _touch_victim_before_apply(self):
+    def _touch_victim_on_visit(self, visit, *, accessed_at=None):
         visits = 0
 
         @contextmanager
@@ -1677,29 +1679,85 @@ class TestCacheAccounting(unittest.TestCase):
             nonlocal visits
             if path == "/victim":
                 visits += 1
-                if visits == 2:
-                    self.cache_manager.mark_accessed(path)
+                if visits == visit:
+                    self.cache_manager.mark_accessed(path, accessed_at=accessed_at)
             yield True
 
         return patch.object(self.cache_manager, "path_guard", guard)
 
     def test_a_stream_keeps_the_substitute_when_the_allowance_defeats_it(self):
+        self._check_stream_allowance_recency(self._touch_victim_on_visit(2))
+
+    def test_a_stream_reselects_when_a_late_demand_stamp_leaves_the_victim_oldest(self):
+        self._check_stream_allowance_recency(
+            self._touch_victim_on_visit(1, accessed_at=2.0), oldest_stays_oldest=True,
+        )
+
+    def test_a_stream_takes_the_new_oldest_when_it_covers_the_allowance(self):
         manager = self.cache_manager
-        victim, writer, gate, errors = self._full_with_victim(2, second_victim=True)
+        victim, writer, gate, errors = self._full_with_victim(
+            1, second_victim=True, second_blocks=2, second_access=3.0,
+        )
         second = self.cache_dir / "second"
-        with self._partial("stream") as (_, fd), self._touch_victim_before_apply():
-            self.assertFalse(manager.write_streaming_chunk(fd, 0, b"x"))
-            self.assertTrue(victim.exists())
-            self.assertTrue(second.exists())
-            self.assertIsNone(manager._shortfall)
+        try:
+            with self._partial("stream") as (_, fd), self._touch_victim_on_visit(1, accessed_at=4.0):
+                self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertTrue(victim.exists())
+                self.assertFalse(second.exists())
+                self.assertIsNone(manager._shortfall)
+        finally:
             gate.set()
             writer.join(timeout=5.0)
-            self.assertEqual(errors, [])
-            self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
-            self.assertTrue(victim.exists())
-            self.assertFalse(second.exists())
+        self.assertEqual(errors, [])
+
+    def test_a_stream_reselects_when_the_oldest_path_stops_being_busy(self):
+        busy = True
+
+        @contextmanager
+        def guard(path):
+            nonlocal busy
+            if path == "/victim" and busy:
+                busy = False
+                yield False
+            else:
+                yield True
+
+        self._check_stream_allowance_recency(
+            patch.object(self.cache_manager, "path_guard", guard), oldest_stays_oldest=True,
+        )
+
+    def _check_stream_allowance_recency(self, access_change, *, oldest_stays_oldest=False):
+        manager = self.cache_manager
+        victim_blocks, second_blocks = (1, 2) if oldest_stays_oldest else (2, 1)
+        victim, writer, gate, errors = self._full_with_victim(
+            victim_blocks, second_victim=True, second_blocks=second_blocks, second_access=3.0,
+        )
+        second = self.cache_dir / "second"
+        try:
+            with self._partial("stream") as (_, fd), access_change:
+                self.assertFalse(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertTrue(victim.exists())
+                self.assertTrue(second.exists())
+                self.assertIsNone(manager._shortfall)
+                gate.set()
+                writer.join(timeout=5.0)
+                self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
+                self.assertEqual(victim.exists(), not oldest_stays_oldest)
+                self.assertEqual(second.exists(), oldest_stays_oldest)
+        finally:
+            gate.set()
+            writer.join(timeout=5.0)
+        self.assertEqual(errors, [])
 
     def test_a_grown_copy_keeps_the_substitute_until_the_allowance_settles(self):
+        self._check_grown_copy_allowance_recency(self._touch_victim_on_visit(2))
+
+    def test_a_grown_copy_reselects_when_a_late_demand_stamp_leaves_the_victim_oldest(self):
+        self._check_grown_copy_allowance_recency(
+            self._touch_victim_on_visit(1, accessed_at=2.0), oldest_stays_oldest=True,
+        )
+
+    def _check_grown_copy_allowance_recency(self, access_change, *, oldest_stays_oldest=False):
         manager = self.cache_manager
         manager.ALLOWANCE_WAIT_SECONDS = 5.0
         block = manager.block_size
@@ -1728,12 +1786,13 @@ class TestCacheAccounting(unittest.TestCase):
             return real_wait(seconds)
 
         fetching = threading.Thread(target=fetch)
+        victim_blocks, second_blocks = (1, 2) if oldest_stays_oldest else (2, 1)
         victim, writer, gate, errors = self._full_with_victim(
-            2, second_victim=True,
+            victim_blocks, second_victim=True, second_blocks=second_blocks, second_access=3.0,
             before_write=lambda: (fetching.start(), self.assertTrue(copying.wait(5.0))),
         )
         second = self.cache_dir / "second"
-        with self._touch_victim_before_apply(), patch.object(manager._settled, "wait", side_effect=wait):
+        with access_change, patch.object(manager._settled, "wait", side_effect=wait):
             grow.set()
             try:
                 self.assertTrue(waiting.wait(5.0))
@@ -1747,8 +1806,8 @@ class TestCacheAccounting(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(outcome, [True])
         self.assertEqual(destination.read_bytes(), b"g" * block)
-        self.assertTrue(victim.exists())
-        self.assertFalse(second.exists())
+        self.assertEqual(victim.exists(), not oldest_stays_oldest)
+        self.assertEqual(second.exists(), oldest_stays_oldest)
 
     def test_a_grown_copy_the_allowance_defeats_evicts_nothing(self):
         """R8, whole-copy growth: a copy reserved 0 before the write went in
