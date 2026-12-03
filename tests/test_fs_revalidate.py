@@ -30,6 +30,7 @@ from storage.cache_metadata import MEMBER_ATTRS_XATTR, read_cache_metadata, regu
 from storage.checksums import fast_checksum_file
 from storage.fs import StorageFS
 from storage.models import FileLocation, FileMetadata, SyncStatus
+from storage.namespace import _Observation
 from storage.sync_executor import SyncExecutor
 from storage.sync_tasks import SyncConfig, SyncTask
 
@@ -1729,7 +1730,7 @@ class TestRevalidateFromListing(RevalidateTestBase):
         # (not from now), so the next one is due a full age after that read.
         check = self.fs._member_checks["/f.txt"]
         self.assertEqual({"member": (8, 1_700_000_000.0)}, check.members)
-        self.assertEqual(self.fs.namespace.entry_attrs["/"].member_started_at["member"], check.verified_at)
+        self.assertEqual(self.fs.namespace.entry_attrs["/"].member_observations["member"].started_at, check.verified_at)
 
     def test_check_from_a_listing_expires_with_the_listing_not_with_now(self):
         self.age_checks()
@@ -1739,7 +1740,7 @@ class TestRevalidateFromListing(RevalidateTestBase):
             # The read behind the listing began just inside the age.
             member_at = time.monotonic() - self.revalidate_after + 5
             self.fs.namespace.entry_attrs["/"] = listing._replace(
-                member_started_at={"member": member_at},
+                member_observations={"member": _Observation(member_at, member_at)},
             )
         self.read_through("/f.txt")
         self.rewrite_member("f.txt", b"changed-and-longer")
@@ -1751,7 +1752,7 @@ class TestRevalidateFromListing(RevalidateTestBase):
             self.age_checks(10)
             with self.fs.namespace.listing_lock:
                 self.fs.namespace.entry_attrs["/"] = listing._replace(
-                    member_started_at={"member": member_at - 10},
+                    member_observations={"member": _Observation(member_at - 10, member_at - 10)},
                 )
             self.assertEqual(b"changed-and-longer", self.read_through("/f.txt"))
         # The check's stat, and one confirming the refetch's transfer.
@@ -1770,9 +1771,9 @@ class TestRevalidateFromListing(RevalidateTestBase):
         self.list_root()
         with self.fs.namespace.listing_lock:
             listing = self.fs.namespace.entry_attrs["/"]
-            member_at = listing.member_started_at["member"] - self.revalidate_after - 5
+            member_at = listing.member_observations["member"].started_at - self.revalidate_after - 5
             self.fs.namespace.entry_attrs["/"] = listing._replace(
-                member_started_at={"member": member_at},
+                member_observations={"member": _Observation(member_at, member_at)},
             )
         self.age_checks(self.revalidate_after + 100)
         with self.count_stats() as stat:

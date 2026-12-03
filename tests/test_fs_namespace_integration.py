@@ -22,6 +22,7 @@ from storage.fs import StorageFS
 from storage.member_repairs import MemberRepairs
 from storage.links import link_checksum
 from storage.models import FileLocation, FileMetadata, SyncStatus
+from storage.namespace import _Observation
 from storage.sync import DirOperation
 
 
@@ -241,7 +242,10 @@ class TestFSNamespaceIntegration(unittest.TestCase):
 
         with namespace.listing_lock:
             listing = namespace.entry_attrs["/"]
-            listing.member_started_at["backend1"] -= 11
+            observation = listing.member_observations["backend1"]
+            listing.member_observations["backend1"] = _Observation(
+                observation.started_at - 11, observation.finished_at - 11,
+            )
         path = "/unknown.txt"
         resolved = namespace.resolve_path(path)
         self.assertEqual(namespace.read_source_hints(resolved), ({}, {"backend2"}))
@@ -474,6 +478,96 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 queue_release.set()
                 peer_release.set()
             self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+    def test_overlapping_member_miss_and_stat_force_lookup_and_stream_probes(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.negative_window = 60
+        first, second = self.backends.values()
+        path = "/memo.txt"
+        member_file = self.backend1_dir / "memo.txt"
+        member_file.write_bytes(b"initial copy")
+        peer_file = self.backend2_dir / "memo.txt"
+        peer_file.write_bytes(b"peer copy")
+        enumeration_waiting, enumerate_now = threading.Event(), threading.Event()
+        peer_waiting, release_peer = threading.Event(), threading.Event()
+        original_first, original_second = first.listdir_attrs, second.listdir_attrs
+
+        def wait_for_lease(path):
+            enumeration_waiting.set()
+            if not enumerate_now.wait(5):
+                raise TimeoutError("test did not release bulk admission")
+            return original_first(path)
+
+        def wait_for_peer(path):
+            peer_waiting.set()
+            if not release_peer.wait(5):
+                raise TimeoutError("test did not release the peer listing")
+            return original_second(path)
+
+        with patch.object(first, "listdir_attrs", side_effect=wait_for_lease), \
+             patch.object(second, "listdir_attrs", side_effect=wait_for_peer), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            scan = caller.submit(self.fs.readdir, "/", 0)
+            try:
+                self.assertTrue(enumeration_waiting.wait(2))
+                self.assertTrue(peer_waiting.wait(2))
+                self.assertEqual(self.fs.getattr(path)["st_size"], len(b"initial copy"))
+                member_file.unlink()
+                enumerate_now.set()
+                self.assertCountEqual(scan.result(timeout=2), [".", ".."])
+
+                with patch.object(first, "stat", wraps=first.stat) as stream_probe:
+                    self.assertIs(self.fs._select_stream_source(path).backend, second)
+                    stream_probe.assert_called_once_with(path)
+
+                peer_file.unlink()
+                with patch.object(first, "is_available", return_value=False):
+                    with self.assertRaises(FuseOSError) as outage:
+                        self.fs.getattr(path)
+                    self.assertEqual(outage.exception.errno, errno.EHOSTUNREACH)
+                peer_file.write_bytes(b"peer copy")
+
+                with patch.object(first, "lstat", wraps=first.lstat) as lookup_probe:
+                    self.assertEqual(self.fs.getattr(path)["st_size"], len(b"peer copy"))
+                    lookup_probe.assert_called_once_with(path)
+            finally:
+                enumerate_now.set()
+                release_peer.set()
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+    def test_overlapping_member_miss_does_not_skip_a_newly_arrived_copy(self):
+        namespace = self.fs.namespace
+        namespace.negative_window = 60
+        first = self.backends["backend1"]
+        path = "/new.txt"
+        stat_waiting, allow_stat = threading.Event(), threading.Event()
+        original = first.lstat
+
+        def wait_for_lease(path):
+            stat_waiting.set()
+            if not allow_stat.wait(5):
+                raise TimeoutError("test did not release stat admission")
+            return original(path)
+
+        with patch.object(first, "lstat", side_effect=wait_for_lease), \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            lookup = caller.submit(self.fs.getattr, path)
+            try:
+                self.assertTrue(stat_waiting.wait(2))
+                self.assertCountEqual(self.fs.readdir("/", 0), [".", ".."])
+                (self.backend1_dir / "new.txt").write_bytes(b"new copy")
+                allow_stat.set()
+                self.assertEqual(lookup.result(timeout=2)["st_size"], len(b"new copy"))
+            finally:
+                allow_stat.set()
+
+        with patch.object(first, "stat", wraps=first.stat) as stream_probe:
+            self.assertIs(self.fs._select_stream_source(path).backend, first)
+            stream_probe.assert_called_once_with(path)
+        with patch.object(first, "lstat", wraps=first.lstat) as lookup_probe:
+            self.assertEqual(self.fs.getattr(path)["st_size"], len(b"new copy"))
+            lookup_probe.assert_called_once_with(path)
 
     def test_readdir_falls_back_to_last_known_on_error(self):
         # Prime cache with successful listing
@@ -1842,8 +1936,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         namespace.readdir_snapshot_ttl = 60.0
         now = time.monotonic()
         epoch = namespace._stat_epoch
-        namespace._stat_memo_put('/p', None, {"st_size": 2}, epoch, now, "backend1")
-        namespace._stat_memo_put('/p', None, {"st_size": 1}, epoch, now - 1.0, "backend1")
+        namespace._stat_memo_put('/p', None, {"st_size": 2}, epoch, _Observation(now, now), "backend1")
+        namespace._stat_memo_put('/p', None, {"st_size": 1}, epoch, _Observation(now - 1.0, now - 1.0), "backend1")
         self.assertEqual(namespace._stat_memo_get('/p', None)[0]['st_size'], 2)
 
     def test_trimmed_drop_records_refuse_older_stats(self):
@@ -1854,7 +1948,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         with namespace.listing_lock:
             for name in ("/a", "/b", "/c"):
                 namespace._drop_stat_memo_locked({name})
-        namespace._stat_memo_put('/a', None, {"st_size": 1}, epoch, time.monotonic(), "backend1")
+        now = time.monotonic()
+        namespace._stat_memo_put('/a', None, {"st_size": 1}, epoch, _Observation(now, now), "backend1")
         self.assertIsNone(namespace._stat_memo_get('/a', None)[0])
 
     def test_remembered_stat_is_not_served_when_every_member_is_down(self):

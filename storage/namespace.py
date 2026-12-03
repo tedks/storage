@@ -79,13 +79,24 @@ class _ListingTicket(NamedTuple):
     child_seq: int
 
 
+class _Observation(NamedTuple):
+    started_at: float
+    finished_at: float
+
+
+class _StatMemo(NamedTuple):
+    observation: _Observation
+    attrs: dict
+    member: str
+
+
 class _EntryAttrs(NamedTuple):
-    """Directory snapshot age and the start of each annotated member read."""
+    """Directory snapshot age and each annotated member read interval."""
 
     started_at: float
     by_member: Dict[str, Dict[str, dict]]
     unknown_names: Set[str]
-    member_started_at: Dict[str, float]
+    member_observations: Dict[str, _Observation]
 
 
 @dataclass
@@ -203,7 +214,7 @@ class NamespaceService:
         # dropped after it began (_stat_dropped, bounded), or everything was
         # (_stat_floor: a subtree drop, a resync, or a trimmed record), so
         # writes elsewhere do not keep stat answers from being stored.
-        self._stat_memo: Dict[str, Dict[Optional[str], Tuple[float, dict, str]]] = {}
+        self._stat_memo: Dict[str, Dict[Optional[str], _StatMemo]] = {}
         self._stat_epoch = 0
         self._stat_dropped: Dict[str, int] = {}
         self._stat_floor = 0
@@ -432,13 +443,13 @@ class NamespaceService:
             entry = self._stat_memo.get(path, {}).get(hint)
             if entry is None:
                 return None, epoch
-            if not self._answers_missing(entry[0], time.monotonic()):
+            if not self._answers_missing(entry.observation.started_at, time.monotonic()):
                 self._drop_stat_memo_entry_locked(path, hint)
                 return None, epoch
-            return {**entry[1], "_answered_by": entry[2]}, epoch
+            return {**entry.attrs, "_answered_by": entry.member}, epoch
 
-    def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int, at: float,
-                       answered_by: str):
+    def _stat_memo_put(self, path: str, hint: Optional[str], attrs: dict, epoch: int,
+                       observation: _Observation, answered_by: str):
         with self.listing_lock:
             if (
                 self.readdir_snapshot_ttl <= 0
@@ -448,10 +459,10 @@ class NamespaceService:
                 return
             by_hint = self._stat_memo.get(path, {})
             existing = by_hint.get(hint)
-            if existing is not None and existing[0] > at:
+            if existing is not None and existing.observation.started_at > observation.started_at:
                 return  # a stat that began later was stored first
             by_hint = self._stat_memo.pop(path, {})
-            by_hint[hint] = (at, dict(attrs), answered_by)
+            by_hint[hint] = _StatMemo(observation, dict(attrs), answered_by)
             self._stat_memo[path] = by_hint  # most recently stored last
             while len(self._stat_memo) > self.stat_memo_limit:
                 del self._stat_memo[next(iter(self._stat_memo))]
@@ -873,9 +884,9 @@ class NamespaceService:
                 if not kernel_lookup:
                     raise FuseOSError(errno.ENOENT)
                 read_hints = self.read_source_hints(resolved)
-                if not read_hints[0]:
+                if len(read_hints[1]) == len(backend_iter):
                     raise FuseOSError(errno.ENOENT)
-                listed = None  # a newer stat saw a copy after the listing
+                listed = None  # stat evidence can supersede or overlap a listed miss
             if listed is not None:
                 def field(key, default):
                     value = listed.get(key)
@@ -902,7 +913,10 @@ class NamespaceService:
                 # memo while another member's result is still unknown.
                 member = remembered.pop("_answered_by")
                 answered_by = self.backends.get(member)
-                if member not in missing and answered_by is not None and answered_by.is_available():
+                if (
+                    (not kernel_lookup or present.get(member) is not None)
+                    and answered_by is not None and answered_by.is_available()
+                ):
                     return remembered
 
             if len(present) == 1:
@@ -931,6 +945,8 @@ class NamespaceService:
                     # lstat: a member's link is reported as a link, as its
                     # listing reports it (readlink answers its target).
                     st = backend.lstat(resolved.canonical_path)
+                    observation = _Observation(began, time.monotonic())
+
                     def field(key, default):
                         value = getattr(st, key, None)
                         return default if value is None else value
@@ -947,7 +963,7 @@ class NamespaceService:
                         "st_uid": field("st_uid", os.getuid()),
                     }
                     self._stat_memo_put(
-                        resolved.canonical_path, resolved.backend_name, answer, epoch, began,
+                        resolved.canonical_path, resolved.backend_name, answer, epoch, observation,
                         backend_name)
                     return answer
                 except Exception as backend_error:
@@ -1035,7 +1051,7 @@ class NamespaceService:
                 result = self._walk_listing_locked(listing, name, available)
                 if result is LISTED_MISSING and (
                     not self._answers_missing(listing.started_at, now)
-                    or any(not self._answers_missing(listing.member_started_at[member], now)
+                    or any(not self._answers_missing(listing.member_observations[member].started_at, now)
                            for member in available)
                     # Let the fallback check known names when a listed
                     # member has since gone offline.
@@ -1071,7 +1087,7 @@ class NamespaceService:
                 and name not in listing.unknown_names
             ):
                 for member, attrs in listing.by_member.items():
-                    if not self._answers_missing(listing.member_started_at[member], now):
+                    if not self._answers_missing(listing.member_observations[member].started_at, now):
                         continue
                     if name in attrs:
                         present[member] = attrs[name].get("st_mode")
@@ -1086,14 +1102,22 @@ class NamespaceService:
                         if member not in missing and name in names:
                             present.setdefault(member, None)
             memo = self._stat_memo.get(resolved.canonical_path, {}).get(resolved.backend_name)
-            if memo and self._answers_missing(memo[0], now):
-                at, attrs, member = memo
-                observed = member in present or member in missing
-                # Names without attributes can come from a previous listing.
-                # Keep the scan's timestamp for that evidence.
-                if not observed or at >= listing.member_started_at.get(member, listing.started_at):
-                    present[member] = attrs.get("st_mode")
-                    missing.discard(member)
+            if memo and self._answers_missing(memo.observation.started_at, now):
+                member = memo.member
+                observation = listing.member_observations.get(member) if listing else None
+                if member in missing:
+                    # Either call can wait for transport admission. On overlap,
+                    # keep the name known for outage handling and probe again.
+                    if memo.observation.started_at > observation.finished_at:
+                        missing.remove(member)
+                        present[member] = memo.attrs.get("st_mode")
+                    elif memo.observation.finished_at >= observation.started_at:
+                        missing.remove(member)
+                        present[member] = None
+                elif member not in present or memo.observation.started_at >= (
+                    observation.started_at if observation else listing.started_at
+                ):
+                    present[member] = memo.attrs.get("st_mode")
         if resolved.backend_name is not None:
             target = resolved.backend_name
             present = {target: present[target]} if target in present else {}
@@ -1117,7 +1141,8 @@ class NamespaceService:
             listing = self.entry_attrs.get(resolved.parent_dir)
             if listing is None or name in listing.unknown_names:
                 return None
-            at = listing.member_started_at.get(backend_name)
+            observation = listing.member_observations.get(backend_name)
+            at = observation.started_at if observation else None
             if at is None or at <= newer_than:
                 return None
             attrs = listing.by_member[backend_name].get(name)
@@ -1397,10 +1422,11 @@ class NamespaceService:
             return executor
 
     def _list_member(self, backend: Backend, path: str):
-        """(names, attrs by name or None, member call start), or the exception."""
+        """(names, attrs by name or None, member call interval), or the exception."""
         try:
             started_at = time.monotonic()
             attrs = backend.listdir_attrs(path)
+            observation = _Observation(started_at, time.monotonic())
             listed = None
             if attrs is None:
                 names = set(backend.listdir(path))
@@ -1410,7 +1436,7 @@ class NamespaceService:
                     if not self.is_hidden_entry(name)
                 }
                 names = set(listed)
-            return {e for e in names if not self.is_hidden_entry(e)}, listed, started_at
+            return {e for e in names if not self.is_hidden_entry(e)}, listed, observation
         except Exception as exc:
             return exc
 
@@ -1612,7 +1638,7 @@ class NamespaceService:
                          *, complete=True, verify_out=None, first=None):
         entries = set(cache_names)
         backend_attrs: Dict[str, Dict[str, dict]] = {}
-        member_started_at: Dict[str, float] = {}
+        member_observations: Dict[str, _Observation] = {}
         member_entries: Dict[str, Set[str]] = {}
         failed: Set[str] = set()
         with self.dir_cache_lock:
@@ -1638,11 +1664,11 @@ class NamespaceService:
                         outcome,
                     )
                     continue
-                names, listed, member_at = outcome
+                names, listed, observation = outcome
                 member_entries[backend_name] = names
                 if listed is not None:
                     backend_attrs[backend_name] = listed
-                    member_started_at[backend_name] = member_at
+                    member_observations[backend_name] = observation
         for names in member_entries.values():
             entries.update(names)
 
@@ -1734,7 +1760,7 @@ class NamespaceService:
                     # Re-inserted, so it is the most recently used.
                     self.entry_attrs.pop(path, None)
                     self.entry_attrs[path] = _EntryAttrs(
-                        started_at, backend_attrs, raced, member_started_at,
+                        started_at, backend_attrs, raced, member_observations,
                     )
                 # A listing that began later was published while this one
                 # ran: answer with it, so a readdir never shows names older
