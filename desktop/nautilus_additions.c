@@ -245,16 +245,21 @@ static gboolean mounted_generation(int root, char generation[GENERATION_BYTES + 
     return strspn(generation, "0123456789abcdef") == GENERATION_BYTES;
 }
 
-static gboolean peer_in_mount_namespace(GCredentials *peer)
+static gboolean same_namespace(pid_t pid, const char *name)
+{
+    char self[64], other[64];
+    g_snprintf(self, sizeof(self), "/proc/self/ns/%s", name);
+    g_snprintf(other, sizeof(other), "/proc/%ld/ns/%s", (long)pid, name);
+    struct stat ours, theirs;
+    return stat(self, &ours) == 0 && stat(other, &theirs) == 0 &&
+           ours.st_dev == theirs.st_dev && ours.st_ino == theirs.st_ino;
+}
+
+static gboolean peer_in_namespaces(GCredentials *peer)
 {
     pid_t pid = g_credentials_get_unix_pid(peer, NULL);
-    if (pid <= 0)
-        return FALSE;
-    char path[64];
-    g_snprintf(path, sizeof(path), "/proc/%ld/ns/mnt", (long)pid);
-    struct stat ours, theirs;
-    return stat("/proc/self/ns/mnt", &ours) == 0 && stat(path, &theirs) == 0 &&
-           ours.st_dev == theirs.st_dev && ours.st_ino == theirs.st_ino;
+    // A shared mount namespace does not make monotonic times comparable.
+    return pid > 0 && same_namespace(pid, "mnt") && same_namespace(pid, "time");
 }
 
 static Additions *request_additions(const Subscription *sub, const char *generation)
@@ -270,7 +275,7 @@ static Additions *request_additions(const Subscription *sub, const char *generat
     GSocket *socket = g_socket_connection_get_socket(connection);
     g_autoptr(GCredentials) peer = g_socket_get_credentials(socket, NULL);
     if (peer == NULL || g_credentials_get_unix_user(peer, NULL) != geteuid() ||
-        !peer_in_mount_namespace(peer))
+        !peer_in_namespaces(peer))
         return NULL;
 
     g_autofree char *cursor = sub->generation == NULL

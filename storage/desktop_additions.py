@@ -47,16 +47,23 @@ class DesktopAdditions:
     def record(self, directory, revision, additions):
         if not additions:
             return
+        try:
+            path = os.fsencode(directory)
+        except UnicodeEncodeError:
+            return
+        # The protocol cannot subscribe to this path. Preserve the journal
+        # for supported directories even if this publication is large.
+        if len(path) > _MAX_PATH:
+            return
         if len(additions) > _MAX_EVENTS:
             self._drop_batch()
             return
         try:
-            path = os.fsencode(directory)
             names = [(name, os.fsencode(name)) for name in sorted(additions)]
         except UnicodeEncodeError:
             self._drop_batch()
             return
-        if len(path) > _MAX_PATH or any(
+        if any(
             not 0 < len(encoded) <= _MAX_NAME or b"/" in encoded or b"\x00" in encoded
             for _, encoded in names
         ):

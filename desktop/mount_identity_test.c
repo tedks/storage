@@ -15,8 +15,19 @@ static guint64 replacement_on_root_open;
 static gboolean change_generation_on_root_open;
 static gboolean legacy_mount_ids;
 static gboolean nested_directory_at_baseline;
+static gboolean offset_time_namespace;
 
 long __real_syscall(long number, ...);
+int __real_stat(const char *path, struct stat *info);
+
+int __wrap_stat(const char *path, struct stat *info)
+{
+    int result = __real_stat(path, info);
+    if (result == 0 && offset_time_namespace && g_str_has_prefix(path, "/proc/") &&
+        g_str_has_suffix(path, "/ns/time") && strcmp(path, "/proc/self/ns/time") != 0)
+        info->st_ino++;
+    return result;
+}
 
 long __wrap_syscall(long number, ...)
 {
@@ -140,6 +151,12 @@ int main(void)
     g_assert_no_error(error);
     g_autofree char *endpoint = g_build_filename(mount, "control", NULL);
     g_autofree char *mount_hex = hex_encode(mount);
+
+    g_autoptr(GCredentials) peer = g_credentials_new();
+    g_assert_true(peer_in_namespaces(peer));
+    offset_time_namespace = TRUE;
+    g_assert_false(peer_in_namespaces(peer));
+    offset_time_namespace = FALSE;
 
     legacy_mount_ids = TRUE;
     g_assert_cmpuint(baseline_mount_id(mount, "."), ==, 0);

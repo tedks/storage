@@ -1292,10 +1292,10 @@ class NamespaceService:
                     elif finished or not isinstance(result, Exception):
                         entries = self._publish_listing(
                             path, ticket, started_at, listed_wall, cache_names,
-                             outcomes, complete=finished, first=first,
-                             late_member_names=(result[0]
-                                                if first.done() and not isinstance(result, Exception)
-                                                else ()),
+                            outcomes, complete=finished, first=first,
+                            late_member_names=(result[0]
+                                               if first.done() and not isinstance(result, Exception)
+                                               else ()),
                         )
                         self._release_member_receiver((path, member), future)
                         if not first.done():

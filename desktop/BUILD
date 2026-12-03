@@ -19,7 +19,7 @@ genrule(
     cmd = "PATH=/usr/bin:/bin " +
           "\"$${STORAGE_NAUTILUS_CC:-/usr/bin/cc}\" -Wall -Wextra -Werror -O2 -o $@ " +
           "$(location mount_identity_test.c) " +
-          "-Wl,--wrap=syscall,--wrap=statx,--wrap=fstatfs,--wrap=getxattr " +
+          "-Wl,--wrap=syscall,--wrap=stat,--wrap=statx,--wrap=fstatfs,--wrap=getxattr " +
           "$$(pkg-config --cflags --libs gio-2.0 json-glib-1.0) -ldl",
     executable = True,
     local = True,

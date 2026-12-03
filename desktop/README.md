@@ -44,9 +44,10 @@ the monitored directory with cached path resolution before constructing
 the GIO monitor. When either check is inconclusive, GIO monitoring
 continues without Storage additions.
 The worker matches the socket's generation to a read-only virtual
-attribute of the current FUSE root and verifies the peer's mount
-namespace. A socket left running after a remount cannot establish
-interest for a different mounted instance.
+attribute of the current FUSE root and verifies the peer's mount and time
+namespaces. A socket left running after a remount cannot establish
+interest for a different mounted instance. The time namespace check
+keeps the attachment marker comparable with the server's publication times.
 
 A delivery gap, invalidated or superseding snapshot, socket failure, or
 mount identity change stops the affected subscription and logs a
@@ -59,3 +60,6 @@ of an already complete listing, and automatic reconciliation are
 follow-up work. The worker checks the mount identity before handing off an
 event, so a concurrent remount between that check and the GIO callback is
 outside the tracer's qualification.
+
+Run the synthetic native identity and clock probe with
+`nix develop --command bazel run //desktop:mount_identity_probe`.

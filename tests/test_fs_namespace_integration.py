@@ -249,6 +249,18 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertEqual(errno.EPERM, remove.exception.errno)
         self.assertEqual(generation, self.fs.getxattr("/", key))
 
+    def test_unsubscribable_directory_can_leave_other_rows_replayable(self):
+        journal = DesktopAdditions("/mount")
+        since = time.monotonic_ns() // 1000
+        journal.record("/known", 1, {"item"})
+        long_path = "/" + "/".join(["d" * 64] * 13)
+        journal.record(long_path, 2, {f"new-{index}" for index in range(129)})
+        result = journal.poll({
+            "mount_hex": b"/mount".hex(), "directory_hex": b"/known".hex(),
+            "since_us": since,
+        }, lambda path, revision, name: True)
+        self.assertEqual((result["status"], result["added"]), ("ok", [b"item".hex()]))
+
     def test_desktop_journal_explicitly_degrades_on_overflow(self):
         journal = DesktopAdditions("/mount")
         request = {"mount_hex": b"/mount".hex(), "directory_hex": b"/".hex()}
