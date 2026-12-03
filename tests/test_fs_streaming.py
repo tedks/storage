@@ -2882,7 +2882,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
     def test_bulk_wait_yield_interval_restarts_for_each_acquisition(self):
         manager = self.fs._streaming_manager
         session = SimpleNamespace(stop_requested=False, prefetch_complete=False, error=None,
-                                  backend=SimpleNamespace(name="backend"))
+                                  backend=self.backend)
         pool = manager._download_pool
         with pool.condition:
             saved, pool.contended = pool.contended, frozenset({"other"})
