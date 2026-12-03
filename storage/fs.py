@@ -3621,11 +3621,22 @@ class StorageFS(Operations):
             self.cache_manager.take_fill_errno()
             pending_refresh = self._refresh_pending.pop(resolved.canonical_path, None)
             refresh, witness = pending_refresh if pending_refresh is not None else (None, None)
+            def preserve_refresh_write_denial():
+                if refresh is not None and self.cache_manager.fill_write_denied(refresh):
+                    with self._member_checks_lock:
+                        try:
+                            self._persist_member_write_denial(cache_path, witness)
+                        except OSError:
+                            # The witness keeps its inode's denial if its
+                            # pathname cannot be used. Preserve the fill error.
+                            pass
+
             try:
                 installed = self._ensure_file_in_cache(
                     resolved, replace_identity=refresh,
                     require_whole=require_whole, reads_bytes=reads_bytes)
             except BulkCapacityCancelled:
+                preserve_refresh_write_denial()
                 # A cancelled transfer may already have observed a read
                 # denial. Preserve it if the older inode stayed named.
                 if refresh is not None and self.cache_manager.fill_read_denied():
@@ -3633,6 +3644,7 @@ class StorageFS(Operations):
                 raise
             except Exception as exc:
                 if refresh is None or not self.cache_manager.is_cached(resolved.requested_path):
+                    preserve_refresh_write_denial()
                     if isinstance(exc, OSError) and exc.errno:
                         raise
                     raise FuseOSError(_full_fill_errno(exc)) from exc
@@ -3652,6 +3664,7 @@ class StorageFS(Operations):
                 # otherwise the fill's own errno. A refresh leaves the last
                 # good copy named: a read-only opener keeps reading it, and
                 # it is marked stale for writers.
+                preserve_refresh_write_denial()
                 absent = self.cache_manager.fill_absent()
                 read_denied = self.cache_manager.fill_read_denied()
                 code = self.cache_manager.take_fill_errno() or errno.EIO
