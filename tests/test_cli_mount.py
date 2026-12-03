@@ -12,7 +12,7 @@ from click.testing import CliRunner
 
 from storage.backends.local import LocalBackend
 from storage.backends.base import is_interactive_request
-from storage.backends.ssh import SSHBackend, SSHTransportRegistry
+from storage.backends.ssh import SSHBackend, SSHProbeCleanupError, SSHTransportRegistry
 from storage.cli import main
 from storage.cli_mount import shared_filesystems
 
@@ -1001,6 +1001,63 @@ class TestSharedFilesystems(unittest.TestCase):
                                  (bad.probes, left.probes, right.probes))
                 self.assertTrue(all(client.closed for client in bad.clients + left.clients))
 
+    def test_openssh_replacement_waits_for_probe_cleanup(self):
+        for cleanup_fails in (False, True):
+            with self.subTest(cleanup_fails=cleanup_fails):
+                registry = SSHTransportRegistry()
+                backends = {
+                    name: SSHBackend(name, "h.example", f"/srv/{name}", "u",
+                                     transport_registry=registry, ssh_transport="openssh")
+                    for name in ("bad", "left", "right")
+                }
+                events = []
+
+                class FakeMaster:
+                    def __init__(self, *args, **kwargs):
+                        self.active = True
+
+                    def generation(self):
+                        events.append("open")
+                        return self
+
+                    def is_active(self):
+                        return self.active
+
+                    def open_command(self, command, *args):
+                        events.append(command)
+                        if command.endswith("/srv/bad"):
+                            self.active = False
+                            raise EOFError("probe transport lost")
+                        return 0, b"7\n"
+
+                    def close(self):
+                        if not self.active and cleanup_fails:
+                            events.append("cleanup failed")
+                            raise OSError("probe owner did not stop")
+                        events.append("closed")
+
+                def run_command(open_command, command, remaining, *, output_limit):
+                    return open_command(command, None, None, None)
+
+                with patch("storage.backends.openssh.OpenSSHMaster", FakeMaster), patch(
+                    "storage.backends.openssh_pool.run_mux_command", side_effect=run_command,
+                ):
+                    if cleanup_fails:
+                        with self.assertRaisesRegex(SSHProbeCleanupError, "Could not stop"):
+                            shared_filesystems(backends)
+                    else:
+                        self.assertEqual([["left", "right"]], shared_filesystems(backends))
+
+                expected = ["open", "stat -L -c %d -- /srv/bad"]
+                if cleanup_fails:
+                    expected.append("cleanup failed")
+                else:
+                    expected.extend([
+                        "closed", "open", "stat -L -c %d -- /srv/left",
+                        "stat -L -c %d -- /srv/right", "closed",
+                    ])
+                self.assertEqual(expected, events)
+
     def test_shared_failed_connect_skips_only_its_identity(self):
         registry = SSHTransportRegistry()
         bad = _fake("bad", "h.example", registry=registry, fail=True)
@@ -1090,6 +1147,7 @@ backends = [
                 opened = []
 
                 def open_client(backend):
+                    self.assertTrue(all(c.closed and c.transport.joined for c in clients))
                     member = SimpleNamespace(commands=[], probe_results={}, fs=(0, b"7\n"))
                     client = _FakeClient(member)
                     clients.append(client)

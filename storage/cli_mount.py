@@ -47,28 +47,31 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
                 if on_host[(backend.host, backend.port)] < 2 or scope in failed_connections:
                     continue
                 if backend.shares_transport():
-                    client = clients.get(scope)
-                    if client is not None and not backend.filesystem_probe_active(client):
-                        # A previous root lost the authenticated connection.
-                        # Try this root on a fresh one and let the stack
-                        # close both probe connections before daemonizing.
-                        client = None
-                    if client is None:
+                    cached = clients.get(scope)
+                    if cached is not None and not backend.filesystem_probe_active(cached[0]):
+                        del clients[scope]
+                        # Finish teardown before opening a replacement for this identity.
+                        cached[1].close()
+                        cached = None
+                    if cached is None:
+                        connection = probes.enter_context(ExitStack())
                         try:
-                            client = probes.enter_context(backend.filesystem_probe_connection())
+                            client = connection.enter_context(backend.filesystem_probe_connection())
                         except SSHProbeCleanupError:
                             raise
                         except Exception:
                             failed_connections.add(scope)
                             continue
-                        clients[scope] = client
+                        clients[scope] = (client, connection)
+                    else:
+                        client, connection = cached
                     try:
                         identity = backend.filesystem_identity(client)
                     except SSHProbeOpenTimeout as exc:
                         backend.logger.debug("member %s: filesystem probe failed: %s", name, exc)
                         # The reader can still report active after a silent peer.
-                        # ExitStack owns cleanup; only reuse needs to stop here.
                         del clients[scope]
+                        connection.close()
                         continue
                 else:
                     identity = backend.filesystem_identity()
