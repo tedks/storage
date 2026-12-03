@@ -1,7 +1,6 @@
 """Exercise actual Nautilus Reload keystrokes on a disposable Storage mount."""
 
 import argparse
-import ctypes
 import json
 import os
 import shutil
@@ -13,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from visible_rows import child, child_launches, start_case, until, verify_child_launches
+from visible_rows import XKeyboard, child, child_launches, start_case, until, verify_child_launches
 
 
 class RefreshControlProbe(socketserver.StreamRequestHandler):
@@ -34,51 +33,6 @@ class RefreshControlProbe(socketserver.StreamRequestHandler):
             upstream.sendall(request)
             with upstream.makefile("rb") as replies:
                 self.wfile.write(replies.readline(4096))
-
-
-class XKeyboard:
-    """Drive deliberate chords inside the test's private Xvfb server."""
-
-    def __init__(self):
-        self.x11 = ctypes.CDLL("libX11.so.6")
-        self.xtest = ctypes.CDLL("libXtst.so.6")
-        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        self.x11.XOpenDisplay.restype = ctypes.c_void_p
-        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        self.x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        self.x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-        self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-        self.display = self.x11.XOpenDisplay(None)
-        assert self.display, "private X display did not open"
-
-    def focus(self, title):
-        tree = subprocess.check_output(["/usr/bin/xwininfo", "-root", "-tree"], text=True)
-        target = next(int(line.strip().split()[0], 16) for line in tree.splitlines()
-                      if f'"{title}"' in line)
-        self.x11.XRaiseWindow(self.display, target)
-        self.x11.XSetInputFocus(self.display, target, 2, 0)
-        self.x11.XSync(self.display, 0)
-
-    def press(self, keys):
-        for symbol, down in keys:
-            code = self.x11.XKeysymToKeycode(self.display, symbol)
-            assert self.xtest.XTestFakeKeyEvent(self.display, code, down, 0)
-        self.x11.XSync(self.display, 0)
-        time.sleep(0.14)
-
-    def ctrl(self, key):
-        control = 0xFFE3
-        target = ord(key)
-        self.press(((control, 1), (target, 1), (target, 0), (control, 0)))
-
-    def f5(self):
-        f5 = 0xFFC2
-        self.press(((f5, 1), (f5, 0)))
-
-    def close(self):
-        self.x11.XCloseDisplay(self.display)
 
 
 def observe(root, library, nix_bash, caller_preload):
@@ -253,6 +207,10 @@ def observe(root, library, nix_bash, caller_preload):
             until(lambda: {"partial-row.txt", "retained-row.txt"} <= labels(frame),
                   "partial refresh did not display the healthy update and the retained row")
             if nix_bash:
+                # ShowItems selects in an existing view. Keep a single
+                # candidate for this location after testing the second tab.
+                keyboard.ctrl("w")
+                until(lambda: same_directory_tabs() == 1, "Ctrl+W did not close the duplicate tab")
                 verify_child_launches(Atspi, frame, row, callers, cases, caller_list)
         finally:
             keyboard.close()
