@@ -1877,7 +1877,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
             def __init__(self, name):
                 self.canonical_path = name
                 self.refcount = 0
-                self.backend = SimpleNamespace(name="member", background_range_capacity=lambda: None)
+                self.backend = SimpleNamespace(
+                    name="member", io_capacity_scope=lambda: "member",
+                    background_range_capacity=lambda: None,
+                )
 
         pool = _DownloadPool(1, lambda session: None, self.fs.logger)
         ranged = Fake("/retained")
@@ -1988,7 +1991,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 self.canonical_path = name
                 self.refcount = 0
                 self.backend = SimpleNamespace(
-                    name="member", background_range_capacity=lambda: checks.append(name))
+                    name="member", io_capacity_scope=lambda: "member",
+                    background_range_capacity=lambda: checks.append(name),
+                )
 
         pool = _DownloadPool(1, lambda session: None, self.fs.logger)
         with pool.condition:
