@@ -6314,8 +6314,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
     def test_prefix_refill_source_denial_survives_offline_reopen(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
 
-        manager = self.fs._streaming_manager
-        select = manager.select_stream_source
         member_stat = self.backend.stat
         for phase in ("selection", "range-retry", "whole-confirmation"):
             with self.subTest(phase=phase):
@@ -6331,7 +6329,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     attempts += 1
                     if phase == "selection" or attempts == 2:
                         raise PermissionError(errno.EPERM, "member refused selection")
-                    return select(canonical_path)
+                    return member_stat(canonical_path)
 
                 def confirm(canonical_path):
                     if phase == "whole-confirmation" and not cache_path.exists():
@@ -6340,8 +6338,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
                 try:
                     with patch.object(self.fs, "_streaming_reads", phase != "whole-confirmation"), \
-                            patch.object(manager, "select_stream_source", side_effect=probe), \
-                            patch.object(self.backend, "stat", side_effect=confirm), \
+                            patch.object(self.backend, "stat",
+                                         side_effect=confirm if phase == "whole-confirmation" else probe), \
                             self.assertRaises(FuseOSError) as denied:
                         self.fs.open(path, os.O_RDONLY)
                     self.assertEqual(denied.exception.errno, errno.EPERM)
@@ -6361,8 +6359,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         cache_path, resolved = self._prefix_and_resolved("saved-denial.bin")
         (self.backend_dir / cache_path.name).write_bytes(b"prefix and remainder")
-        manager = self.fs._streaming_manager
-        select = manager.select_stream_source
+        member_stat = self.backend.stat
         attempts = 0
 
         def refuse_retry(canonical_path):
@@ -6370,9 +6367,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
             attempts += 1
             if attempts == 2:
                 raise PermissionError(errno.EACCES, "member refused retry")
-            return select(canonical_path)
+            return member_stat(canonical_path)
 
-        with patch.object(manager, "select_stream_source", side_effect=refuse_retry), \
+        with patch.object(self.backend, "stat", side_effect=refuse_retry), \
                 patch.object(self.fs, "_put_back_prefix", return_value=False), \
                 self.assertRaises(FuseOSError) as denied:
             self.fs.open(resolved.requested_path, os.O_RDONLY)

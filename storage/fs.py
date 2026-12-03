@@ -26,6 +26,7 @@ import ctypes
 import resource
 import secrets
 import signal
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import fuse as fusepy
 from fuse import FUSE as _FusePyFUSE, FuseOSError, Operations
@@ -142,6 +143,13 @@ class StaleWitness:
     write_denied: bool = False
     mark_revision: int = 0
     discarded_marks: tuple[bytes, ...] = ()
+
+
+@dataclass
+class PrefixRefill:
+    source: str
+    witness: StaleWitness
+    read_denied: bool = False
 
 
 @dataclass(frozen=True)
@@ -403,6 +411,9 @@ class StorageFS(Operations):
         # (device, inode) is valid here only while the O_PATH fd is held.
         self._stale_witnesses: Dict[Tuple[int, int], StaleWitness] = {}
         self._member_checks_lock = threading.Lock()
+        self._member_read_denial: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
+            "member_read_denial", default=None,
+        )
         # Members whose failed revalidation has been logged; cleared by the
         # member's next successful stat, so an outage is logged once.
         # Deliberately unlocked: with fuse_threads a race costs at most a
@@ -1472,6 +1483,20 @@ class StorageFS(Operations):
                 self._recheck.setdefault(canonical_path, set()).add(pinned.name)
         return backend
 
+    @contextlib.contextmanager
+    def _observe_member_read_denials(self, observer: Callable[[str], None]):
+        """Report each candidate's denial during this request's source selection."""
+        token = self._member_read_denial.set(observer)
+        try:
+            yield
+        finally:
+            self._member_read_denial.reset(token)
+
+    def _report_member_read_denial(self, backend: Backend, error: OSError) -> None:
+        observer = self._member_read_denial.get()
+        if observer is not None and error.errno in (errno.EACCES, errno.EPERM):
+            observer(backend.name)
+
     def _select_stream_source(self, canonical_path: str) -> Optional[StreamSource]:
         """Find a streaming source with one stat per candidate, preserving why it failed.
 
@@ -1479,11 +1504,11 @@ class StorageFS(Operations):
         the only one asked while it is available, so a missing file there
         is None too: another member's copy is not adopted unchecked.
         """
-        def probe(backend):
+        def read_source(backend):
             if not backend.supports_range_reads():
                 # Its open takes the whole-file path, which needs no size;
                 # only whether this member has the file, as there.
-                if not backend.exists(canonical_path):
+                if not backend.exists_or_raise(canonical_path):
                     raise FileNotFoundError(errno.ENOENT, "not on member", canonical_path)
                 return StreamSource(backend, None, None)
             try:
@@ -1497,6 +1522,13 @@ class StorageFS(Operations):
             if size is None:
                 size = backend.get_size(canonical_path)
             return StreamSource(backend, member_stat, size)
+
+        def probe(backend):
+            try:
+                return read_source(backend)
+            except OSError as exc:
+                self._report_member_read_denial(backend, exc)
+                raise
 
         with self._member_checks_lock:
             pinned = self._refetch_pins.get(canonical_path)
@@ -1575,6 +1607,7 @@ class StorageFS(Operations):
             except (BulkCapacityCancelled, BulkCapacityTimeout):
                 raise
             except OSError as exc:
+                self._report_member_read_denial(candidate, exc)
                 if error is None:
                     error = exc
         if error is not None:
@@ -2632,16 +2665,17 @@ class StorageFS(Operations):
 
     def _reserve_prefix_refill(
         self, resolved: ResolvedPath, witnesses: contextlib.ExitStack,
-    ) -> Optional[StaleWitness]:
+    ) -> Optional[PrefixRefill]:
         cache_path = resolved.cache_path
         marker = self._unindexed_prefix_marker(resolved.canonical_path, cache_path)
         if marker is None:
             return None
         local = regular_file_stat(cache_path)
-        if local is None or streaming_prefix_source(marker, local) is None:
+        source = streaming_prefix_source(marker, local) if local is not None else None
+        if source is None:
             return None
         try:
-            return witnesses.enter_context(self._reserve_stale_witness(cache_path, local))
+            witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, local))
         except FuseOSError as exc:
             if (exc.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE)
                     and self._stale_inode_key(cache_path) == (local.st_dev, local.st_ino)
@@ -2649,11 +2683,13 @@ class StorageFS(Operations):
                 # Without room for a probe, the existing marker decides.
                 raise FuseOSError(errno.EACCES) from exc
             raise
+        return PrefixRefill(source, witness)
 
-    def _note_prefix_read_denial(self, path: Path, witness: Optional[StaleWitness]) -> None:
-        if witness is not None:
+    def _note_prefix_read_denial(self, path: Path, refill: Optional[PrefixRefill], source: str) -> None:
+        if refill is not None and refill.source == source:
+            refill.read_denied = True
             try:
-                self._mark_last_good_stale(path, witness, read_denied=True)
+                self._mark_last_good_stale(path, refill.witness, read_denied=True)
             except OSError as exc:
                 # Keep the refill's source errno. The witness still protects
                 # this inode if its original name no longer identifies it.
@@ -2748,15 +2784,15 @@ class StorageFS(Operations):
     def _fetch_canonical_file(
         self, resolved: ResolvedPath, backend: Backend, member_stat, confirmed: list, *,
         preserve_prefix: bool, replace_identity: Optional[tuple], reads_bytes: bool,
-        witnesses: contextlib.ExitStack, prefix_witness: Optional[StaleWitness],
+        witnesses: contextlib.ExitStack, prefix_refill: Optional[PrefixRefill],
     ) -> CacheFetch:
         """Use the ordinary confirmed copy, keeping a known-clean prefix through failure."""
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
         aside = None
         if (preserve_prefix and replace_identity is None
                 and self._is_unindexed_prefix(canonical_path, cache_path)):
-            if prefix_witness is None:
-                prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
+            if prefix_refill is None:
+                prefix_refill = self._reserve_prefix_refill(resolved, witnesses)
             self._record_streaming_stat("streaming_prefix_refetches", 1)
             aside = self._set_aside_unindexed_prefix(canonical_path, cache_path)
             if aside is None and self._is_unindexed_prefix(canonical_path, cache_path):
@@ -2781,7 +2817,7 @@ class StorageFS(Operations):
             return outcome
         finally:
             if not replaced and self.cache_manager.fill_read_denied():
-                self._note_prefix_read_denial(aside or cache_path, prefix_witness)
+                self._note_prefix_read_denial(aside or cache_path, prefix_refill, backend.name)
             if aside is not None:
                 self._restore_set_aside_prefix(
                     canonical_path, aside, cache_path, restore=not replaced, replace_failed_output=False,
@@ -2849,22 +2885,21 @@ class StorageFS(Operations):
             return False
 
         with contextlib.ExitStack() as witnesses:
-            prefix_witness = self._reserve_prefix_refill(resolved, witnesses) if require_whole else None
+            prefix_refill = self._reserve_prefix_refill(resolved, witnesses) if require_whole else None
             return self._fill_canonical_cache(
                 resolved, require_whole=require_whole, replace_identity=replace_identity,
-                reads_bytes=reads_bytes, witnesses=witnesses, prefix_witness=prefix_witness,
+                reads_bytes=reads_bytes, witnesses=witnesses, prefix_refill=prefix_refill,
             )
 
     def _fill_canonical_cache(
         self, resolved: ResolvedPath, *, require_whole: bool, replace_identity: Optional[tuple],
-        reads_bytes: bool, witnesses: contextlib.ExitStack, prefix_witness: Optional[StaleWitness],
+        reads_bytes: bool, witnesses: contextlib.ExitStack, prefix_refill: Optional[PrefixRefill],
     ) -> bool:
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
-        try:
+        with self._observe_member_read_denials(
+            lambda source: self._note_prefix_read_denial(cache_path, prefix_refill, source),
+        ):
             backend = self._select_backend_for_read(canonical_path)
-        except _MemberProbeDenied:
-            self._note_prefix_read_denial(cache_path, prefix_witness)
-            raise
 
         if backend:
             # The member's stat before the copy is the baseline for
@@ -2880,7 +2915,7 @@ class StorageFS(Operations):
                     raise
                 except OSError as exc:
                     if self.cache_manager.fill_read_denied():
-                        self._note_prefix_read_denial(cache_path, prefix_witness)
+                        self._note_prefix_read_denial(cache_path, prefix_refill, backend.name)
                     if exc.errno not in (errno.EIO, errno.ENOSYS, errno.ENOTSUP):
                         raise
                     member_stat = None
@@ -2894,7 +2929,7 @@ class StorageFS(Operations):
                 outcome = self._fetch_canonical_file(
                     resolved, backend, member_stat, confirmed, preserve_prefix=require_whole,
                     replace_identity=replace_identity, reads_bytes=reads_bytes,
-                    witnesses=witnesses, prefix_witness=prefix_witness,
+                    witnesses=witnesses, prefix_refill=prefix_refill,
                 )
                 if (outcome == CacheFetch.ALREADY_CACHED and replace_identity is None
                         and self._is_unindexed_prefix(canonical_path, cache_path)):
@@ -2903,7 +2938,7 @@ class StorageFS(Operations):
                     outcome = self._fetch_canonical_file(
                         resolved, backend, member_stat, confirmed, preserve_prefix=True,
                         replace_identity=replace_identity, reads_bytes=reads_bytes,
-                        witnesses=witnesses, prefix_witness=prefix_witness,
+                        witnesses=witnesses, prefix_refill=prefix_refill,
                     )
             except FuseOSError:
                 raise
@@ -3034,7 +3069,7 @@ class StorageFS(Operations):
 
     def _open_stream(
         self, resolved: ResolvedPath, *, check_late_prefix: bool, witnesses: contextlib.ExitStack,
-    ) -> tuple[PrefetchSession | StreamingOpen | None, Optional[Path], Optional[StaleWitness]]:
+    ) -> tuple[PrefetchSession | StreamingOpen | None, Optional[Path], Optional[PrefixRefill]]:
         """Attach to or start the file's streaming session; FuseOSError on failure.
 
         A promoted prefix can serve an offline open when its source has
@@ -3044,38 +3079,47 @@ class StorageFS(Operations):
         A None outcome means recompute installed the file.
         """
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
-        prefix_witness = None
+        prefix_refill = None
         if not check_late_prefix:
-            prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
+            prefix_refill = self._reserve_prefix_refill(resolved, witnesses)
+        late_prefix_offline = False
+        aside = None
 
         def prepare_prefix_probe() -> bool:
-            nonlocal prefix_witness
-            if prefix_witness is None:
+            nonlocal prefix_refill, late_prefix_offline
+            if prefix_refill is None:
                 if check_late_prefix and self._has_known_offline_prefix(canonical_path, cache_path):
+                    late_prefix_offline = True
                     return False
-                prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
-            return prefix_witness is not None
+                prefix_refill = self._reserve_prefix_refill(resolved, witnesses)
+            return prefix_refill is not None
 
-        aside = None
+        def start_stream(prepare=None):
+            with self._observe_member_read_denials(
+                lambda source: self._note_prefix_read_denial(aside or cache_path, prefix_refill, source),
+            ):
+                return self._create_or_attach_prefetch_session(
+                    resolved.requested_path, canonical_path, prepare_prefix_probe=prepare,
+                )
+
         try:
-            stream = self._create_or_attach_prefetch_session(
-                resolved.requested_path, canonical_path,
-                prepare_prefix_probe=prepare_prefix_probe,
-            )
+            stream = start_stream(prepare_prefix_probe)
+            if late_prefix_offline:
+                return StreamingOpen.PREFIX_CACHED, None, None
             if (isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
                     and (check_late_prefix or stream != StreamingOpen.RANGE_UNSUPPORTED)
                     and self._has_known_offline_prefix(canonical_path, cache_path)):
-                if check_late_prefix:
+                if check_late_prefix and not (prefix_refill is not None and prefix_refill.read_denied):
                     return StreamingOpen.PREFIX_CACHED, None, None
                 # This open already committed to a full refill. If the
                 # source became unavailable, keep its cached prefix and
                 # return the outage before switching to a new range session.
                 raise FuseOSError(errno.EHOSTUNREACH)
             if stream != StreamingOpen.PREFIX_CACHED:
-                return stream, None, prefix_witness
+                return stream, None, prefix_refill
             check_late_prefix = False  # A failed online refill returns its error after restore.
-            if prefix_witness is None:
-                prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
+            if prefix_refill is None:
+                prefix_refill = self._reserve_prefix_refill(resolved, witnesses)
             self._record_streaming_stat("streaming_prefix_refetches", 1)
             aside = self._set_aside_unindexed_prefix(canonical_path, cache_path)
             if aside is None and self._is_unindexed_prefix(canonical_path, cache_path):
@@ -3083,18 +3127,14 @@ class StorageFS(Operations):
             handed_off = False
             stream = None
             try:
-                stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
+                stream = start_stream()
                 if (aside is not None and stream not in (StreamingOpen.CACHED, StreamingOpen.RANGE_UNSUPPORTED)
                         and self._has_known_offline_prefix(canonical_path, aside)):
                     raise FuseOSError(errno.EHOSTUNREACH)
                 if stream == StreamingOpen.PREFIX_CACHED:
                     raise FuseOSError(errno.EAGAIN)
                 handed_off = isinstance(stream, PrefetchSession)
-                return stream, aside if handed_off else None, prefix_witness
-            except StreamSourceError as exc:
-                if aside is not None and exc.errno in (errno.EACCES, errno.EPERM):
-                    self._note_prefix_read_denial(aside, prefix_witness)
-                raise
+                return stream, aside if handed_off else None, prefix_refill
             finally:
                 if not handed_off:
                     try:
@@ -3107,9 +3147,8 @@ class StorageFS(Operations):
                         if isinstance(stream, PrefetchSession):
                             self._release_prefetch_session(stream)
         except StreamSourceError as exc:
-            if prefix_witness is not None and exc.errno in (errno.EACCES, errno.EPERM):
-                if aside is None:
-                    self._note_prefix_read_denial(cache_path, prefix_witness)
+            if (prefix_refill is not None
+                    and (prefix_refill.read_denied or exc.errno in (errno.EACCES, errno.EPERM))):
                 self._streaming_manager.report_open_error("source_probe", exc)
                 raise FuseOSError(exc.errno) from exc
             if check_late_prefix and self._has_known_offline_prefix(canonical_path, cache_path):
@@ -3599,9 +3638,9 @@ class StorageFS(Operations):
             raise FuseOSError(errno.EAGAIN)
 
         saved_prefix = None
-        prefix_witness = None
+        prefix_refill = None
         if self._streaming_reads and require_whole:
-            stream, saved_prefix, prefix_witness = self._open_stream(
+            stream, saved_prefix, prefix_refill = self._open_stream(
                 resolved, check_late_prefix=not cached_read, witnesses=witnesses,
             )
             if isinstance(stream, PrefetchSession):
@@ -3714,7 +3753,9 @@ class StorageFS(Operations):
             if prefetch_session is not None:
                 mode = getattr(prefetch_session.member_stat, "st_mode", None)
                 if os.geteuid() != 0 and type(mode) is int and not mode & stat.S_IRUSR:
-                    self._note_prefix_read_denial(saved_prefix or resolved.cache_path, prefix_witness)
+                    self._note_prefix_read_denial(
+                        saved_prefix or resolved.cache_path, prefix_refill, prefetch_session.backend.name,
+                    )
                     raise FuseOSError(errno.EACCES)
                 # The session's own inode, whatever its path names now. Not
                 # under _fd_lock: it waits for the session's io_lock, and a
@@ -3748,7 +3789,9 @@ class StorageFS(Operations):
                         local = os.fstat(real_fd)
                         if local.st_uid == os.geteuid() and imported_mode_denies(
                                 real_fd, local, stat.S_IRUSR):
-                            self._note_prefix_read_denial(saved_prefix or resolved.cache_path, prefix_witness)
+                            self._note_prefix_read_denial(
+                                saved_prefix or resolved.cache_path, prefix_refill, prefetch_session.backend.name,
+                            )
                             raise FuseOSError(errno.EACCES)
 
                     vfd = self._fd_counter
