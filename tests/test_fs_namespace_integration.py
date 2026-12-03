@@ -234,6 +234,35 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.assertCountEqual(self.fs.readdir("/cold", 0), [".", ".."])
         self.assertEqual((self.cache_dir / "dirty").read_bytes(), b"local bytes")
 
+    def test_a_newer_member_miss_displaces_an_older_stat_memo_while_its_peer_lists(self):
+        self.fs.namespace.progressive_listings = True
+        old = self.backend1_dir / "memo.txt"
+        old.write_bytes(b"old")
+        self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], 3)
+        old.unlink()
+        (self.backend2_dir / "memo.txt").write_bytes(b"healthy peer")
+        entered, release = threading.Event(), threading.Event()
+        first = self.backends["backend1"]
+        second = self.backends["backend2"]
+        original = second.listdir_attrs
+
+        def held_listing(path):
+            entered.set()
+            if not release.wait(4):
+                raise TimeoutError("test did not release the second listing")
+            return original(path)
+
+        with patch.object(second, "listdir_attrs", side_effect=held_listing):
+            try:
+                self.assertCountEqual(self.fs.readdir("/", 0), [".", ".."])
+                self.assertTrue(entered.wait(2))
+                with patch.object(first, "lstat", wraps=first.lstat) as stale_source:
+                    self.assertEqual(self.fs.getattr("/memo.txt")["st_size"], len(b"healthy peer"))
+                    stale_source.assert_not_called()
+            finally:
+                release.set()
+            self.assertTrue(self._wait_for(lambda: not self.fs.namespace._listings_in_flight))
+
     def test_readdir_falls_back_to_last_known_on_error(self):
         # Prime cache with successful listing
         (self.backend1_dir / "primed.txt").write_text("data")
