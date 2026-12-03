@@ -973,7 +973,8 @@ class CacheManager:
         count: bool = False,
     ):
         """Whether bytes_needed were freed (or, dry, could be); with count,
-        the bytes found instead, stopping once they reach bytes_needed."""
+        the bytes found instead, stopping once they reach bytes_needed.
+        A count that fell short and still needs a retry returns None."""
         if bytes_needed <= 0:
             return 0 if count else True
         with self._lock:
@@ -986,11 +987,13 @@ class CacheManager:
                 # measurement over instead of counting their blocks twice.
                 if dry_run:
                     freed = 0
-                more_freed, _ = self._evict_access_pass(
+                more_freed, deferred = self._evict_access_pass(
                     bytes_needed - freed, recomputable=recomputable, dry_run=dry_run,
                 )
                 freed += more_freed
-            return freed if count else freed >= bytes_needed
+            if count:
+                return None if deferred and freed < bytes_needed else freed
+            return freed >= bytes_needed
 
     def _evict_access_pass(
         self, bytes_needed: int, *, recomputable: Optional[bool], dry_run: bool,
@@ -1002,10 +1005,13 @@ class CacheManager:
         # after an upgrade finds every row ever evicted.
         absent: List[Tuple[str, Path]] = []
         try:
-            candidates = self.state_manager.iter_lru_candidates(recomputable=recomputable)
+            candidates = self.state_manager.iter_lru_candidates(
+                recomputable=recomputable, stop_on_reorder=dry_run,
+            )
             for candidate in candidates:
                 if candidate is None:
-                    # The index has a newer row that this walk never considered.
+                    # A row moved outside this walk, or continuing a dry
+                    # run could count a row that it already measured.
                     deferred = True
                     break
                 virtual_path, selected_access = candidate
@@ -1075,8 +1081,6 @@ class CacheManager:
             self._refused_for_allowance = True
             return False
         if not self._free_space(needed, must_cover=cover):
-            # Not a victim shortfall (that is remembered): the allowance.
-            self._refused_for_allowance = self._shortfall is None
             return False
         if needed_with_pending() <= 0:
             return True
@@ -1131,6 +1135,9 @@ class CacheManager:
         epoch = self._evictable_epoch
         changes = self.state_manager.content_change_count()
         freeable = self._freeable_bytes(needed)
+        if freeable is None:
+            self._shortfall = None
+            return False
         if freeable < needed:
             if changes == self.state_manager.content_change_count():
                 self._shortfall = (epoch, changes, time.monotonic(), freeable)
@@ -1139,7 +1146,8 @@ class CacheManager:
             return False
         self._shortfall = None
         if must_cover is not None and freeable < must_cover:
-            return False  # an allowance conflict: nothing evicted, nothing remembered
+            self._refused_for_allowance = True
+            return False
         return self._evict_by_access(needed, recomputable=None)
 
     def _known_shortfall(self, needed: int) -> bool:
@@ -1154,8 +1162,8 @@ class CacheManager:
             return False
         return needed > freeable
 
-    def _freeable_bytes(self, needed: int) -> int:
-        """Bytes a real eviction pass could free, counted up to `needed`."""
+    def _freeable_bytes(self, needed: int) -> Optional[int]:
+        """Bytes an eviction pass could free, or None after an incomplete retry."""
         return self._evict_by_access(needed, recomputable=None, dry_run=True, count=True)
 
     def _grants_unavailable(self, reason: str) -> bool:
@@ -1602,10 +1610,12 @@ class CacheManager:
                 if not stale:
                     if st.st_size == 0:
                         return 0
-                    if selected_access is not None and last_access > selected_access:
-                        return None
                     if st.st_nlink > 1 and not truncate:
                         return 0  # unlinking one alias cannot reclaim its blocks
+                    if st.st_blocks == 0:
+                        return 0
+                    if selected_access is not None and last_access > selected_access:
+                        return None
                     freed = self._path_data_bytes(cache_path, st)
                     if dry_run or freed == 0:
                         return freed

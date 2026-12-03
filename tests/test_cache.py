@@ -2210,25 +2210,80 @@ class TestEvictionSkipsStaleClean(unittest.TestCase):
             self.assertTrue(self.cache_manager.evict_lru_files(3))
         self.assertFalse(hot.exists())
 
-    def test_eviction_retry_prefers_an_ordinary_copy_over_recomputable(self):
-        hot = self._clean_cached("hot.txt", b"hot")
+    def _record_member_copy(self, path):
+        self.state_manager.add_file_location(FileLocation(path, "member", "c", 1.0, False))
+
+    def _fill_cache(self):
+        manager = self.cache_manager
+        manager.mark_cache_size_dirty()
+        manager.max_size_bytes = manager.get_total_cache_size()
+
+    def test_pressure_counts_a_recomputable_member_copy_in_access_order(self):
+        ordinary = self._clean_cached("ordinary.txt", b"ordinary", last_access=2.0)
         derived = self._clean_cached("derived.txt", b"derived", recomputable=True)
-        self.cache_manager.mark_cache_size_dirty()
-        self.cache_manager.max_size_bytes = self.cache_manager.get_total_cache_size()
+        self._record_member_copy("/ordinary.txt")
+        self._record_member_copy("/derived.txt")
+        self._fill_cache()
 
-        with self._touch_during_eviction("/hot.txt"):
-            self.assertTrue(self.cache_manager.ensure_space(3))
-
-        self.assertEqual(derived.read_bytes(), b"derived")
-        self.assertFalse(hot.exists())
+        self.assertTrue(self.cache_manager.ensure_space(self.cache_manager.block_size))
+        self.assertFalse(derived.exists())
+        self.assertEqual(ordinary.read_bytes(), b"ordinary")
 
     def test_eviction_retry_counts_bytes_already_reclaimed(self):
         hot = self._clean_cached("hot.txt", b"hot")
         cold = self._clean_cached("cold.txt", b"xx", last_access=2.0)
         with self._touch_during_eviction("/hot.txt"):
-            self.assertTrue(self.cache_manager.evict_lru_files(5))
+            self.assertTrue(self.cache_manager.evict_lru_files(2 * self.cache_manager.block_size))
         self.assertFalse(cold.exists())
         self.assertFalse(hot.exists())
+
+    def test_pressure_dry_run_does_not_count_a_rewound_candidate_twice(self):
+        cold = self._clean_cached("cold.txt", b"cold", last_access=100.0)
+        kept = self._clean_cached("kept.txt", b"kept", last_access=110.0)
+        self._record_member_copy("/cold.txt")
+        self._fill_cache()
+        manager = self.cache_manager
+
+        @contextmanager
+        def guard(path):
+            # The next page sees the clock step and rewinds past cold.
+            if path == "/cold.txt":
+                clock.return_value = 50.0
+            yield True
+
+        with patch("storage.state.time.time", return_value=200.0) as clock, \
+                patch.object(self.state_manager, "WRITE_BATCH_SIZE", 1), \
+                patch.object(manager, "path_guard", guard):
+            self.assertFalse(manager.ensure_space(2 * manager.block_size))
+        self.assertTrue(cold.exists())
+        self.assertTrue(kept.exists())
+
+    def test_pressure_does_not_memoize_a_recency_deferral(self):
+        hot = self._clean_cached("hot.txt", b"hot")
+        self._record_member_copy("/hot.txt")
+        self._fill_cache()
+        manager = self.cache_manager
+
+        with self._touch_during_eviction("/hot.txt", continually=True) as visits:
+            self.assertFalse(manager.ensure_space(manager.block_size))
+            self.assertIsNone(manager._shortfall)
+        self.assertEqual(visits, ["/hot.txt", "/hot.txt"])
+        self.assertTrue(manager.ensure_space(manager.block_size))
+        self.assertFalse(hot.exists())
+
+    def test_pressure_shortfall_is_invalidated_when_access_readmits_an_absent_row(self):
+        present = self._clean_cached("present.txt", b"present")
+        self._record_member_copy("/present.txt")
+        self.state_manager.mark_cache_absent(["/present.txt"])
+        self._fill_cache()
+        manager = self.cache_manager
+
+        self.assertFalse(manager.ensure_space(manager.block_size))
+        self.assertIsNotNone(manager._shortfall)
+        self.state_manager.update_access_time("/present.txt")
+        self.state_manager._flush_access_updates(force=True)
+        self.assertTrue(manager.ensure_space(manager.block_size))
+        self.assertFalse(present.exists())
 
     def test_eviction_retry_stops_under_continual_touches(self):
         hot = self._clean_cached("hot.txt", b"hot")
