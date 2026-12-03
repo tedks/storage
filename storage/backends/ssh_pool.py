@@ -1292,13 +1292,17 @@ class MemberConnection:
     # ------------------------------------------------------------------ #
     @contextmanager
     def exec_channel(self, timeout: float, *,
-                     root: Optional[RootAvailability] = None) -> Iterator[paramiko.Channel]:
+                     root: Optional[RootAvailability] = None,
+                     command_deadline: Optional[float] = None) -> Iterator[paramiko.Channel]:
         """Open a session channel for one command; it is closed afterwards.
 
-        A refused channel shrinks the pool and raises MemberUnavailable; the
-        member stays available.
+        On refusal, reclaim an idle SFTP slot for one retry on this transport.
+        An unrecovered refusal raises MemberUnavailable without marking the pool down.
         """
         deadline = self._deadline(is_interactive_request())
+        if command_deadline is None:
+            command_deadline = time.monotonic() + timeout
+        retry_deadline = min(deadline, command_deadline)
         with self._cond:
             while True:
                 transport, generation = self._transport_locked(deadline, root)
@@ -1313,19 +1317,37 @@ class MemberConnection:
         chan = None
         body_error: Optional[BaseException] = None
         try:
-            try:
-                chan = transport.open_session(timeout=self.connect_timeout)
-            except paramiko.ChannelException as exc:
-                with self._cond:
-                    self._shrink_locked(generation, "exec", pending=1)
-                    closables = self._trim_idle_locked()
-                self._close_all(closables)
-                raise MemberUnavailable(
-                    f"SSH member {self.name}: the server refused an exec channel") from exc
-            except Exception as exc:
-                if not transport.is_active() or is_channel_open_timeout(exc):
-                    body_error = exc
-                raise
+            open_timeout = self.connect_timeout
+            for attempt in range(2):
+                try:
+                    chan = transport.open_session(timeout=open_timeout)
+                    break
+                except paramiko.ChannelException as exc:
+                    refusal = MemberUnavailable(
+                        f"SSH member {self.name}: the server refused an exec channel")
+                    if attempt:
+                        raise refusal from exc
+                    with self._cond:
+                        self._shrink_locked(generation, "exec", pending=1)
+                        if (generation != self._generation or not transport.is_active()
+                                or not self._root_available_locked(root)
+                                or not self._idle or time.monotonic() >= retry_deadline):
+                            raise refusal from exc
+                        # The SFTP cap has a floor of one. Even a channel at
+                        # that floor can hold the server's only session slot.
+                        idle = self._idle.pop(0)
+                        self._sftp_open -= 1
+                    _close_quietly(idle.client)
+                    with self._cond:
+                        remaining = retry_deadline - time.monotonic()
+                        if (generation != self._generation or not transport.is_active()
+                                or not self._root_available_locked(root) or remaining <= 0):
+                            raise refusal from exc
+                        open_timeout = min(self.connect_timeout, remaining)
+                except Exception as exc:
+                    if not transport.is_active() or is_channel_open_timeout(exc):
+                        body_error = exc
+                    raise
             with self._cond:
                 self._check_root_locked(root)
             chan.settimeout(timeout)
@@ -1366,7 +1388,7 @@ class MemberConnection:
                 raise socket.timeout(f"command did not finish within {timeout}s")
             return left
 
-        with self.exec_channel(timeout, root=root) as chan:
+        with self.exec_channel(timeout, root=root, command_deadline=end) as chan:
             return run_channel_command(chan, command, remaining)
 
     # ------------------------------------------------------------------ #

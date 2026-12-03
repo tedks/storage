@@ -1445,11 +1445,55 @@ class TestMemberConnectionPool(unittest.TestCase):
         server = _FakeServer(max_sessions=1)
         pool = _pool(server)
         with pool.sftp(1.0):
-            with self.assertRaises(ConnectionError):
+            active_sftp, = server.transport.open_channels
+            with self.assertRaisesRegex(MemberUnavailable, "server refused an exec channel"):
                 pool.run_command("true", 1.0)
+            self.assertFalse(active_sftp.closed)
+            self.assertEqual(server.transport.refusals, 1)
         self.assertTrue(pool.available())
         self.assertEqual(pool.snapshot()["exec_open"], 0)
         pool.close()
+
+    def test_exec_channel_retry_preserves_a_second_refusal(self):
+        server = _FakeServer(max_sessions=1)
+        pool = _pool(server)
+        self.addCleanup(pool.close)
+        with pool.sftp(1.0):
+            pass
+        transport = server.transport
+        transport.max_sessions = 0
+
+        with self.assertRaisesRegex(MemberUnavailable, "server refused an exec channel"):
+            pool.run_command("true", 1.0)
+
+        self.assertEqual(transport.refusals, 2)
+        self.assertTrue(pool.available())
+        self.assertEqual(server.connect_calls, 1)
+        self.assertEqual(pool.snapshot()["sftp_open"], 0)
+        self.assertEqual(pool.snapshot()["exec_open"], 0)
+
+    def test_exec_channel_does_not_retry_after_the_deadline_during_idle_close(self):
+        server = _FakeServer(max_sessions=1)
+        pool = _pool(server)
+        self.addCleanup(pool.close)
+        with pool.sftp(1.0) as idle:
+            pass
+        clock = [10.0]
+        close = idle.close
+
+        def close_at_deadline():
+            close()
+            clock[0] += 1
+
+        with patch.object(idle, "close", side_effect=close_at_deadline), \
+                patch.object(ssh_pool.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(MemberUnavailable, "server refused an exec channel"):
+                pool.run_command("true", 1.0)
+
+        self.assertEqual(server.transport.refusals, 1)
+        self.assertEqual(server.transport.sessions_opened, 1)
+        self.assertEqual(server.transport.open_channels, [])
+        self.assertEqual(pool.snapshot()["exec_open"], 0)
 
     def test_stalled_subsystem_start_probes_and_keeps_the_transport(self):
         server = _FakeServer()
@@ -1713,6 +1757,42 @@ class _BackendTestCase(unittest.TestCase):
 
 
 class TestSharedSSHTransport(_BackendTestCase):
+    def test_checksum_reclaims_idle_sftp_from_a_sibling_root(self):
+        self.server.max_sessions = 1
+        digest = "0" * 32
+        self.server.exec_handler = lambda _command: (0, digest.encode())
+        registry = SSHTransportRegistry()
+        warmer = self._new_backend(transport_registry=registry)
+        hasher = SSHBackend("sibling", warmer.host, "/sibling", warmer.username,
+                            key_filename=warmer.key_filename,
+                            connect_timeout=warmer.connect_timeout,
+                            transport_registry=registry)
+        self.addCleanup(hasher.close)
+        pool = warmer._pool
+        self.assertIs(hasher._pool, pool)
+
+        warmer.stat("/movie.bin")
+        transport = self.server.transport
+        idle_sftp, = transport.open_channels
+        before = pool.snapshot()
+        self.assertEqual(before["idle"], 1)
+
+        self.assertEqual(hasher.get_fast_checksum("/movie.bin", allow_download=False), digest)
+
+        self.assertTrue(idle_sftp.closed)
+        self.assertEqual(transport.refusals, 1)
+        self.assertEqual(transport.max_open_seen, 1)
+        self.assertEqual(transport.commands, ["xxh128sum /sibling/movie.bin 2>/dev/null"])
+        self.assertEqual(transport.open_channels, [])
+        after = pool.snapshot()
+        self.assertEqual(after["generation"], before["generation"])
+        self.assertEqual(after["connects"], 1)
+        for key in ("sftp_open", "idle", "bulk_leased", "exec_open"):
+            self.assertEqual(after[key], 0, key)
+        warmer.stat("/movie.bin")
+        self.assertIs(self.server.transport, transport)
+        self.assertEqual(pool.snapshot()["idle"], 1)
+
     def test_waiting_root_keeps_its_bulk_turn_ahead_of_a_new_arrival(self):
         registry = SSHTransportRegistry()
         newcomer = self._new_backend(transport_registry=registry)
