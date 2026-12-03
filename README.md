@@ -307,7 +307,9 @@ holds it. Write opens and truncation return `EROFS` until a read-only
 open refills the file. Storage preserves prefixes whose marker predates
 write protection or whose recorded stat has changed. They remain
 readable while all members report unavailable. With an available member,
-opening one returns `EIO` and leaves the local bytes in place.
+opening one returns `EIO` and leaves the local bytes in place. If a prefix
+marker cannot be read because of an I/O or permission error, a write
+open or truncate fails without changing the bytes.
 A missing or failing source goes through the usual recompute and open
 error handling. Recomputing a file moves such a prefix
 aside while the command runs and puts it back if the command produces no

@@ -5071,6 +5071,58 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.release(path, writable)
         self.assertEqual(self._read_whole(path, len(payload)), b"edited" + payload[6:])
 
+    def test_unreadable_prefix_marker_fences_mutation(self):
+        cache_path, resolved = self._prefix_and_resolved("unreadable-marker.bin")
+        path = resolved.requested_path
+        (self.backend_dir / "unreadable-marker.bin").write_bytes(b"prefix and remainder")
+        getxattr = os.getxattr
+        operations = (
+            lambda: self.fs.open(path, os.O_RDONLY),
+            lambda: self.fs.open(path, os.O_RDWR),
+            lambda: self.fs.open(path, os.O_RDONLY | os.O_TRUNC),
+            lambda: self.fs.truncate(path, 0),
+            lambda: self.fs.create(path, 0o644),
+        )
+        for error in (errno.EIO, errno.EACCES):
+            def unreadable(target, name, **kwargs):
+                if target == cache_path and name == PREFIX_XATTR:
+                    raise OSError(error, os.strerror(error))
+                return getxattr(target, name, **kwargs)
+
+            for operation in operations:
+                with self.subTest(error=error, operation=operation), \
+                        patch("storage.fs.os.getxattr", side_effect=unreadable), \
+                        self.assertRaises(FuseOSError) as refused:
+                    operation()
+                self.assertEqual(refused.exception.errno, error)
+                self._assert_prefix_restored(cache_path)
+
+        self.backend.set_available(False)
+        try:
+            self.assertEqual(self._read_whole(path, 64), b"prefix")
+        finally:
+            self.backend.set_available(True)
+
+    def test_absent_or_unsupported_prefix_xattrs_allow_mutation(self):
+        getxattr = os.getxattr
+        for error in (errno.ENODATA, errno.ENOTSUP):
+            path = f"/unmarked-{error}.bin"
+            cache_path = self.cache_dir / path.lstrip("/")
+
+            def absent(target, name, **kwargs):
+                if target == cache_path and name == PREFIX_XATTR:
+                    raise OSError(error, os.strerror(error))
+                return getxattr(target, name, **kwargs)
+
+            with self.subTest(error=error), patch("storage.fs.os.getxattr", side_effect=absent):
+                fd = self.fs.create(path, 0o644)
+                try:
+                    self.assertEqual(self.fs.write(path, b"new file", 0, fd), 8)
+                finally:
+                    self.fs.release(path, fd)
+                self.fs.truncate(path, 3)
+                self.assertEqual(cache_path.read_bytes(), b"new")
+
     def test_failed_whole_file_refetch_preserves_prefix_after_member_selection(self):
         for streaming in (True, False):
             with self.subTest(streaming=streaming):

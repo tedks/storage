@@ -2043,8 +2043,11 @@ class StorageFS(Operations):
         # The usual cached open only needs the local marker check.
         try:
             marker = os.getxattr(cache_path, PREFIX_XATTR, follow_symlinks=False)
-        except OSError:
-            return None
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                return None
+            # An unreadable marker cannot clear the mutation or refill fence.
+            raise FuseOSError(exc.errno or errno.EIO) from exc
         return marker if self.state_manager.get_file_metadata(canonical_path) is None else None
 
     def _is_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
