@@ -1060,11 +1060,10 @@ class NamespaceService:
         missing = set()
         with self.listing_lock:
             listing = self.entry_attrs.get(resolved.parent_dir)
-            if (
-                listing and self._answers_missing(listing.started_at, now)
-                and name not in listing.unknown_names
-            ):
+            if listing and name not in listing.unknown_names:
                 for member, attrs in listing.by_member.items():
+                    if not self._answers_missing(listing.member_started_at[member], now):
+                        continue
                     if name in attrs:
                         present[member] = attrs[name].get("st_mode")
                     else:
@@ -1164,8 +1163,11 @@ class NamespaceService:
         # together; a snapshot is served only with its attributes, so the
         # `ls -l` that follows a readdir never probes per entry.
         if state != "expired":
-            incomplete = self.progressive_listings and len(listing[1]) < len(self.backends)
-            retry_due = incomplete and now - snapshot[0] >= self.refresh_member_timeout
+            retry_due = (
+                progressive and now - snapshot[0] >= self.refresh_member_timeout
+                and any(name not in listing.by_member and backend.is_available()
+                        for name, backend in self.backends.items())
+            )
             if state == "stale" or retry_due:
                 self._schedule_refresh(path)
             return self._served_snapshot(path, snapshot)

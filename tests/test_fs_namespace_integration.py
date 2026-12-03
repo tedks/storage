@@ -213,6 +213,38 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.assertIn("healthy", self.fs.readdir("/", 0))
             self.assertTrue(self._wait_for(lambda: not self.fs.namespace._listings_in_flight))
 
+    def test_progressive_retries_fresh_partial_listing_only_after_peer_is_reachable(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.refresh_member_timeout = 0
+        peer = self.backends["backend2"]
+        (self.backend1_dir / "healthy").touch()
+
+        with patch.object(peer, "listdir_attrs", side_effect=ConnectionError):
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+        peer.set_available(False)
+        with patch.object(namespace, "_schedule_refresh") as refresh:
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            refresh.assert_not_called()
+            peer.set_available(True)
+            self.assertIn("healthy", self.fs.readdir("/", 0))
+            refresh.assert_called_once_with("/")
+
+    def test_progressive_new_publication_does_not_renew_an_old_member_miss(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.negative_window = 10
+        self.fs.readdir("/", 0)
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
+        with namespace.listing_lock:
+            listing = namespace.entry_attrs["/"]
+            listing.member_started_at["backend1"] -= 11
+        resolved = namespace.resolve_path("/unknown.txt")
+        self.assertEqual(namespace.read_source_hints(resolved), ({}, {"backend2"}))
+
     def test_progressive_preserves_size_split_while_holder_is_pending_or_failed(self):
         namespace = self.fs.namespace
         (self.backend1_dir / "split").write_bytes(b"first")
