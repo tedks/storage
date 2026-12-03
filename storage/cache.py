@@ -243,6 +243,7 @@ class CacheManager:
         self._whole_file_temps: dict[Path, int] = {}
         self._streaming_fds: dict[int, _PartialCharge] = {}
         self._cached_streaming_descriptors: dict[int, _PartialCharge] = {}
+        self._scanned_untracked_partials: Set[Tuple[int, int]] = set()
         # Serialize opening an ordinary handle with settling its session's
         # charge. Allocation itself does not wait for this lock.
         self.descriptor_accounting_lock = threading.Lock()
@@ -422,6 +423,7 @@ class CacheManager:
         that overlaps writes does not make each of them rescan again."""
         total = sum(charge.bytes for charge in self._streaming_fds.values())
         seen = self._held_identities()
+        scanned_untracked_partials: Set[Tuple[int, int]] = set()
         keyed = {}
         for record in self._in_flight.values():
             record.scan_base = None
@@ -442,12 +444,17 @@ class CacheManager:
                     seen.add(identity)
                 record = keyed.get(identity)
                 if record is None:
-                    total += self._path_data_bytes(path, st)
-                    continue
-                measured, exact = self._path_measure(path, st)
+                    measured = self._path_data_bytes(path, st)
+                else:
+                    measured, exact = self._path_measure(path, st)
+                    if exact and st.st_nlink == 1:
+                        record.scan_base = measured
                 total += measured
-                if exact and st.st_nlink == 1:
-                    record.scan_base = measured
+                # A conservative extent fallback can count attribute
+                # sectors on a sparse partial before its first grant.
+                if measured and name.endswith(PARTIAL_SUFFIX):
+                    scanned_untracked_partials.add(identity)
+        self._scanned_untracked_partials = scanned_untracked_partials
         return total
 
     def _ensure_size_current_locked(self):
@@ -627,7 +634,8 @@ class CacheManager:
     def replace_streaming_orphan(self, staging_path: Path, partial_path: Path):
         """Replace an orphan with a sparse staging file and invalidate its tree charge.
 
-        The caller guards the partial name. Grants hold the cache lock so
+        The caller holds the streaming registry lock before the cache lock.
+        Grants hold the cache lock so
         they see either the old inode's charge or the need to reconcile it.
         A descriptor that still holds the old inode keeps its charge.
         """
@@ -1351,8 +1359,11 @@ class CacheManager:
                 if charge.bytes > st.st_blocks * 512:
                     return self._grants_unavailable("the filesystem reports sparse holes as data")
                 # The tree scan counted this inode at its path; from here it
-                # is counted through the descriptor, at the same bytes.
+                # is counted through the descriptor. A prior conservative
+                # count of an untracked partial may include other sectors.
                 self._streaming_fds[fd] = charge
+                if charge.identity in self._scanned_untracked_partials:
+                    self._size_dirty = True
             if charge.direct:
                 return False
             self._ensure_size_current_locked()
@@ -1426,6 +1437,10 @@ class CacheManager:
             charge = self._streaming_fds.pop(fd, None)
             try:
                 if charge is None:
+                    if self._scanned_untracked_partials:
+                        st = os.fstat(fd)
+                        if not st.st_nlink and (st.st_dev, st.st_ino) in self._scanned_untracked_partials:
+                            self._size_dirty = True
                     return
                 successor = next((other for other, held in self._cached_streaming_descriptors.items()
                                   if held is charge), None)

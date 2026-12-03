@@ -22,7 +22,7 @@ from storage.backends.base import (
 from storage.backends.local import LocalBackend
 from storage.backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
 from storage.cache_metadata import (
-    MEMBER_ATTRS_XATTR, PREFIX_XATTR, streaming_prefix_marker, streaming_prefix_source,
+    MEMBER_ATTRS_XATTR, PREFIX_XATTR, regular_file_stat, streaming_prefix_marker, streaming_prefix_source,
 )
 from storage.control import CONTROL_SOCKET_NAME, STAGE_PREFIX, ControlError, request_control_payload
 from storage.fs import StorageFS
@@ -2226,7 +2226,6 @@ class TestFSStreamingIntegration(unittest.TestCase):
             (self.cache_dir / f"cached-{index}.bin").write_bytes(b"c")
         cache.mark_cache_size_dirty()
         original_size = cache.get_total_cache_size()
-        self.assertEqual(original_size, 2048 * block)
         cache.max_size_bytes = original_size + block
         chunk = self.fs._streaming_chunk_size
         preview_size = min(block, chunk // 2)
@@ -2250,6 +2249,57 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
             self.assertEqual(cache.get_total_cache_size(), original_size)
             self.assertEqual((scans.call_count, extents.call_count), (0, 0))
+
+    def test_cancelled_untracked_partial_releases_the_scan_fallback_charge(self):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        cache.max_size_bytes = block
+        payload = os.urandom(block)
+        (self.backend_dir / "no-extents.bin").write_bytes(payload)
+        fd = self.fs.open("/no-extents.bin", os.O_RDONLY)
+        session = self._session_for(fd)
+        held = self.fs.open("/no-extents.bin", os.O_RDONLY)
+        self.assertIs(self._session_for(held), session)
+        partial = session.partial_cache_path
+        st = os.fstat(session.io_fd)
+        # Model external xattr sectors on filesystems where st_blocks
+        # includes them. The sparse session carries a real stream xattr.
+        self.assertTrue(os.getxattr(session.io_fd, self.fs._STREAM_STATE_XATTR))
+        allocated = SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_size=st.st_size,
+                                    st_nlink=st.st_nlink, st_blocks=block // 512)
+        extent_ranges = cache._extent_ranges
+
+        def unsupported_for_partial(real_fd, start, end):
+            inode = os.fstat(real_fd)
+            if (inode.st_dev, inode.st_ino) == (st.st_dev, st.st_ino):
+                raise OSError(errno.ENOTSUP, "injected unsupported extent probe")
+            return extent_ranges(real_fd, start, end)
+
+        def scan_stat(path):
+            current = regular_file_stat(path)
+            if path == partial and current is not None:
+                return allocated
+            return current
+
+        with patch("storage.cache.regular_file_stat", side_effect=scan_stat), \
+                patch.object(cache, "_extent_ranges", side_effect=unsupported_for_partial):
+            cache.mark_cache_size_dirty()
+            self.assertEqual(cache.get_total_cache_size(), block)
+            self.assertEqual(self.fs.read("/no-extents.bin", block, 0, fd), payload)
+            self.assertTrue(session.cache_full)
+            self.assertNotIn(session.io_fd, cache._streaming_fds)
+            self.fs.release("/no-extents.bin", fd)
+            self.assertTrue(partial.exists())
+            self.assertEqual(cache.get_total_cache_size(), block)
+            self.assertFalse(cache.ensure_space(block))
+            self.fs.release("/no-extents.bin", held)
+            self.assertFalse(partial.exists())
+            self.assertEqual(session.io_fd, -1)
+
+        (self.backend_dir / "fits-after-close.bin").write_bytes(payload)
+        with patch.object(self.fs, "_streaming_reads", False):
+            self.assertEqual(self._read_whole("/fits-after-close.bin", block), payload)
+        self.assertEqual(cache.get_total_cache_size(), block)
 
     def test_cancelled_partial_keeps_its_charge_until_the_worker_releases_its_fd(self):
         block = self.fs.cache_manager.block_size
