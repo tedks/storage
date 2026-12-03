@@ -2595,26 +2595,30 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(0o644, os.stat(cache_path).st_mode & 0o777)
         self.assertIsNotNone(self.fs.state_manager.get_file_metadata('/plain-ro.bin'))
 
-    def test_unindexed_prefix_is_dropped_only_when_unopened_and_unindexed(self):
+    def test_unindexed_prefix_is_set_aside_only_when_unopened_and_unindexed(self):
         cache_path = self.cache_dir / "p.bin"
         cache_path.write_bytes(b"prefix")
         self._mark_clean_prefix(cache_path)
         with patch.object(self.backend, "is_available", return_value=False):
             vfd = self.fs.open('/p.bin', os.O_RDONLY)
         try:
-            self.assertFalse(self.fs._drop_unindexed_prefix('/p.bin', cache_path))
+            self.assertIsNone(self.fs._set_aside_unindexed_prefix('/p.bin', cache_path))
             self.assertTrue(cache_path.exists())
         finally:
             self.fs.release('/p.bin', vfd)
-        self.assertTrue(self.fs._drop_unindexed_prefix('/p.bin', cache_path))
+        aside = self.fs._set_aside_unindexed_prefix('/p.bin', cache_path)
+        self.assertIsNotNone(aside)
         self.assertFalse(cache_path.exists())
+        self.assertEqual(aside.read_bytes(), b"prefix")
+        self.fs._restore_set_aside_prefix('/p.bin', aside, cache_path, restore=True)
+        self._assert_prefix_restored(cache_path)
 
         # An indexed file is never a droppable prefix, marker or not.
         fh = self.fs.create('/q.bin', 0o644)
         self.fs.release('/q.bin', fh)
         q_path = self.cache_dir / "q.bin"
         self._mark_clean_prefix(q_path)
-        self.assertFalse(self.fs._drop_unindexed_prefix('/q.bin', q_path))
+        self.assertIsNone(self.fs._set_aside_unindexed_prefix('/q.bin', q_path))
         self.assertTrue(q_path.exists())
 
     def test_streaming_session_is_shared_across_readers(self):
@@ -4658,6 +4662,23 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.assertFalse(self.fs._try_recompute(resolved))
         self._assert_prefix_restored(cache_path)
 
+    def test_recompute_cannot_adopt_a_prefix_promoted_to_its_output_path(self):
+        cache_path, resolved = self._prefix_and_resolved("raced-recompute.bin")
+        engine = self.fs.recompute_engine
+
+        def concurrent_prefix(requested_path, output_path, timeout):
+            output_path.write_bytes(b"new prefix")
+            self._mark_clean_prefix(output_path)
+            return SimpleNamespace(success=True)
+
+        with patch.object(engine, "can_recompute", return_value=True), \
+                patch.object(engine, "recompute_file", side_effect=concurrent_prefix):
+            self.assertFalse(self.fs._try_recompute(resolved))
+        self.assertEqual(cache_path.read_bytes(), b"new prefix")
+        saved = list(self.cache_dir.glob(".storage-prefix-*"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), b"prefix")
+
     def test_prefix_restore_without_hard_links_uses_rename_noreplace(self):
         from types import SimpleNamespace
         cache_path, resolved = self._prefix_and_resolved("nolinks.bin")
@@ -5057,6 +5078,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
             lambda: self.fs.open(path, os.O_RDONLY | os.O_TRUNC),
             lambda: self.fs.truncate(path, 0),
             lambda: self.fs.create(path, 0o644),
+            lambda: self.fs.utimens(path, (1, 1)),
+            lambda: self.fs.chmod(path, 0o600),
+            lambda: self.fs.chown(path, -1, -1),
         ):
             with self.assertRaises(FuseOSError) as refused:
                 operation()
@@ -5070,6 +5094,59 @@ class TestFSStreamingIntegration(unittest.TestCase):
         finally:
             self.fs.release(path, writable)
         self.assertEqual(self._read_whole(path, len(payload)), b"edited" + payload[6:])
+
+    def test_watcher_keeps_a_legacy_prefix_after_the_last_writer_releases(self):
+        path = "/legacy-watch.bin"
+        cache_path = self.cache_dir / "legacy-watch.bin"
+        cache_path.write_bytes(b"prefix")
+        fd = self.fs.open(path, os.O_RDWR)
+        try:
+            # Reproduce a writer admitted before the prefix fence existed.
+            os.setxattr(cache_path, PREFIX_XATTR, b"1")
+            self.assertEqual(self.fs.write(path, b"edited", 0, fd), 6)
+        finally:
+            self.fs.release(path, fd)
+        self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
+        (self.backend_dir / "legacy-watch.bin").write_bytes(b"prefix and remainder")
+        self.fs._on_remote_change(path)
+        self.assertEqual(cache_path.read_bytes(), b"edited")
+        with self.assertRaises(FuseOSError) as refused:
+            self.fs.open(path, os.O_RDONLY)
+        self.assertEqual(refused.exception.errno, errno.EIO)
+
+    def test_watcher_preserves_known_clean_prefix_until_online_refill(self):
+        cache_path, resolved = self._prefix_and_resolved("clean-watch.bin")
+        path = resolved.requested_path
+        payload = b"prefix and remainder"
+        (self.backend_dir / "clean-watch.bin").write_bytes(payload)
+        self.backend.set_available(False)
+        try:
+            self.fs._on_remote_change(path)
+            self._assert_prefix_restored(cache_path)
+            self.assertEqual(self._read_whole(path, 64), b"prefix")
+        finally:
+            self.backend.set_available(True)
+        self.assertEqual(self._read_whole(path, 64), payload)
+
+    def test_create_does_not_touch_a_prefix_promoted_during_preparation(self):
+        path = "/promoted-during-create.bin"
+        cache_path = self.cache_dir / "promoted-during-create.bin"
+        payload = b"prefix and remainder"
+        (self.backend_dir / "promoted-during-create.bin").write_bytes(payload)
+        prepare = self.fs.cache_manager.create_cached_file
+
+        def promote_before_preparing(virtual_path):
+            cache_path.write_bytes(b"prefix")
+            os.utime(cache_path, (1, 1))
+            self._mark_clean_prefix(cache_path)
+            return prepare(virtual_path)
+
+        with patch.object(self.fs.cache_manager, "create_cached_file", side_effect=promote_before_preparing), \
+                self.assertRaises(FuseOSError) as refused:
+            self.fs.create(path, 0o644)
+        self.assertEqual(refused.exception.errno, errno.EROFS)
+        self.assertEqual(cache_path.stat().st_mtime, 1)
+        self.assertEqual(self._read_whole(path, 64), payload)
 
     def test_unreadable_prefix_marker_fences_mutation(self):
         cache_path, resolved = self._prefix_and_resolved("unreadable-marker.bin")
@@ -5144,6 +5221,63 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     self.assertEqual(self._read_whole(resolved.requested_path, 64), b"prefix")
                 finally:
                     self.backend.set_available(True)
+
+    def test_ranged_refetch_restores_prefix_when_retry_and_recompute_fail(self):
+        cache_path, resolved = self._prefix_and_resolved("ranged-outage.bin")
+        path = resolved.requested_path
+        (self.backend_dir / "ranged-outage.bin").write_bytes(b"prefix and remainder")
+        manager = self.fs._streaming_manager
+        select_source = manager.select_stream_source
+        attempts = []
+
+        def disconnect_on_retry(canonical_path):
+            attempts.append(canonical_path)
+            if len(attempts) == 1:
+                return select_source(canonical_path)
+            self.backend.set_available(False)
+            raise OSError(errno.EHOSTUNREACH, "member went offline after selection")
+
+        def failed_recompute(requested_path, output_path, timeout):
+            output_path.write_bytes(b"failed output")
+            return SimpleNamespace(success=False)
+
+        try:
+            with patch.object(manager, "select_stream_source", side_effect=disconnect_on_retry) as select, \
+                    patch.object(self.fs.recompute_engine, "can_recompute", return_value=True), \
+                    patch.object(self.fs.recompute_engine, "recompute_file", side_effect=failed_recompute) as recompute, \
+                    self.assertRaises(FuseOSError) as refused:
+                self.fs.open(path, os.O_RDONLY)
+            self.assertEqual(refused.exception.errno, errno.EHOSTUNREACH)
+            self.assertEqual(select.call_count, 2)
+            recompute.assert_called_once()
+            self._assert_prefix_restored(cache_path)
+            self.assertEqual(self._read_whole(path, 64), b"prefix")
+        finally:
+            self.backend.set_available(True)
+
+    def test_late_prefix_from_offline_source_survives_ranged_open(self):
+        name = "late-offline-prefix.bin"
+        path = "/" + name
+        other_dir = self.temp_dir / "late-prefix-member"
+        other_dir.mkdir()
+        (other_dir / name).write_bytes(b"prefix and remainder")
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        manager = self.fs._streaming_manager
+        select_source = manager.select_stream_source
+
+        def promote_after_selection(canonical_path):
+            source = select_source(canonical_path)
+            self._prefix_and_resolved(name)
+            return source
+
+        self.backend.set_available(False)
+        try:
+            with patch.object(manager, "select_stream_source", side_effect=promote_after_selection) as select:
+                self.assertEqual(self._read_whole(path, 64), b"prefix")
+            select.assert_called_once()
+        finally:
+            self.backend.set_available(True)
 
     def test_prefix_source_offline_with_other_member_online(self):
         cache_path, resolved = self._prefix_and_resolved("one-source.bin")

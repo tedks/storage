@@ -907,7 +907,12 @@ class CacheManager:
             cache_path = self.get_cache_path(virtual_path)
             existing_size = cache_path.stat().st_size if cache_path.exists() else 0
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.touch()
+            try:
+                cache_path.touch(exist_ok=False)
+            except FileExistsError:
+                # A stream may have promoted a prefix just now. Leave its
+                # stat intact until the caller can check under the index lock.
+                pass
             new_size = cache_path.stat().st_size if cache_path.exists() else 0
             self._current_size_bytes += (new_size - existing_size)
 

@@ -699,6 +699,11 @@ class StorageFS(Operations):
                     if resolved.backend_name and (str(cache_path), st.st_ino) in self._view_pending:
                         # Content not yet sent to its member: kept, as for a writer.
                         return
+                    if not resolved.backend_name and meta is None:
+                        # A watcher event isn't evidence that a prefix can be
+                        # refilled. Keep it for offline reads or recovery.
+                        if self._is_unindexed_prefix(canonical_path, cache_path):
+                            return
                     if meta and not resolved.backend_name:
                         stale = st.st_size != meta.size or st.st_mtime != meta.last_modified
                     if not stale:
@@ -2077,50 +2082,12 @@ class StorageFS(Operations):
         self.logger.warning("kept streaming prefix without a known source: %s", resolved.canonical_path)
         raise FuseOSError(errno.EIO)
 
-    def _drop_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> bool:
-        """Remove a promoted prefix from the cache path; True if one was removed.
-
-        A full fetch's link fails when a failed streaming session promoted
-        its prefix there first, and indexing what is at the path would take
-        the prefix for the whole file. It is removed unless a descriptor
-        has it open (the bytes stay for that reader; nothing is indexed).
-        Under the index lock, which the promotion takes for its check and
-        install, then _fd_lock.
-        """
-        removed = False
-        with self.state_manager.metadata_lock:
-            marker = self._unindexed_prefix_marker(canonical_path, cache_path)
-            if marker is None:
-                return False
-            self._check_prefix_refetchable(canonical_path, cache_path, marker)
-            with self._descriptor_guard(canonical_path) as is_open:
-                if not is_open:
-                    try:
-                        # Getattr may have been using the prefix to answer a
-                        # name that the parent's saved listing still lacks.
-                        self._forget_cached_copy_attrs(canonical_path)
-                        cache_path.unlink()
-                    except FileNotFoundError:
-                        pass  # gone already (an invalidation): fetch again all the same
-                    removed = True
-        if removed:
-            self.cache_manager.mark_cache_size_dirty()
-        return removed
-
-    def _discard_prefix_for_refetch(self, resolved: ResolvedPath):
-        self._record_streaming_stat("streaming_prefix_refetches", 1)
-        canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
-        if (not self._drop_unindexed_prefix(canonical_path, cache_path)
-                and self._is_unindexed_prefix(canonical_path, cache_path)):
-            raise FuseOSError(errno.EAGAIN)
-
     def _set_aside_unindexed_prefix(self, canonical_path: str, cache_path: Path) -> Optional[Path]:
-        """Move a promoted prefix off the cache path; the name it now has, or None.
+        """Set a known-clean prefix aside under the promotion and descriptor locks.
 
-        As _drop_unindexed_prefix, but the bytes are kept beside the path
-        (under the partial suffix, so a restart sweeps a leftover) for
-        _restore_set_aside_prefix. None if the path holds no unindexed
-        prefix or a descriptor has it open.
+        Keep it beside the path under the partial suffix, which startup
+        sweeps if the refetch is interrupted. Return None when there is no
+        prefix to move or an open descriptor holds it.
         """
         aside = cache_path.parent / f".storage-prefix-{secrets.token_hex(8)}{self._PARTIAL_SUFFIX}"
         with self.state_manager.metadata_lock:
@@ -2145,10 +2112,9 @@ class StorageFS(Operations):
         """Put a set-aside prefix back or discard it after a replacement.
 
         The saved copy is removed only once it is back at the cache path or
-        a recompute replaced it. Whatever a failed command left at the path
-        is not the file and is removed for the prefix, under the guards the
-        drop takes: not while the path has an index row (something else now
-        describes it) or a descriptor open. If the prefix cannot go back
+        a refetch took ownership. A failed command's unmarked output can be
+        removed for the prefix while the path has neither an index row nor
+        an open descriptor. If the prefix cannot go back
         (the guards, or a cache filesystem with neither hard links nor
         RENAME_NOREPLACE), it stays beside the path under the partial
         suffix, which the restart sweep removes, and a warning is logged.
@@ -2165,17 +2131,23 @@ class StorageFS(Operations):
             if self.state_manager.get_file_metadata(canonical_path) is None:
                 with self._descriptor_guard(canonical_path) as is_open:
                     if not is_open:
-                        restored = self._put_back_prefix(aside, cache_path, replace_failed_output)
+                        restored = self._put_back_prefix(
+                            canonical_path, aside, cache_path, replace_failed_output,
+                        )
         if not restored:
             self.logger.warning(
                 "a cached prefix could not be restored after a failed replacement; kept beside its path",
             )
         self.cache_manager.mark_cache_size_dirty()
 
-    def _put_back_prefix(self, aside: Path, cache_path: Path, replace_failed_output: bool) -> bool:
+    def _put_back_prefix(
+        self, canonical_path: str, aside: Path, cache_path: Path, replace_failed_output: bool,
+    ) -> bool:
         """Move aside back onto cache_path without replacing; caller holds the guards."""
         try:
             if replace_failed_output and os.path.lexists(cache_path):
+                if self._is_unindexed_prefix(canonical_path, cache_path):
+                    return False
                 os.unlink(cache_path)  # a failed command's output
         except OSError:
             return False
@@ -2415,37 +2387,46 @@ class StorageFS(Operations):
     def _open_stream(self, resolved: ResolvedPath):
         """Attach to or start the file's streaming session; FuseOSError on failure.
 
-        Returns the session, a StreamingOpen outcome other than
-        PREFIX_CACHED, or None when the file was recomputed into the cache.
-        A promoted prefix at the cache path is dropped and the open tried
-        once more, as the whole-file path does (_ensure_file_in_cache); one
-        that another descriptor holds cannot be dropped, and the open is
-        EAGAIN rather than serve the prefix as the file.
+        A promoted prefix can serve an offline open when its source has
+        become unavailable. For refetch, keep the prefix aside until a
+        session or a whole copy wins. If another descriptor holds it,
+        return EAGAIN. None means recompute installed the file.
         """
         canonical_path, cache_path = resolved.canonical_path, resolved.cache_path
-        for attempt in range(3):
-            try:
-                stream = self._create_or_attach_prefetch_session(
-                    resolved.requested_path, canonical_path,
-                )
-            except StreamSourceError as exc:
-                # No member could be probed. A recomputable file is
-                # recomputed, as the whole-file path does; only an open that
-                # still fails counts as a probe failure.
-                if self._try_recompute(resolved):
-                    return None
-                self._streaming_manager.report_open_error("source_probe", exc)
-                raise FuseOSError(exc.errno or errno.EIO) from exc
-            except OSError as exc:
-                raise FuseOSError(exc.errno or errno.EIO) from exc
-            except Exception as exc:
-                self.logger.exception("streaming open failed unexpectedly")
-                raise FuseOSError(errno.EIO) from exc
-            if stream != StreamingOpen.PREFIX_CACHED:
+        try:
+            stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
+            if stream != StreamingOpen.PREFIX_CACHED or not self._prefix_needs_refetch(resolved):
                 return stream
-            self._discard_prefix_for_refetch(resolved)
-            # Dropped, or no longer a prefix (indexed or replaced): try again.
-        raise FuseOSError(errno.EAGAIN)
+            self._record_streaming_stat("streaming_prefix_refetches", 1)
+            aside = self._set_aside_unindexed_prefix(canonical_path, cache_path)
+            if aside is None and self._is_unindexed_prefix(canonical_path, cache_path):
+                raise FuseOSError(errno.EAGAIN)
+            replaced = False
+            try:
+                stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
+                if stream == StreamingOpen.PREFIX_CACHED:
+                    raise FuseOSError(errno.EAGAIN)
+                replaced = isinstance(stream, PrefetchSession) or stream == StreamingOpen.CACHED
+                return stream
+            finally:
+                if aside is not None:
+                    self._restore_set_aside_prefix(
+                        canonical_path, aside, cache_path, restore=not replaced, replace_failed_output=False,
+                    )
+        except StreamSourceError as exc:
+            # Restore the prefix before trying recompute so it observes the
+            # same protection as recompute after a failed whole-file copy.
+            if self._try_recompute(resolved):
+                return None
+            self._streaming_manager.report_open_error("source_probe", exc)
+            raise FuseOSError(exc.errno or errno.EIO) from exc
+        except FuseOSError:
+            raise
+        except OSError as exc:
+            raise FuseOSError(exc.errno or errno.EIO) from exc
+        except Exception as exc:
+            self.logger.exception("streaming open failed unexpectedly")
+            raise FuseOSError(errno.EIO) from exc
 
     def _whole_file_cached(self, resolved: ResolvedPath) -> bool:
         return (self.cache_manager.is_cached(resolved.requested_path)
@@ -2468,7 +2449,7 @@ class StorageFS(Operations):
         try:
             recomputed = self.recompute_engine.recompute_file(
                 resolved.requested_path, resolved.cache_path, timeout=30.0,
-            ).success
+            ).success and self._whole_file_cached(resolved)
             # A later cached open heals any mismatching CLEAN row.
             return recomputed
         finally:
@@ -2657,8 +2638,11 @@ class StorageFS(Operations):
         resolved = self._resolve_path(path)
         with self._path_locked(resolved.canonical_path):
             try:
-                before = os.lstat(resolved.cache_path)
-                os.chmod(resolved.cache_path, mode)
+                with self.state_manager.metadata_lock:
+                    before = os.lstat(resolved.cache_path)
+                    if stat.S_ISREG(before.st_mode):
+                        self._refuse_prefix_write(resolved)
+                    os.chmod(resolved.cache_path, mode)
             except OSError as e:
                 raise FuseOSError(e.errno)
             self._forget_member_fields(resolved.cache_path, before, "st_mode", "st_ctime")
@@ -2670,8 +2654,11 @@ class StorageFS(Operations):
         # the link, never its target. (chmod is never sent for a link.)
         with self._path_locked(resolved.canonical_path):
             try:
-                before = os.lstat(resolved.cache_path)
-                os.chown(resolved.cache_path, uid, gid, follow_symlinks=False)
+                with self.state_manager.metadata_lock:
+                    before = os.lstat(resolved.cache_path)
+                    if stat.S_ISREG(before.st_mode):
+                        self._refuse_prefix_write(resolved)
+                    os.chown(resolved.cache_path, uid, gid, follow_symlinks=False)
             except OSError as e:
                 raise FuseOSError(e.errno)
             fields = ["st_ctime"]
@@ -2830,6 +2817,8 @@ class StorageFS(Operations):
                 cache_path = stream.partial_cache_path
             elif stream == StreamingOpen.CACHED:
                 self.cache_manager.heal_stale_clean(resolved.canonical_path, cache_path)
+            elif stream == StreamingOpen.PREFIX_CACHED:
+                require_whole = False  # The prefix's own member is now offline.
             elif stream == StreamingOpen.SOURCE_MISSING:
                 # A promoted prefix is not the file: recompute (which
                 # drops it) or ENOENT, never a short file.
@@ -2860,13 +2849,16 @@ class StorageFS(Operations):
             # Hold _fd_lock across a by-name os.open AND _fd_map registration
             # so that _invalidate_file_cache (which also holds _fd_lock)
             # cannot unlink the cache file between os.open and registration.
-            # Couple the write check with descriptor acquisition against
-            # a promotion that won after the first check.
-            index_guard = contextlib.nullcontext() if read_only else self.state_manager.metadata_lock
+            # Couple prefix checks with descriptor acquisition against a
+            # promotion that won after the fetch or the first write check.
+            check_prefix = not read_only or (require_whole and real_fd < 0)
+            index_guard = self.state_manager.metadata_lock if check_prefix else contextlib.nullcontext()
             with index_guard, self._fd_lock:
                 if real_fd < 0:
                     if not read_only:
                         self._refuse_prefix_write(resolved)
+                    elif require_whole and self._is_unindexed_prefix(resolved.canonical_path, cache_path):
+                        raise FuseOSError(errno.EAGAIN)
                     real_fd = os.open(str(cache_path), flags)
 
                 vfd = self._fd_counter
@@ -3673,10 +3665,13 @@ class StorageFS(Operations):
         cache_path = resolved.cache_path
 
         try:
-            before = os.lstat(str(cache_path))
-            # touch -h on a link must not move its target's times.
-            os.utime(str(cache_path), times, follow_symlinks=False)
-            after = os.lstat(str(cache_path))
+            with self.state_manager.metadata_lock:
+                before = os.lstat(str(cache_path))
+                if stat.S_ISREG(before.st_mode):
+                    self._refuse_prefix_write(resolved)
+                # touch -h on a link must not move its target's times.
+                os.utime(str(cache_path), times, follow_symlinks=False)
+                after = os.lstat(str(cache_path))
         except OSError as e:
             raise FuseOSError(e.errno)
 

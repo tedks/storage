@@ -303,11 +303,13 @@ A canonical read-only open can read an already cached prefix while its
 source member reports unavailable. When that member is available, the
 open refills the file through streaming or a whole-file copy. An open
 that needs to replace a prefix returns `EAGAIN` while another descriptor
-holds it. Write opens and truncation return `EROFS` until a read-only
-open refills the file. Storage preserves prefixes whose marker predates
+holds it. Write opens, truncation, and changes to timestamps, mode, or
+ownership return `EROFS` until a read-only open refills the file. Storage
+preserves prefixes whose marker predates
 write protection or whose recorded stat has changed. They remain
 readable while all members report unavailable. With an available member,
-opening one returns `EIO` and leaves the local bytes in place. If a prefix
+opening one returns `EIO` and leaves the local bytes in place. Those bytes
+require a separate recovery decision about which content to keep. If a prefix
 marker cannot be read because of an I/O or permission error, a write
 open or truncate fails without changing the bytes.
 A missing or failing source goes through the usual recompute and open
