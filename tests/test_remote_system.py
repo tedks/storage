@@ -2084,11 +2084,18 @@ def test_mount_shares_one_paramiko_transport_across_roots(remote, mounted_factor
     assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
 
 
+@pytest.mark.parametrize("transport", ["paramiko", "openssh"])
 def test_shared_transport_spare_channel_preserves_cross_tab_progress(
-        remote, mounted_factory, monkeypatch):
+        remote, mounted_factory, monkeypatch, transport):
     host, peer = remote.members
+    if transport == "openssh":
+        # The owned host advertises three slots. Hold two roots while the
+        # remaining session serves the other directory and its sole holder.
+        host = remote.limited
+        names = ("left", "right")
+    else:
+        names = ("left", "center", "right")
     registry = SSHTransportRegistry()
-    names = ("left", "center", "right")
     for name in names:
         remote.exec(host, f"mkdir -p {REMOTE_ROOT}/{name}/busy {REMOTE_ROOT}/{name}/quick")
     remote.write_remote(host, "left/quick/only", b"read from the second tab")
@@ -2097,10 +2104,11 @@ def test_shared_transport_spare_channel_preserves_cross_tab_progress(
     backends = {
         name: SSHBackend(**{**remote.backend_kwargs(host), "name": name,
                            "remote_path": f"{REMOTE_ROOT}/{name}",
-                           "transport_registry": registry})
+                           "transport_registry": registry, "ssh_transport": transport})
         for name in names
     }
-    backends[peer.name] = SSHBackend(**remote.backend_kwargs(peer), transport_registry=registry)
+    backends[peer.name] = SSHBackend(**remote.backend_kwargs(peer), transport_registry=registry,
+                                    ssh_transport=transport)
     mnt = mounted_factory(backends=backends, progressive_listings=True, start_sync=False)
     entered = [threading.Event() for _ in names]
     release = threading.Event()
