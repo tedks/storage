@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
@@ -18,6 +19,12 @@
 #define MAX_RESPONSE_BYTES 67584
 #define MAX_MONITORS 16
 #define POLL_MS 500
+#define GENERATION_BYTES 32
+#define GENERATION_XATTR "user.storage.desktop_generation"
+
+#ifndef STATX_MNT_ID_UNIQUE
+#define STATX_MNT_ID_UNIQUE 0x00004000U
+#endif
 
 typedef struct {
     gatomicrefcount refs;
@@ -39,7 +46,6 @@ typedef struct {
 typedef struct {
     char *generation;
     gint64 through;
-    guint64 mount_id;
     GPtrArray *names;
 } Additions;
 
@@ -116,7 +122,8 @@ static const char *json_string(JsonNode *node)
            ? json_node_get_string(node) : NULL;
 }
 
-static Additions *parse_additions(const char *frame, gsize length, const Subscription *sub)
+static Additions *parse_additions(const char *frame, gsize length, const Subscription *sub,
+                                  const char *mounted_generation)
 {
     g_autoptr(JsonParser) parser = json_parser_new();
     if (!json_parser_load_from_data(parser, frame, length, NULL))
@@ -130,7 +137,7 @@ static Additions *parse_additions(const char *frame, gsize length, const Subscri
     JsonNode *cursor = json_object_get_member(object, "through");
     JsonNode *items = json_object_get_member(object, "added");
     if (g_strcmp0(status, "ok") != 0 || generation == NULL ||
-        strlen(generation) != 32 || strspn(generation, "0123456789abcdef") != 32 ||
+        strcmp(generation, mounted_generation) != 0 ||
         (sub->generation != NULL && strcmp(generation, sub->generation) != 0) ||
         cursor == NULL || json_node_get_value_type(cursor) != G_TYPE_INT64 ||
         items == NULL || !JSON_NODE_HOLDS_ARRAY(items))
@@ -164,33 +171,88 @@ static gboolean socket_ready(GSocket *socket, GIOCondition mode, gint64 deadline
            g_socket_condition_timed_wait(socket, mode, remaining, NULL, NULL);
 }
 
-/* Resolve in the worker. NO_XDEV relative to the selected FUSE root
- * rejects nested mounts, and NO_SYMLINKS keeps the virtual key literal. */
-static guint64 mount_id(const Subscription *sub)
+static int open_root(const char *mount, gboolean cached_only)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
-        .resolve = RESOLVE_NO_SYMLINKS,
+        .resolve = RESOLVE_NO_SYMLINKS | (cached_only ? RESOLVE_CACHED : 0),
     };
-    int root = syscall(SYS_openat2, AT_FDCWD, sub->mount, &how, sizeof(how));
+    return syscall(SYS_openat2, AT_FDCWD, mount, &how, sizeof(how));
+}
+
+static guint64 root_mount_id(int root)
+{
+    struct statx info;
+    unsigned mask = STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
+    if (statx(root, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, mask, &info) != 0 ||
+        !(info.stx_mask & mask))
+        return 0;
+    return info.stx_mnt_id;
+}
+
+static guint64 baseline_mount_id(const char *mount)
+{
+    // The owning context may use cached path components and a mount ID.
+    // No FUSE lookup, statfs or xattr belongs on this path.
+    int root = open_root(mount, TRUE);
     if (root < 0)
         return 0;
-    struct statfs fs;
-    struct statx info;
-    guint64 id = 0;
-    how.resolve |= RESOLVE_NO_XDEV | RESOLVE_BENEATH;
-    int directory = syscall(SYS_openat2, root, sub->relative, &how, sizeof(how));
-    if (directory >= 0 && fstatfs(root, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC &&
-        statx(root, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_MNT_ID, &info) == 0 &&
-        (info.stx_mask & STATX_MNT_ID))
-        id = info.stx_mnt_id;
-    if (directory >= 0)
-        close(directory);
+    guint64 id = root_mount_id(root);
     close(root);
     return id;
 }
 
-static Additions *request_additions(const Subscription *sub)
+/* Worker-only: check the current root before resolving the directory. A
+ * directory outside the selected instance must not acquire interest. */
+static int open_current_root(const Subscription *sub)
+{
+    int root = open_root(sub->mount, FALSE);
+    if (root < 0)
+        return -1;
+    if (root_mount_id(root) == sub->mount_id) {
+        struct open_how how = {
+            .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+            .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV | RESOLVE_BENEATH,
+        };
+        int directory = syscall(SYS_openat2, root, sub->relative, &how, sizeof(how));
+        if (directory >= 0) {
+            close(directory);
+            return root;
+        }
+    }
+    close(root);
+    return -1;
+}
+
+static gboolean mounted_generation(int root, char generation[GENERATION_BYTES + 1])
+{
+    struct statfs fs;
+    if (fstatfs(root, &fs) != 0 || fs.f_type != FUSE_SUPER_MAGIC)
+        return FALSE;
+
+    // getxattr follows this procfs magic link to the fd's mount, even if
+    // another filesystem has meanwhile appeared at the configured path.
+    char path[64];
+    g_snprintf(path, sizeof(path), "/proc/self/fd/%d", root);
+    if (getxattr(path, GENERATION_XATTR, generation, GENERATION_BYTES) != GENERATION_BYTES)
+        return FALSE;
+    generation[GENERATION_BYTES] = '\0';
+    return strspn(generation, "0123456789abcdef") == GENERATION_BYTES;
+}
+
+static gboolean peer_in_mount_namespace(GCredentials *peer)
+{
+    pid_t pid = g_credentials_get_unix_pid(peer, NULL);
+    if (pid <= 0)
+        return FALSE;
+    char path[64];
+    g_snprintf(path, sizeof(path), "/proc/%ld/ns/mnt", (long)pid);
+    struct stat ours, theirs;
+    return stat("/proc/self/ns/mnt", &ours) == 0 && stat(path, &theirs) == 0 &&
+           ours.st_dev == theirs.st_dev && ours.st_ino == theirs.st_ino;
+}
+
+static Additions *request_additions(const Subscription *sub, const char *generation)
 {
     g_autoptr(GSocketClient) client = g_socket_client_new();
     g_socket_client_set_enable_proxy(client, FALSE);
@@ -202,7 +264,8 @@ static Additions *request_additions(const Subscription *sub)
         return NULL;
     GSocket *socket = g_socket_connection_get_socket(connection);
     g_autoptr(GCredentials) peer = g_socket_get_credentials(socket, NULL);
-    if (peer == NULL || g_credentials_get_unix_user(peer, NULL) != geteuid())
+    if (peer == NULL || g_credentials_get_unix_user(peer, NULL) != geteuid() ||
+        !peer_in_mount_namespace(peer))
         return NULL;
 
     g_autofree char *cursor = sub->generation == NULL
@@ -235,7 +298,7 @@ static Additions *request_additions(const Subscription *sub)
             return NULL;
         char *lf = memchr(frame + received, '\n', count);
         if (lf != NULL)
-            return parse_additions(frame, lf - frame, sub);
+            return parse_additions(frame, lf - frame, sub, generation);
         received += count;
     }
     return NULL;
@@ -246,15 +309,25 @@ static void worker(GTask *task, gpointer source, gpointer data, GCancellable *ca
     (void)source;
     (void)cancellable;
     const Subscription *sub = data;
-    guint64 id = mount_id(sub);
     Additions *additions = NULL;
-    if (id != 0 && (sub->mount_id == 0 || id == sub->mount_id)) {
-        additions = request_additions(sub);
-        if (additions != NULL) {
-            if (additions->names->len != 0 && id != mount_id(sub))
-                g_clear_pointer(&additions, additions_free);
-            else
-                additions->mount_id = id;
+    int root = open_current_root(sub);
+    if (root >= 0) {
+        char generation[GENERATION_BYTES + 1];
+        gboolean identified = mounted_generation(root, generation);
+        // Do not pin the mount while waiting for a socket reply.
+        close(root);
+        if (identified && (sub->generation == NULL || !strcmp(generation, sub->generation))) {
+            additions = request_additions(sub, generation);
+            if (additions != NULL) {
+                char current_generation[GENERATION_BYTES + 1];
+                root = open_current_root(sub);
+                gboolean same_mount = root >= 0 && mounted_generation(root, current_generation)
+                                      && !strcmp(current_generation, generation);
+                if (root >= 0)
+                    close(root);
+                if (!same_mount)
+                    g_clear_pointer(&additions, additions_free);
+            }
         }
     }
     g_task_return_pointer(task, additions, additions_free);
@@ -274,7 +347,6 @@ static void delivered(GObject *source, GAsyncResult *result, gpointer data)
             g_free(sub->generation);
             sub->generation = g_strdup(additions->generation);
             sub->through = additions->through;
-            sub->mount_id = additions->mount_id;
             for (guint index = 0; index < additions->names->len; index++) {
                 if (g_file_monitor_is_cancelled(monitor))
                     break;
@@ -401,24 +473,34 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
         g_once_init_leave(&symbol, (gsize)delegate);
     }
 
-    gint64 attached = g_get_monotonic_time();
-    GFileMonitor *monitor = ((MonitorDirectory)symbol)(file, flags, cancellable, error);
     const char *mount = bridge_mount;
     const char *socket = bridge_socket;
-    if (monitor == NULL || mount == NULL || socket == NULL || !g_file_is_native(file))
-        return monitor;
-
-    g_autofree char *path = g_file_get_path(file);
-    gsize base = strlen(mount);
-    if (path == NULL || mount[0] != '/' || base < 2 ||
-        !g_str_has_prefix(path, mount) || (path[base] != '/' && path[base] != '\0'))
-        return monitor;
-    const char *relative = path[base] == '\0' ? "/" : path + base;
-    if (base > MAX_PATH_BYTES || strlen(relative) > MAX_PATH_BYTES ||
-        socket[0] != '/' || strlen(socket) > 107) {
-        g_warning("Storage desktop additions stopped: mount, directory or endpoint exceeds supported limits");
-        return monitor;
+    g_autofree char *path = NULL;
+    gsize base = 0;
+    if (mount != NULL && socket != NULL && g_file_is_native(file)) {
+        path = g_file_get_path(file);
+        base = strlen(mount);
     }
+
+    guint64 id = 0;
+    gint64 attached = g_get_monotonic_time();
+    const char *relative = NULL;
+    if (path != NULL && mount[0] == '/' && base >= 2 && g_str_has_prefix(path, mount) &&
+        (path[base] == '/' || path[base] == '\0')) {
+        relative = path[base] == '\0' ? "/" : path + base;
+        if (base > MAX_PATH_BYTES || strlen(relative) > MAX_PATH_BYTES ||
+            socket[0] != '/' || strlen(socket) > 107) {
+            g_warning("Storage desktop additions stopped: mount, directory or endpoint exceeds supported limits");
+        } else {
+            id = baseline_mount_id(mount);
+            if (id == 0)
+                g_warning("Storage desktop additions stopped: could not identify the baseline mount");
+        }
+    }
+
+    GFileMonitor *monitor = ((MonitorDirectory)symbol)(file, flags, cancellable, error);
+    if (monitor == NULL || id == 0)
+        return monitor;
     if (g_atomic_int_add(&active_monitors, 1) >= MAX_MONITORS) {
         g_atomic_int_add(&active_monitors, -1);
         g_warning("Storage desktop additions stopped: too many active monitors");
@@ -435,6 +517,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     sub->directory_hex = hex_encode(relative);
     sub->endpoint = g_strdup(socket);
     sub->attached = attached;
+    sub->mount_id = id;
     GSource *poll = g_timeout_source_new(POLL_MS);
     g_source_set_callback(poll, poll_subscription, sub, subscription_unref);
     g_autoptr(GMainContext) context = g_main_context_ref_thread_default();

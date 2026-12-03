@@ -1,0 +1,169 @@
+/* Exercise the native worker and actual Unix socket without a FUSE mount. */
+#include "nautilus_additions.c"
+
+#include <stdarg.h>
+
+static const char live_generation[] = "11111111111111111111111111111111";
+static const char old_generation[] = "22222222222222222222222222222222";
+static guint64 resolved_mount = 17;
+static const char *resolved_generation = live_generation;
+static guint nonce_reads;
+static guint baseline_opens;
+static guint root_opens;
+static guint64 replacement_on_root_open;
+static gboolean recycle_identity_on_root_open;
+
+long __real_syscall(long number, ...);
+
+long __wrap_syscall(long number, ...)
+{
+    g_assert_cmpint(number, ==, SYS_openat2);
+    va_list args;
+    va_start(args, number);
+    int directory = va_arg(args, int);
+    const char *path = va_arg(args, const char *);
+    const struct open_how *how = va_arg(args, const struct open_how *);
+    size_t size = va_arg(args, size_t);
+    va_end(args);
+
+    if (directory == AT_FDCWD) {
+        if (how->resolve & RESOLVE_CACHED)
+            baseline_opens++;
+        else if (++root_opens == 2) {
+            if (replacement_on_root_open != 0)
+                resolved_mount = replacement_on_root_open;
+            if (recycle_identity_on_root_open)
+                resolved_generation = old_generation;
+        }
+    }
+    return __real_syscall(number, directory, path, how, size);
+}
+
+int __wrap_statx(int fd, const char *path, int flags, unsigned int mask, struct statx *info)
+{
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpstr(path, ==, "");
+    g_assert_cmpint(flags, ==, AT_EMPTY_PATH | AT_STATX_DONT_SYNC);
+    g_assert_cmpuint(mask, ==, STATX_MNT_ID | STATX_MNT_ID_UNIQUE);
+    *info = (struct statx) { .stx_mnt_id = resolved_mount, .stx_mask = STATX_MNT_ID };
+    return 0;
+}
+
+int __wrap_fstatfs(int fd, struct statfs *info)
+{
+    g_assert_cmpint(fd, >=, 0);
+    info->f_type = FUSE_SUPER_MAGIC;
+    return 0;
+}
+
+ssize_t __wrap_getxattr(const char *path, const char *name, void *value, size_t size)
+{
+    g_assert_true(g_str_has_prefix(path, "/proc/self/fd/"));
+    g_assert_cmpstr(name, ==, GENERATION_XATTR);
+    g_assert_cmpuint(size, ==, GENERATION_BYTES);
+    nonce_reads++;
+    memcpy(value, resolved_generation, size);
+    return size;
+}
+
+typedef struct {
+    GSocketListener *listener;
+    const char *generation;
+} FakeServer;
+
+static gpointer reply(gpointer data)
+{
+    const FakeServer *server = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketConnection) conn = g_socket_listener_accept(
+        server->listener, NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_socket_set_timeout(g_socket_connection_get_socket(conn), 2);
+    g_autoptr(GDataInputStream) input = g_data_input_stream_new(
+        g_io_stream_get_input_stream(G_IO_STREAM(conn)));
+    g_autofree char *request = g_data_input_stream_read_line(input, NULL, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(request);
+    g_assert_nonnull(strstr(request, "\"since_us\":42"));
+    g_assert_null(strstr(request, "\"after\":"));
+    g_autofree char *frame = g_strdup_printf(
+        "{\"status\":\"ok\",\"generation\":\"%s\",\"through\":1,\"added\":[\"726f77\"]}\n",
+        server->generation);
+    g_assert_true(g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(conn)),
+                                             frame, strlen(frame), NULL, NULL, &error));
+    g_assert_no_error(error);
+    return NULL;
+}
+
+static Additions *poll_once(const Subscription *sub)
+{
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, NULL, NULL);
+    worker(task, NULL, (gpointer)sub, NULL);
+    return g_task_propagate_pointer(task, NULL);
+}
+
+static Additions *poll_with_reply(const Subscription *sub, const char *generation)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketListener) listener = g_socket_listener_new();
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(sub->endpoint);
+    g_assert_true(g_socket_listener_add_address(listener, address, G_SOCKET_TYPE_STREAM,
+                                                 G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error));
+    g_assert_no_error(error);
+    FakeServer server = { .listener = listener, .generation = generation };
+    GThread *thread = g_thread_new("desktop-generation-test", reply, &server);
+    Additions *result = poll_once(sub);
+    g_thread_join(thread);
+    g_assert_cmpint(unlink(sub->endpoint), ==, 0);
+    return result;
+}
+
+int main(void)
+{
+    alarm(10);
+    g_autoptr(GError) error = NULL;
+    g_autofree char *mount = g_dir_make_tmp("storage-mount-id.XXXXXX", &error);
+    g_assert_no_error(error);
+    g_autofree char *endpoint = g_build_filename(mount, "control", NULL);
+    g_autofree char *mount_hex = hex_encode(mount);
+    Subscription sub = {
+        .mount = mount, .mount_hex = mount_hex, .relative = ".", .directory_hex = "2f",
+        .endpoint = endpoint, .attached = 42, .mount_id = baseline_mount_id(mount),
+    };
+    g_assert_cmpuint(baseline_opens, ==, 1);
+    g_assert_cmpuint(sub.mount_id, ==, 17);
+
+    // Replaced before the first worker got any mount or cursor from the socket.
+    resolved_mount = 18;
+    g_assert_null(poll_once(&sub));
+    g_assert_cmpuint(nonce_reads, ==, 0);
+    resolved_mount = 17;
+
+    // The socket looks healthy, but its generation belongs to another daemon.
+    g_assert_null(poll_with_reply(&sub, old_generation));
+    g_assert_cmpuint(nonce_reads, ==, 1);
+
+    // Even a valid reply is discarded if the worker's recheck sees replacement.
+    root_opens = 0;
+    replacement_on_root_open = 18;
+    g_assert_null(poll_with_reply(&sub, live_generation));
+    resolved_mount = 17;
+    replacement_on_root_open = 0;
+
+    // A recycled legacy ID can agree even when the generation changed.
+    root_opens = 0;
+    recycle_identity_on_root_open = TRUE;
+    g_assert_null(poll_with_reply(&sub, live_generation));
+    resolved_generation = live_generation;
+    recycle_identity_on_root_open = FALSE;
+
+    Additions *valid = poll_with_reply(&sub, live_generation);
+    g_assert_nonnull(valid);
+    g_assert_cmpstr(valid->generation, ==, live_generation);
+    g_assert_cmpint(valid->through, ==, 1);
+    g_assert_cmpuint(valid->names->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(valid->names, 0), ==, "row");
+    additions_free(valid);
+    g_assert_cmpint(rmdir(mount), ==, 0);
+    return 0;
+}

@@ -10,3 +10,18 @@ genrule(
     local = True,
     tags = ["manual"],
 )
+
+# Synthetic worker coverage using native headers and an in-process socket.
+genrule(
+    name = "mount_identity_probe",
+    srcs = ["mount_identity_test.c", "nautilus_additions.c"],
+    outs = ["mount-identity-probe"],
+    cmd = "PATH=/usr/bin:/bin " +
+          "\"$${STORAGE_NAUTILUS_CC:-/usr/bin/cc}\" -Wall -Wextra -Werror -O2 -o $@ " +
+          "$(location mount_identity_test.c) " +
+          "-Wl,--wrap=syscall,--wrap=statx,--wrap=fstatfs,--wrap=getxattr " +
+          "$$(pkg-config --cflags --libs gio-2.0 json-glib-1.0) -ldl",
+    executable = True,
+    local = True,
+    tags = ["manual"],
+)

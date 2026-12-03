@@ -44,6 +44,7 @@ from .backends.ssh_pool import (
 )
 from .cache import PARTIAL_SUFFIX, CacheFetch, CacheManager
 from .control import canonical_mountpoint
+from .desktop_additions import DESKTOP_GENERATION_XATTR
 from .foreground_admission import AdmissionClosed, ForegroundAdmission, validate_cap
 from .locks import NamespaceLock, PathLocks, UploadLocks
 from .cache_metadata import (
@@ -3474,6 +3475,11 @@ class StorageFS(Operations):
 
     def getxattr(self, path, name, position=0):
         """Get extended attribute"""
+        if name == DESKTOP_GENERATION_XATTR:
+            desktop = self.namespace.desktop_additions
+            if path == "/" and desktop is not None:
+                return desktop.generation.encode("ascii")
+            raise FuseOSError(errno.ENODATA)
         resolved = self._resolve_path(path)
 
         if name == self.CHECKSUM_XATTR:
@@ -3496,6 +3502,8 @@ class StorageFS(Operations):
 
     def setxattr(self, path, name, value, options, position=0):
         """Set extended attribute"""
+        if name == DESKTOP_GENERATION_XATTR:
+            raise FuseOSError(errno.EPERM)
         if name in {self.CHECKSUM_XATTR, self.CACHE_STATE_XATTR, self.CACHE_METADATA_XATTR,
                     self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, PREFIX_XATTR}:
             # Ignore manual writes for derived attrs.
@@ -3533,11 +3541,16 @@ class StorageFS(Operations):
         if has_checksum or self.namespace.size_split_markers(resolved.canonical_path)[0]:
             attrs.add(self.CHECKSUM_XATTR)
 
+        attrs.discard(DESKTOP_GENERATION_XATTR)
+        if path == "/" and self.namespace.desktop_additions is not None:
+            attrs.add(DESKTOP_GENERATION_XATTR)
         attrs.add(self.CACHE_STATE_XATTR)
         return list(attrs)
 
     def removexattr(self, path, name):
         """Remove extended attribute"""
+        if name == DESKTOP_GENERATION_XATTR:
+            raise FuseOSError(errno.EPERM)
         if name in {self.CHECKSUM_XATTR, self.CACHE_STATE_XATTR, self.CACHE_METADATA_XATTR,
                     self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, PREFIX_XATTR}:
             # Derived; ignore removals.

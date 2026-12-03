@@ -19,7 +19,7 @@ from storage.backends.base import ChecksumUnavailable
 from storage.backends.local import LocalBackend
 from storage.checksums import ChecksumRecord, fast_checksum_bytes
 from storage.control import request_control_payload
-from storage.desktop_additions import DesktopAdditions
+from storage.desktop_additions import DESKTOP_GENERATION_XATTR, DesktopAdditions
 from storage.fs import StorageFS
 from storage.member_repairs import MemberRepairs
 from storage.links import link_checksum
@@ -157,6 +157,8 @@ class TestFSNamespaceIntegration(unittest.TestCase):
 
                 self.assertTrue(self._wait_for(delivered))
                 self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["generation"].encode("ascii"),
+                                 self.fs.getxattr("/", DESKTOP_GENERATION_XATTR))
                 self.assertEqual(result["added"], [b"late".hex()])
                 self.assertIn("late", self.fs.readdir("/", 0))
                 self.assertEqual(self.fs.getattr("/late")["st_size"], 3)
@@ -222,6 +224,30 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "late.backend2", "late.backend3"})
         replay = namespace.poll_desktop_additions(request)
         self.assertEqual((replay["status"], replay["added"]), ("gap", []))
+
+    def test_desktop_generation_is_virtual_at_the_enabled_mount_root(self):
+        key = DESKTOP_GENERATION_XATTR
+        namespace = self.fs.namespace
+        os.setxattr(self.cache_dir, key, b"untrusted backing attribute")
+        self.assertNotIn(key, self.fs.listxattr("/"))
+        with self.assertRaises(FuseOSError) as disabled:
+            self.fs.getxattr("/", key)
+        self.assertEqual(errno.ENODATA, disabled.exception.errno)
+
+        desktop = namespace.desktop_additions = DesktopAdditions(self.temp_dir / "mount")
+        generation = desktop.generation.encode("ascii")
+        self.assertIn(key, self.fs.listxattr("/"))
+        self.assertEqual(generation, self.fs.getxattr("/", key))
+        with self.assertRaises(FuseOSError) as child:
+            self.fs.getxattr("/child", key)
+        self.assertEqual(errno.ENODATA, child.exception.errno)
+        with self.assertRaises(FuseOSError) as write:
+            self.fs.setxattr("/", key, b"replaced", 0)
+        self.assertEqual(errno.EPERM, write.exception.errno)
+        with self.assertRaises(FuseOSError) as remove:
+            self.fs.removexattr("/", key)
+        self.assertEqual(errno.EPERM, remove.exception.errno)
+        self.assertEqual(generation, self.fs.getxattr("/", key))
 
     def test_desktop_journal_explicitly_degrades_on_overflow(self):
         journal = DesktopAdditions("/mount")

@@ -8,6 +8,9 @@ from uuid import uuid4
 from .control import ControlError
 
 
+DESKTOP_GENERATION_XATTR = "user.storage.desktop_generation"
+
+
 _MAX_PATH = 768
 _MAX_NAME = 255
 _MAX_EVENTS = 128

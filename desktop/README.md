@@ -38,7 +38,12 @@ bytes. The UID-checked socket uses a mount generation and a bounded
 journal of up to 128 additions. A monitor polls at roughly 500 ms
 intervals, with at most one query outstanding and a maximum of 16
 monitors in the process. Linux path checks require `openat2` and
-`statx` mount IDs and exclude symlinks and nested mounts.
+`statx` mount IDs and exclude symlinks and nested mounts. Capture the mount
+ID from cached path resolution before constructing the native monitor.
+The worker matches the socket's generation to a read-only virtual
+attribute of the current FUSE root and verifies the peer's mount
+namespace. A socket left running after a remount cannot establish
+interest for a different mounted instance.
 
 A delivery gap, invalidated or superseding snapshot, socket failure, or
 mount identity change stops the affected subscription and logs a
