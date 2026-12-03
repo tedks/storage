@@ -30,6 +30,7 @@ import hashlib
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -37,6 +38,7 @@ import socket
 import stat
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -49,6 +51,9 @@ import paramiko
 import pytest
 
 from storage.backends.base import interactive_request
+from storage.backends.openssh import (
+    MasterLost, MasterStartError, OpenSSHMaster, SessionClosed, SessionRefused,
+)
 from storage.backends.rsync import RsyncBackend
 from storage.backends.ssh import SSHBackend, SSHTransportRegistry
 from storage.backends.ssh_mux import ControlSockets
@@ -57,12 +62,12 @@ from storage.cli_mount import shared_filesystems
 from storage.fs import StorageFS
 from storage.member_repairs import MemberRepairs
 from storage.models import SyncStatus
-from storage.mount_profiles import create_storage_members
+from storage.mount_profiles import create_storage_members, resolve_member_configuration
 from storage.sync_tasks import DirOperation
 from storage.watcher import RemoteWatcher
 from tests.fuse_mount import (
     FUSE_THREAD_MODES, ORPHAN_GRACE, _thread_stacks, fuse_mode_id, native_thread_state,
-    release_orphaned_loop, run_fuse, unmount_fuse,
+    release_orphaned_loop, run_fuse, stop_fuse, unmount_fuse,
 )
 
 IMAGE_DIR = Path(__file__).resolve().parent / "remote"
@@ -210,12 +215,13 @@ class RemoteCluster:
     """The running members and the client-side files the tests connect with."""
 
     def __init__(self, run_id: str, members: List[Member], key_path: Path, ssh_log: Path,
-                 limited: Member):
+                 limited: Member, low_session_members: dict[int, Member]):
         self.run_id = run_id
         # The members a mount uses; limited is a separate container whose
         # sshd allows only three session channels per connection.
         self.members = members
         self.limited = limited
+        self.low_session_members = low_session_members
         self.key_path = key_path
         self.ssh_log = ssh_log
 
@@ -256,7 +262,7 @@ class RemoteCluster:
         A stopped watcher's remote inotifywait outlives it (#106); without
         this, the next test's check that one is running would pass early.
         """
-        for member in [*self.members, self.limited]:
+        for member in [*self.members, self.limited, *self.low_session_members.values()]:
             self.exec(member, "pkill -u storage -x inotifywait", check=False)
             if not _wait_for(lambda member=member: self.exec(
                     member, "pgrep -u storage -x inotifywait", check=False).returncode != 0,
@@ -357,15 +363,20 @@ def cluster(tmp_path_factory):
         # instead of ten, so the SSH channel pool meets refusals.
         limited = start_member("limited", ("-o", "MaxSessions=3"))
 
+        low_session_members = {
+            limit: start_member(f"sessions-{limit}", ("-o", f"MaxSessions={limit}"))
+            for limit in (1, 2)
+        }
+
         known_hosts = work / "known_hosts"
         known_hosts.write_text("".join(
             f"{m.host if m.port == 22 else f'[{m.host}]:{m.port}'} {m.host_pubkey}\n"
-            for m in [*members, limited]
+            for m in [*members, limited, *low_session_members.values()]
         ))
         shim_dir, ssh_log = _install_ssh_shim(work, known_hosts)
         os.environ["PATH"] = f"{shim_dir}{os.pathsep}{old_path}"
 
-        yield RemoteCluster(run_id, members, key_path, ssh_log, limited)
+        yield RemoteCluster(run_id, members, key_path, ssh_log, limited, low_session_members)
     finally:
         os.environ["PATH"] = old_path
         removals = [("rm", "-f", "-v", c) for c in created_containers]
@@ -934,6 +945,7 @@ class Mounted:
     mount: Path
     cache: Path
     backends: dict
+    thread: threading.Thread
     fuse_threads: bool = False
     # Set by a test that unmounts itself, so teardown does not report the
     # mount as lost.
@@ -990,7 +1002,7 @@ def mounted_factory(remote, tmp_path, request):
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        handle = Mounted(fs, mount, cache, backends, fuse_threads)
+        handle = Mounted(fs, mount, cache, backends, thread, fuse_threads)
         came_up = _wait_for(lambda: os.path.ismount(mount) or bool(errors),
                             timeout=MOUNT_TIMEOUT, interval=0.1) and os.path.ismount(mount)
         created.append((handle, thread, errors, came_up, destroy_called))
@@ -1616,6 +1628,309 @@ def _accepted_logins(remote, member) -> int:
 
 
 UPLOADS = 5
+
+
+@pytest.mark.parametrize(
+    "max_sessions,watchers", [(1, True), (2, True), (3, True), (10, True), (3, False)],
+)
+def test_mounted_openssh_member_traffic_shares_one_login(
+        remote, mounted_factory, tmp_path, monkeypatch, max_sessions, watchers):
+    if max_sessions == 10:
+        member = remote.members[0]
+    elif max_sessions == 3:
+        member = remote.limited
+    else:
+        member = remote.low_session_members[max_sessions]
+
+    alias = "storage-mixed-" + secrets.token_hex(5)
+    ssh_config = remote.ssh_log.parent / "ssh_config"
+    with ssh_config.open("a") as config:
+        config.write(f"\nHost {alias}\n    HostName {member.host}\n    Port {member.port}\n")
+    profile = tmp_path / "storage.toml"
+    profile.write_text(
+        '[mounts.mixed]\n'
+        f'mountpoint = "{tmp_path / "mount"}"\n'
+        f'cache = "{tmp_path / "cache"}"\n'
+        'ssh_transport = "openssh"\n'
+        f'key_file = "{remote.key_path}"\n'
+        f'backends = ["ssh://{REMOTE_USER}@{alias}:{REMOTE_ROOT}/left", '
+        f'"rsync://{REMOTE_USER}@{alias}:{REMOTE_ROOT}/right"]\n'
+    )
+    resolved = resolve_member_configuration("mixed", profile, (), None, None)
+    backends = create_storage_members(resolved.member_specs, resolved.key_file,
+                                      announce=False, ssh_transport=resolved.ssh_transport)
+    upload_member = backends["remote1"]
+    # Keep transfer duration observable without relying on machine load.
+    monkeypatch.setattr(upload_member, "_compress", False)
+    monkeypatch.setattr(upload_member, "_rsync_args", ("--bwlimit=128",))
+    remote.write_remote(member, "left/foreground", b"foreground bytes")
+    remote.exec(member, f"mkdir {REMOTE_ROOT}/right")
+
+    before_probe = _accepted_logins(remote, member)
+    assert shared_filesystems(backends) == [["remote0", "remote1"]]
+    assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+    logins_before = _accepted_logins(remote, member)
+    assert logins_before - before_probe == 1
+    mnt = mounted_factory(
+        backends=backends,
+        enable_watchers=watchers, start_sync=False, num_sync_workers=0,
+        streaming_reads=True, revalidate_after=60,
+    )
+    assert "foreground" in os.listdir(mnt.mount)
+    if watchers and max_sessions >= 3:
+        _wait_for_remote_inotifywait(remote, member)
+
+    if not watchers:
+        running = threading.Barrier(2, timeout=5)
+        original = upload_member._run_rsync_with_shell
+
+        def require_two_bulk_slots(*args):
+            running.wait()
+            return original(*args)
+
+        monkeypatch.setattr(upload_member, "_run_rsync_with_shell", require_two_bulk_slots)
+
+    source = tmp_path / "upload"
+    data = secrets.token_bytes(512 * 1024)
+    source.write_bytes(data)
+    with ThreadPoolExecutor() as executor:
+        upload = executor.submit(upload_member.copy_from_local, source, "/from-rsync")
+        second_upload = None
+        if not watchers:
+            second_upload = executor.submit(upload_member.copy_from_local, source, "/second-rsync")
+        assert _wait_for(lambda: remote.exec(
+            member, "pgrep -u storage -x rsync", check=False).returncode == 0, timeout=5)
+        foreground = executor.submit((mnt.mount / "foreground").read_bytes)
+        assert foreground.result(timeout=8) == b"foreground bytes"
+        if max_sessions >= 2:
+            assert not upload.done(), "foreground lookup waited for the rsync transfer"
+        upload.result(timeout=15)
+        if second_upload is not None:
+            second_upload.result(timeout=15)
+            assert remote.read_remote(member, "right/second-rsync") == data
+
+    assert remote.read_remote(member, "right/from-rsync") == data
+    if watchers and max_sessions >= 3:
+        assert _wait_for(lambda: "from-rsync" in os.listdir(mnt.mount), timeout=3), (
+            "the watcher did not invalidate a mount listing within its 60-second TTL")
+        assert (mnt.mount / "from-rsync").read_bytes() == data
+    else:
+        assert not _remote_inotifywait_running(remote, member)
+    assert _established_ssh_connections(remote, member) == 1
+    assert _accepted_logins(remote, member) - logins_before == 1
+
+    mnt.unmounted_by_test = True
+    assert stop_fuse(mnt.mount, mnt.thread, fs=mnt.fs) == []
+    assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+    assert _wait_for(lambda: not _remote_inotifywait_running(remote, member))
+
+
+def test_openssh_master_carries_sftp_watcher_and_rsync(remote, tmp_path):
+    """Exercise one authenticated connection with three sshd session slots."""
+    member = remote.limited
+    master = OpenSSHMaster(REMOTE_USER, member.host, member.port, str(remote.key_path))
+    target = f"{REMOTE_USER}@{member.host}"
+
+    class AttachOnlySockets(ControlSockets):
+        def options(self, *_identity):
+            return master.generation().attach_options()
+
+    sockets = AttachOnlySockets()
+
+    changed = threading.Event()
+    ready = threading.Event()
+    watcher = RemoteWatcher(
+        backend_name=member.name, ssh_host=member.host, ssh_port=member.port,
+        remote_path=REMOTE_ROOT, username=REMOTE_USER,
+        key_filename=str(remote.key_path), control_sockets=sockets,
+        on_resync=ready.set,
+        on_change=lambda path: changed.set() if path == "/right/upload.bin" else None,
+    )
+    backend = RsyncBackend(**remote.backend_kwargs(member), control_sockets=sockets)
+    source = tmp_path / "upload.bin"
+    source.write_bytes(b"one OpenSSH connection\n")
+    remote.exec(member, f"mkdir {REMOTE_ROOT}/left {REMOTE_ROOT}/right")
+    logins_before = _accepted_logins(remote, member)
+
+    def run_command(generation, command):
+        with open(os.devnull, "rb+") as devnull:
+            fd = devnull.fileno()
+            with generation.open_command(command, fd, fd, fd, 10) as session:
+                return session.wait(10)
+
+    try:
+        generation = master.generation()
+        attach = ["ssh", "-T", "-p", str(member.port), *generation.attach_options()]
+        watcher.start()
+        assert ready.wait(10), "the watcher did not open its session"
+        with generation.open_sftp(10) as bulk, generation.open_sftp(10) as interactive:
+            assert bulk.listdir(f"{REMOTE_ROOT}/left") == []
+            assert interactive.listdir(f"{REMOTE_ROOT}/right") == []
+            with pytest.raises(SessionRefused):
+                run_command(generation, "true")
+            fourth = subprocess.run([*attach, target, "true"], capture_output=True, timeout=10)
+            assert fourth.returncode == 255, fourth
+            assert b"Session open refused" in fourth.stderr, fourth.stderr
+
+        with generation.open_sftp(10) as interactive:
+            # The watcher and the existing SFTP channel leave one slot for
+            # the rsync command. The directories were prepared separately.
+            backend._run_rsync(str(source), backend._remote_spec("/right/upload.bin"))
+            assert changed.wait(10), "the watcher missed the rsync upload"
+            with interactive.open(f"{REMOTE_ROOT}/right/upload.bin", "rb") as uploaded:
+                assert uploaded.read() == source.read_bytes()
+            assert run_command(generation, "exit 42") == 42
+            assert _established_ssh_connections(remote, member) == 1
+            assert _accepted_logins(remote, member) - logins_before == 1
+    finally:
+        watcher.stop()
+        backend.close()
+        sockets.close()
+        master.close()
+
+    with pytest.raises(MasterLost):
+        generation.open_sftp(10)
+    disconnected = subprocess.run([*attach, target, "true"], capture_output=True, timeout=10)
+    assert disconnected.returncode == 255, disconnected
+    assert _accepted_logins(remote, member) - logins_before == 1
+    assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+
+
+def test_openssh_master_replaces_only_the_current_generation(remote):
+    member = remote.limited
+    master = OpenSSHMaster(REMOTE_USER, member.host, member.port, str(remote.key_path))
+    logins_before = _accepted_logins(remote, member)
+    try:
+        original = master.generation()
+        read_end, write_end = socket.socketpair()
+        with read_end, write_end, open(os.devnull, "rb+") as devnull:
+            fd = devnull.fileno()
+            with original.open_command("read line", read_end.fileno(), fd, fd, 5) as session:
+                assert session.poll() is None
+                with pytest.raises(TimeoutError):
+                    session.wait(0.02)
+                remote.exec(member, "pkill -u storage -x sshd")
+                with pytest.raises((MasterLost, SessionClosed)):
+                    session.wait(5)
+        assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+        assert _wait_for(lambda: not original.is_active())
+
+        replacement = master.generation()
+        assert original is not replacement
+        assert original.attach_options() != replacement.attach_options()
+        master.reset(original)
+        assert master.generation() is replacement
+        with replacement.open_sftp(5) as sftp:
+            assert sftp.listdir(REMOTE_ROOT) == []
+        assert _established_ssh_connections(remote, member) == 1
+        assert _accepted_logins(remote, member) - logins_before == 2
+    finally:
+        master.close()
+    assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+    with pytest.raises(MasterLost):
+        master.generation()
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "unknown"])
+def test_openssh_master_requires_a_trusted_host_key(remote, tmp_path, monkeypatch, changed):
+    member, wrong_key_member = remote.members
+    known_hosts = tmp_path / "wrong_known_hosts"
+    host_field = member.host if member.port == 22 else f"[{member.host}]:{member.port}"
+    known_hosts.write_text(f"{host_field} {wrong_key_member.host_pubkey}\n" if changed else "")
+    ssh = shutil.which("ssh")
+    shim = tmp_path / "ssh"
+    option = shlex.quote(f"UserKnownHostsFile={known_hosts}")
+    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(ssh)} -o {option} "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    master = OpenSSHMaster(REMOTE_USER, member.host, member.port, str(remote.key_path))
+    logins_before = _accepted_logins(remote, member)
+    try:
+        with pytest.raises(MasterStartError):
+            master.generation()
+        assert _accepted_logins(remote, member) == logins_before
+        assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+    finally:
+        master.close()
+
+
+@pytest.mark.parametrize("kill_supervisor", [False, True], ids=["close", "supervisor-loss"])
+def test_openssh_master_honors_a_proxy_route(remote, tmp_path, monkeypatch, kill_supervisor):
+    member, jump = remote.members
+    alias = "storage-fixture-routed.invalid"
+    known_hosts = tmp_path / "route_known_hosts"
+    known_hosts.write_text(f"{alias} {member.host_pubkey}\n")
+    ssh = shutil.which("ssh")
+    proxy = shlex.join([
+        ssh, "-p", str(jump.port), "-i", str(remote.key_path),
+        "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-W", f"{member.ip}:22", f"{REMOTE_USER}@{jump.host}",
+    ])
+    shim = tmp_path / "ssh"
+    route_args = shlex.join([ssh, "-o", f"ProxyCommand={proxy}",
+                             "-o", f"UserKnownHostsFile={known_hosts}"])
+    shim.write_text(f'#!/bin/sh\nexec {route_args} "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    master = OpenSSHMaster(REMOTE_USER, alias, 22, str(remote.key_path))
+    member_before = _accepted_logins(remote, member)
+    jump_before = _accepted_logins(remote, jump)
+    try:
+        original = master.generation()
+        with original.open_sftp(5) as sftp:
+            assert sftp.listdir(REMOTE_ROOT) == []
+        assert _accepted_logins(remote, member) - member_before == 1
+        assert _accepted_logins(remote, jump) - jump_before == 1
+        if kill_supervisor:
+            # Kill only the supervisor. The authenticated child and proxy
+            # initially retain their own identities and descriptors.
+            original._process.kill()
+            original._process.wait(timeout=5)
+            replacement = master.generation()
+            assert replacement is not original
+            with replacement.open_sftp(5) as sftp:
+                assert sftp.listdir(REMOTE_ROOT) == []
+            assert _established_ssh_connections(remote, member) == 1
+            assert _established_ssh_connections(remote, jump) == 1
+            assert _accepted_logins(remote, member) - member_before == 2
+            assert _accepted_logins(remote, jump) - jump_before == 2
+    finally:
+        master.close()
+    assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+    assert _wait_for(lambda: _established_ssh_connections(remote, jump) == 0)
+
+
+def test_openssh_master_exits_when_mount_process_is_killed(remote):
+    member = remote.limited
+    owner_script = """
+import sys
+from storage.backends.openssh import OpenSSHMaster
+
+owner = OpenSSHMaster(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4])
+generation = owner.generation()
+with generation.open_sftp(5):
+    print(*(option.split('=', 1)[1] for option in generation.attach_options()
+            if option.startswith('ControlPath=')), flush=True)
+    sys.stdin.read()
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    with subprocess.Popen(
+        [sys.executable, "-c", owner_script, REMOTE_USER, member.host,
+         str(member.port), str(remote.key_path)], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, env=env, text=True,
+    ) as owner:
+        try:
+            poller = select.poll()
+            poller.register(owner.stdout, select.POLLIN)
+            assert poller.poll(15_000), "the mount fixture never started its master"
+            control_path = owner.stdout.readline().strip()
+            assert control_path and Path(control_path).is_socket()
+            assert _established_ssh_connections(remote, member) == 1
+        finally:
+            owner.kill()
+            owner.wait(timeout=5)
+    assert _wait_for(lambda: _established_ssh_connections(remote, member) == 0)
+    assert _wait_for(lambda: not Path(control_path).parent.exists())
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["shared", "own-connections"])

@@ -78,6 +78,7 @@ class ResolvedMountConfig:
     # validates either form when the mount starts.
     streaming_read_ahead_window: Optional[Union[str, int]] = None
     progressive_listings: bool = False
+    ssh_transport: str = "paramiko"
 
     @property
     def member_specs(self) -> Tuple[str, ...]:
@@ -95,6 +96,7 @@ class ResolvedMemberConfig:
     member_display_names: Tuple[Optional[str], ...] = ()
     # The profile's mountpoint as configured; None without a profile.
     mountpoint: Optional[str] = None
+    ssh_transport: str = "paramiko"
 
 
 def default_mount_config_paths() -> Tuple[Path, ...]:
@@ -350,6 +352,7 @@ def create_storage_members(
     member_names: Optional[Sequence[str]] = None,
     display_names: Optional[Sequence[Optional[str]]] = None,
     bulk_capacity_wait_timeout: Optional[float] = None,
+    ssh_transport: str = "paramiko",
 ):
     backends = {}
     resolved_names = tuple(member_names) if member_names is not None else _default_member_names(member_specs)
@@ -396,7 +399,9 @@ def create_storage_members(
                         key_filename=key_file,
                         speed_priority=priority,
                         transport_registry=transport_registry,
-                        control_sockets=shared_control_sockets(),
+                        ssh_transport=ssh_transport,
+                        port=None if ssh_transport == "openssh" else 22,
+                        control_sockets=(shared_control_sockets() if ssh_transport == "paramiko" else None),
                         bulk_capacity_wait_timeout=bulk_capacity_wait_timeout,
                     )
                     backend.display_name = labels[index]
@@ -414,6 +419,8 @@ def create_storage_members(
                         key_filename=key_file,
                         speed_priority=priority,
                         transport_registry=transport_registry,
+                        ssh_transport=ssh_transport,
+                        port=None if ssh_transport == "openssh" else 22,
                         bulk_capacity_wait_timeout=bulk_capacity_wait_timeout,
                     )
                     backend.display_name = labels[index]
@@ -512,6 +519,7 @@ def resolve_member_configuration(
             member_specs=resolved_specs,
             member_names=_default_member_names(resolved_specs),
             key_file=key_file or settings["key_file"],
+            ssh_transport=settings["ssh_transport"],
             cache_root=(cache_root or Path(settings["cache"])).resolve(),
             profile_name=profile_name,
             profile_source=profile_source,
@@ -551,7 +559,13 @@ def _mount_profile_settings(config_profile: Dict[str, Any], profile_name: str) -
     remote_entries = [(spec, label) for spec, label in entries if spec.startswith(("ssh://", "rsync://"))]
     config_backing_paths = tuple(spec for spec, _ in local_entries)
     config_remote = tuple(spec for spec, _ in remote_entries)
+    ssh_transport = _optional_profile_string(config_profile, "ssh_transport", profile_name)
+    if ssh_transport is None:
+        ssh_transport = "paramiko"
+    if ssh_transport not in ("paramiko", "openssh"):
+        raise click.ClickException(f"Mount profile '{profile_name}' ssh_transport must be 'paramiko' or 'openssh'")
     return {
+        "ssh_transport": ssh_transport,
         "mountpoint": _require_profile_string(config_profile, "mountpoint", profile_name),
         "cache": _require_profile_string(config_profile, "cache", profile_name),
         "cache_size": _optional_profile_string(config_profile, "cache_size", profile_name),
@@ -705,6 +719,7 @@ def resolve_mount_configuration(
     progressive_listings: Optional[bool] = None,
 ) -> ResolvedMountConfig:
     config_values = {
+        "ssh_transport": "paramiko",
         "mountpoint": None,
         "cache": None,
         "cache_size": None,
@@ -838,6 +853,7 @@ def resolve_mount_configuration(
     )
 
     return ResolvedMountConfig(
+        ssh_transport=config_values["ssh_transport"],
         max_download_workers=download_worker_limit,
         obsolete_streaming_limits=ignored,
         mountpoint=mountpoint,
