@@ -60,6 +60,10 @@ class CommandTimeout(socket.timeout):
     pool treats it as any other timeout."""
 
 
+class CommandChannelClosed(EOFError):
+    """A command channel closed without EOF or an exit status."""
+
+
 class MemberUnavailable(ConnectionError):
     """The pool could not serve a request: the member is down, closed, its
     reconnect is in progress, or no channel came free in time.
@@ -127,7 +131,7 @@ class _Verdict(enum.IntEnum):
 def _verdict(exc: Optional[BaseException]) -> _Verdict:
     if exc is None or isinstance(exc, MemberUnavailable):
         return _Verdict.HEALTHY
-    if isinstance(exc, socket.timeout):
+    if isinstance(exc, (socket.timeout, CommandChannelClosed)):
         return _Verdict.PROBE
     if isinstance(exc, EOFError):
         return _Verdict.TRANSPORT
@@ -451,17 +455,13 @@ def run_channel_command(chan, command: str, remaining) -> Tuple[int, bytes]:
         if transport is not None and transport.is_active():
             raise CommandTimeout(str(exc)) from exc
         raise
-    if (transport is not None and not transport.is_active()) or (
-        status == -1 and not getattr(chan, "eof_received", True)
-    ):
-        # paramiko closes the channels of a transport that died: recv
-        # returns b"" and the status event fires with no exit status.
-        # It does so before it marks the transport inactive, so a reader
-        # woken in between sees it active; a server that closed the
-        # channel itself sent EOF first. Not an answer from the member.
-        # (A transport that dies just after a command finished turns
-        # its answer into this error too: a retry, the safe direction.)
+    if transport is not None and not transport.is_active():
         raise EOFError("the transport closed during the command")
+    if status == -1 and not getattr(chan, "eof_received", True):
+        # A peer can close just this channel. Paramiko can also wake
+        # channel readers before it marks a dying transport inactive.
+        # The pool probes the generation to distinguish these cases.
+        raise CommandChannelClosed("the command channel closed without an exit status")
     return status, b"".join(chunks)
 
 

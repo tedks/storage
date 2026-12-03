@@ -27,7 +27,7 @@ from storage.backends.base import (
 )
 from storage.backends.ssh import SSHBackend, SSHTransportRegistry
 from storage.backends.ssh_pool import (
-    BulkCapacityCancelled, BulkCapacityTimeout, CommandTimeout,
+    BulkCapacityCancelled, BulkCapacityTimeout, CommandChannelClosed, CommandTimeout,
     MemberConnection, MemberUnavailable,
     is_connection_error,
 )
@@ -2737,19 +2737,45 @@ class TestSSHBackendOnThePool(_BackendTestCase):
             with self.assertRaises(EOFError):
                 backend.get_fast_checksum("/movie.bin", allow_download=False)
 
-    def test_run_command_woken_before_the_transport_is_marked_dead(self):
-        # paramiko closes the channel before it clears active: no exit
-        # status, no EOF from the server, transport still "active".
+    def test_checksum_probes_after_command_channel_closes_without_status(self):
         self.server.exec_handler = lambda _cmd: (-1, b"")
-        backend = self._new_backend()
 
-        def closed_without_eof(chan, size):
-            chan.eof_received = False
-            return b""
+        for answers in (True, False):
+            with self.subTest(transport_answers=answers):
+                backend = self._new_backend()
+                pool = backend._pool
+                holder = _Holder(pool)
+                try:
+                    transport = self.server.transport
+                    generation = pool.snapshot()["generation"]
+                    sibling = holder.lease.client.get_channel()
+                    probes = []
 
-        with patch.object(_FakeChannel, "recv", closed_without_eof):
-            with self.assertRaises(EOFError):
-                backend._pool.run_command("xxh128sum /data/movie.bin", 5.0)
+                    def probe(timeout):
+                        probes.append(timeout)
+                        if not answers:
+                            raise socket.timeout("probe received no reply")
+
+                    def closed_without_eof(chan, size):
+                        chan.eof_received = False
+                        chan.close()
+                        # Paramiko still reports active for both a channel
+                        # close and the early phase of transport teardown.
+                        transport.open_hook = probe
+                        return b""
+
+                    with patch.object(_FakeChannel, "recv", closed_without_eof):
+                        with self.assertRaises(CommandChannelClosed):
+                            backend.get_fast_checksum("/movie.bin", allow_download=False)
+                    self.assertEqual(probes, [pool.connect_timeout])
+                    self.assertEqual(transport.is_active(), answers)
+                    self.assertEqual(sibling.closed, not answers)
+                    if answers:
+                        self.assertEqual(pool.snapshot()["generation"], generation)
+                        self.assertEqual(transport.open_channels, [sibling])
+                        sibling._check()
+                finally:
+                    holder.release()
 
     def test_remote_checksum_and_xattrs_close_their_exec_channels(self):
         digest = "0123456789abcdef0123456789abcdef"
