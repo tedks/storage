@@ -14,8 +14,8 @@ type: bugfix
 component: cache
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: in_progress
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-11-28T08:53:29-00:00
 references: []
 log_events:
@@ -43,3 +43,8 @@ log_events:
   who: Ted Smith
   what: started
   comment: ""
+- time: 2026-12-03T01:50:20-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: 'Merged via PR #190 at cc36a8c after both FUSE loops, source and offline
+    continuity regressions, required council and lead, and 49 exact gates plus CLI.'
