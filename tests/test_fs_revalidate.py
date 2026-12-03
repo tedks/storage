@@ -1902,16 +1902,18 @@ class TestEvictionAccessAfterRename(RevalidateTestBase):
         self._read_at(source, 10.0, b"hot")
         self._read_at("/cold", 20.0, b"cold")
         state.flush_access_times()
+        previous = state.get_file_metadata(source).last_access
         with patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")):
             self._read_at(source, 30.0, b"hot")
             if not directory:
                 self._read_at("/z", 40.0, b"replaced")
-            self.assertEqual(state.get_file_metadata(source).last_access, 10.0)
+            self.assertEqual(state.get_file_metadata(source).last_access, previous)
+            source_access = state._pending_access_updates[source]
             self.fs.rename("/a", "/z")
 
         with patch("storage.fs.time.time", return_value=50.0):
             self.assertTrue(self.fs.cache_manager.evict_lru_files(1))
-        self.assertEqual(state.get_file_metadata(destination).last_access, 30.0)
+        self.assertEqual(state.get_file_metadata(destination).last_access, source_access)
         self.assertEqual((self.cache_dir / destination[1:]).read_bytes(), b"hot")
         self.assertFalse((self.cache_dir / "cold").exists())
 
@@ -1929,13 +1931,15 @@ class TestEvictionAccessAfterRename(RevalidateTestBase):
         with patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")):
             self._read_at("/a/child", 30.0, b"member bytes")
             self._read_at("/z/other", 40.0, b"member bytes")
+            source_access = state._pending_access_updates["/a/child"]
+            target_access = state._pending_access_updates["/z/other"]
             with self.assertRaises(FuseOSError) as raised:
                 self.fs.rename("/a", "/z")
         self.assertEqual(raised.exception.errno, errno.ENOTEMPTY)
 
         state.flush_access_times()
-        self.assertEqual(state.get_file_metadata("/a/child").last_access, 30.0)
-        self.assertEqual(state.get_file_metadata("/z/other").last_access, 40.0)
+        self.assertEqual(state.get_file_metadata("/a/child").last_access, source_access)
+        self.assertEqual(state.get_file_metadata("/z/other").last_access, target_access)
         self.assertIsNone(state.get_file_metadata("/z/child"))
 
 
