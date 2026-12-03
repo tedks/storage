@@ -567,17 +567,29 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         old = namespace._stat_memo[path][None]
         real_hints = namespace.read_source_hints
 
-        def publish_new_stat_before_hints(resolved):
+        def publish_new_stat():
             now = time.monotonic()
             attrs = dict(old.attrs, st_size=member_file.stat().st_size)
             namespace._stat_memo_put(path, None, attrs, namespace._stat_epoch,
                                       _Observation(now, now), "backend1")
+
+        def publish_before_separate_hint_read(resolved):
+            publish_new_stat()
             return real_hints(resolved)
 
-        # Simulate a concurrent stat committing exactly between the old
-        # separate memo read and hint validation in the kernel lookup.
-        with patch.object(namespace, "read_source_hints", side_effect=publish_new_stat_before_hints):
-            self.assertEqual(self.fs.getattr(path)["st_size"], len(b"new verified content"))
+        # An independent hint read let a concurrent stat validate older
+        # bytes. One coherent read may still answer the earlier genuine
+        # miss before the new stat commits. It cannot return the old size.
+        with patch.object(namespace, "read_source_hints", side_effect=publish_before_separate_hint_read):
+            try:
+                attrs = self.fs.getattr(path)
+            except FuseOSError as exc:
+                self.assertEqual(exc.errno, errno.ENOENT)
+            else:
+                self.assertEqual(attrs["st_size"], len(b"new verified content"))
+
+        publish_new_stat()
+        self.assertEqual(self.fs.getattr(path)["st_size"], len(b"new verified content"))
 
     def test_overlapping_member_miss_and_stat_force_lookup_and_stream_probes(self):
         namespace = self.fs.namespace
