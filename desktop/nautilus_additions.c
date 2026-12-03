@@ -190,14 +190,28 @@ static guint64 root_mount_id(int root)
     return info.stx_mnt_id;
 }
 
-static guint64 baseline_mount_id(const char *mount)
+static gboolean directory_in_root(int root, const char *relative, gboolean cached_only)
+{
+    struct open_how how = {
+        .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV | RESOLVE_BENEATH |
+                   (cached_only ? RESOLVE_CACHED : 0),
+    };
+    int directory = syscall(SYS_openat2, root, relative, &how, sizeof(how));
+    if (directory < 0)
+        return FALSE;
+    close(directory);
+    return TRUE;
+}
+
+static guint64 baseline_mount_id(const char *mount, const char *relative)
 {
     // The owning context may use cached path components and a mount ID.
     // No FUSE lookup, statfs or xattr belongs on this path.
     int root = open_root(mount, TRUE);
     if (root < 0)
         return 0;
-    guint64 id = root_mount_id(root);
+    guint64 id = directory_in_root(root, relative, TRUE) ? root_mount_id(root) : 0;
     close(root);
     return id;
 }
@@ -209,17 +223,8 @@ static int open_current_root(const Subscription *sub)
     int root = open_root(sub->mount, FALSE);
     if (root < 0)
         return -1;
-    if (root_mount_id(root) == sub->mount_id) {
-        struct open_how how = {
-            .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
-            .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV | RESOLVE_BENEATH,
-        };
-        int directory = syscall(SYS_openat2, root, sub->relative, &how, sizeof(how));
-        if (directory >= 0) {
-            close(directory);
-            return root;
-        }
-    }
+    if (root_mount_id(root) == sub->mount_id && directory_in_root(root, sub->relative, FALSE))
+        return root;
     close(root);
     return -1;
 }
@@ -485,16 +490,18 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     guint64 id = 0;
     gint64 attached = g_get_monotonic_time();
     const char *relative = NULL;
+    const char *virtual_path = NULL;
     if (path != NULL && mount[0] == '/' && base >= 2 && g_str_has_prefix(path, mount) &&
         (path[base] == '/' || path[base] == '\0')) {
-        relative = path[base] == '\0' ? "/" : path + base;
-        if (base > MAX_PATH_BYTES || strlen(relative) > MAX_PATH_BYTES ||
+        virtual_path = path[base] == '\0' ? "/" : path + base;
+        relative = virtual_path[1] == '\0' ? "." : virtual_path + 1;
+        if (base > MAX_PATH_BYTES || strlen(virtual_path) > MAX_PATH_BYTES ||
             socket[0] != '/' || strlen(socket) > 107) {
             g_warning("Storage desktop additions stopped: mount, directory or endpoint exceeds supported limits");
         } else {
-            id = baseline_mount_id(mount);
+            id = baseline_mount_id(mount, relative);
             if (id == 0)
-                g_warning("Storage desktop additions stopped: could not capture a unique baseline mount ID");
+                g_warning("Storage desktop additions stopped: could not verify the directory and unique baseline mount ID");
         }
     }
 
@@ -512,9 +519,9 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     g_weak_ref_init(&sub->monitor, monitor);
     sub->directory = g_object_ref(file);
     sub->mount = g_strdup(mount);
-    sub->relative = g_strdup(path[base] == '\0' ? "." : path + base + 1);
+    sub->relative = g_strdup(relative);
     sub->mount_hex = hex_encode(mount);
-    sub->directory_hex = hex_encode(relative);
+    sub->directory_hex = hex_encode(virtual_path);
     sub->endpoint = g_strdup(socket);
     sub->attached = attached;
     sub->mount_id = id;

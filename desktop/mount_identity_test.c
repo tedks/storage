@@ -1,6 +1,7 @@
 /* Exercise the native worker and actual Unix socket without a FUSE mount. */
 #include "nautilus_additions.c"
 
+#include <errno.h>
 #include <stdarg.h>
 
 static const char live_generation[] = "11111111111111111111111111111111";
@@ -13,6 +14,7 @@ static guint root_opens;
 static guint64 replacement_on_root_open;
 static gboolean change_generation_on_root_open;
 static gboolean legacy_mount_ids;
+static gboolean nested_directory_at_baseline;
 
 long __real_syscall(long number, ...);
 
@@ -35,6 +37,14 @@ long __wrap_syscall(long number, ...)
                 resolved_mount = replacement_on_root_open;
             if (change_generation_on_root_open)
                 resolved_generation = old_generation;
+        }
+    } else if (how->resolve & RESOLVE_CACHED) {
+        g_assert_cmpuint(how->resolve, ==, RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV |
+                                          RESOLVE_BENEATH | RESOLVE_CACHED);
+        if (nested_directory_at_baseline) {
+            g_assert_cmpstr(path, ==, "nested");
+            errno = EXDEV;
+            return -1;
         }
     }
     return __real_syscall(number, directory, path, how, size);
@@ -132,13 +142,23 @@ int main(void)
     g_autofree char *mount_hex = hex_encode(mount);
 
     legacy_mount_ids = TRUE;
-    g_assert_cmpuint(baseline_mount_id(mount), ==, 0);
+    g_assert_cmpuint(baseline_mount_id(mount, "."), ==, 0);
     legacy_mount_ids = FALSE;
+
+    // The same relative path may look valid by the time the worker runs.
+    g_autofree char *nested = g_build_filename(mount, "nested", NULL);
+    g_assert_cmpint(mkdir(nested, 0700), ==, 0);
+    nested_directory_at_baseline = TRUE;
+    g_assert_cmpuint(baseline_mount_id(mount, "nested"), ==, 0);
+    nested_directory_at_baseline = FALSE;
+    g_assert_cmpuint(baseline_mount_id(mount, "nested"), ==, 17);
+    g_assert_cmpint(rmdir(nested), ==, 0);
+
     Subscription sub = {
         .mount = mount, .mount_hex = mount_hex, .relative = ".", .directory_hex = "2f",
-        .endpoint = endpoint, .attached = 42, .mount_id = baseline_mount_id(mount),
+        .endpoint = endpoint, .attached = 42, .mount_id = baseline_mount_id(mount, "."),
     };
-    g_assert_cmpuint(baseline_opens, ==, 2);
+    g_assert_cmpuint(baseline_opens, ==, 4);
     g_assert_cmpuint(sub.mount_id, ==, 17);
 
     // Replaced before the first worker got any mount or cursor from the socket.
