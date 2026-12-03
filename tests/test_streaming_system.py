@@ -400,8 +400,9 @@ with open(path, "rb") as source:
 """
         result = subprocess.run(
             [sys.executable, "-I", "-c", reader, str(self.mount_dir / name)],
-            check=True, capture_output=True, timeout=MOUNTED_STEP_TIMEOUT,
+            capture_output=True, timeout=MOUNTED_STEP_TIMEOUT,
         )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(len(result.stdout), len(payload))
         self.assertEqual(result.stdout, payload)
 
