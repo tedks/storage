@@ -2237,24 +2237,31 @@ class TestEvictionSkipsStaleClean(unittest.TestCase):
         self.assertFalse(cold.exists())
         self.assertFalse(hot.exists())
 
-    def test_pressure_dry_run_does_not_count_a_rewound_candidate_twice(self):
+    def test_pressure_dry_run_does_not_count_a_late_access_twice(self):
         cold = self._clean_cached("cold.txt", b"cold", last_access=100.0)
         kept = self._clean_cached("kept.txt", b"kept", last_access=110.0)
         self._record_member_copy("/cold.txt")
         self._fill_cache()
         manager = self.cache_manager
+        with patch("storage.state.time.time", return_value=120.0):
+            stamp = self.state_manager.access_stamp()
+        published = False
 
         @contextmanager
         def guard(path):
-            # The next page sees the clock step and rewinds past cold.
-            if path == "/cold.txt":
-                clock.return_value = 50.0
+            nonlocal published
             yield True
+            if path == "/cold.txt" and not published:
+                # The read was stamped before the walk's cutoff, but it
+                # reaches the index after the dry run measured this file.
+                self.state_manager.update_access_time(path, accessed_at=stamp)
+                self.state_manager._flush_access_updates(force=True)
+                published = True
 
-        with patch("storage.state.time.time", return_value=200.0) as clock, \
-                patch.object(self.state_manager, "WRITE_BATCH_SIZE", 1), \
+        with patch.object(self.state_manager, "WRITE_BATCH_SIZE", 1), \
                 patch.object(manager, "path_guard", guard):
             self.assertFalse(manager.ensure_space(2 * manager.block_size))
+        self.assertTrue(published)
         self.assertTrue(cold.exists())
         self.assertTrue(kept.exists())
 
