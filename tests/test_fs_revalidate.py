@@ -2731,6 +2731,37 @@ class TestRefreshRound5(RevalidateTestBase):
         self.fs.chmod(path, 0o644)
         self.fs.release(path, self.fs.open(path, os.O_RDWR))
 
+    def test_unreadable_imported_mode_refuses_cached_admission(self):
+        path = "/f.txt"
+        source = self.rewrite_member("f.txt", b"original", mtime=1_000_000_000)
+        source.chmod(0o644)
+        self.assertEqual(self.read_through(path), b"original")
+        source.chmod(0o444)
+        self.age_checks()
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "f.txt"
+        getxattr = os.getxattr
+        record = getxattr(cached, MEMBER_ATTRS_XATTR)
+        self.assertEqual(stat.S_IMODE(json.loads(record)["attrs"]["st_mode"]), 0o444)
+        self.restart()
+        self.member.set_available(False)
+
+        def unreadable(target, name, *args, **kwargs):
+            if target == cached and name == MEMBER_ATTRS_XATTR:
+                raise OSError(errno.EIO, "cannot examine the persisted member mode")
+            return getxattr(target, name, *args, **kwargs)
+
+        with patch.object(os, "getxattr", side_effect=unreadable):
+            for flags in (os.O_RDONLY, os.O_RDWR, os.O_RDWR | os.O_TRUNC):
+                with self.subTest(flags=flags):
+                    self.assert_errno(errno.EIO, self.read_through, path, flags)
+            with self.subTest(operation="truncate"):
+                self.assert_errno(errno.EIO, self.fs.truncate, path, 0)
+        self.assertEqual(cached.read_bytes(), b"original")
+        self.assertEqual(getxattr(cached, MEMBER_ATTRS_XATTR), record)
+        self.assertEqual(self.read_through(path), b"original")
+        self.assert_errno(errno.EACCES, self.fs.open, path, os.O_RDWR)
+
     def test_ns_only_baseline_refetches_an_older_same_size_version_after_restart(self):
         real_stat = self.member.stat
 
