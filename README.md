@@ -253,40 +253,79 @@ a 2 GiB file, a 1 MiB contiguous read opens a speculative window of up to
 4 MiB after that span, while a contiguous read of about 614.4 MiB
 (644,245,095 bytes) qualifies the file to keep downloading after close.
 
-Streaming read-ahead and retained fills share an adaptive pool of up to
-`max_download_workers` (`--max-download-workers`, default 4, range 1–32).
-Workers start when chunks are runnable and retire after 30 idle seconds.
+Streaming read-ahead and retained fills share an adaptive pool. Workers
+start as chunks become runnable and retire after 30 idle seconds. By
+default the pool grows with demand up to each member's own limit: bulk
+SFTP capacity for SSH and rsync members, and four workers for a local
+member, which sets no limit of its own. Set `max_download_workers`
+(`--max-download-workers`) to a positive integer to throttle background
+transfers across the mount instead; that number then bounds local
+members too.
 Each worker takes one chunk before checking the queue again. Files with
 open readers take precedence, with a turn for a waiting closed file
 after four reader turns. Reopening a retained fill gives it reader
 priority and reuses the bytes it already has.
 
-`max_streaming_sessions` (`--max-streaming-sessions`, default 8) limits new
-streaming sessions when that many distinct files have open readers. A new
-open above that limit uses the whole-file cache path. Opening a file that
-already has a session (a second reader, or reopening a retained fill)
-joins that session and is exempt from the limit, since it adds no partial. A separate
-`max_retained_streaming_sessions` (`--max-retained-streaming-sessions`,
-default 64) limits unfinished fills that continue after the last close.
-Each retains one partial inode and descriptor. The file's entire length
-counts against `cache_size`, even while the partial is sparse. When the
-retained limit is full, the newest close discards its incomplete partial.
-Set the retained limit to 0 to discard every incomplete fill on last close.
-Lowering the retained limit on a live mount lets the fills already retained
-finish. Readers come first: a new reader that would fit but for retained
-fills discards the one with the fewest bytes to get its session. If the
-cache cannot make enough space for a new reader, or for a whole-file fill
-(a write-open of an uncached file, an open that gets no streaming session),
-it discards unfinished retained fills to make room, fewest bytes first. If no
-download worker can start, a closed fill is discarded rather than retained,
-and so is a file that has every byte: only a worker confirms a file with
-its member before publishing it, so the next open fetches it again.
+No setting limits how many files stream at once or how many fills are
+retained. The old mount settings `max_streaming_sessions` and
+`max_retained_streaming_sessions` are obsolete; existing profiles still
+load and warn that the settings are ignored. Two resources bound
+streaming instead:
 
-All three limits are checked when the mount configuration loads: an
-integer from 1 to 1024 for `max_streaming_sessions`, 0 to 1024 for
-`max_retained_streaming_sessions` and 1 to 32 for `max_download_workers`.
-Values outside those ranges are rejected. Earlier versions silently raised
-a `max_streaming_sessions` of 0 or less to 1 and had no upper bound.
+- Cache space. A cold streaming open is admitted against `cache_size`
+  for the file's full length, even while the partial is still sparse. If
+  the cache cannot make that much room, even after discarding unfinished
+  retained fills, the open fails with `ENOSPC`; it does not fall back to
+  a whole-file copy.
+- Descriptors. Each streaming file holds one descriptor on its partial
+  while it fills, with or without readers, and each open handle holds
+  another. At mount the soft `RLIMIT_NOFILE` is raised to the hard limit
+  (logged; a failure to raise it is logged and the mount continues).
+  Processes the mount starts (recompute commands, `ssh`, `rsync`) inherit
+  the raised limit; a program that still uses `select(2)` cannot handle
+  descriptors numbered 1024 or above. A fill is not retained after its
+  last close once streaming descriptors reach half the soft limit; it is
+  discarded as an unqualified one is. A mount that reaches the limit
+  anyway returns `EMFILE` from opens. A reader's descriptor is opened on
+  its download's own file through `/proc/self/fd`, so streaming needs
+  procfs mounted in the mount's namespace; without it streaming opens
+  fail with `EIO` (logged).
+
+On range-capable reads, a storage or member error returns its errno to
+the caller; a file that disappears from its member during a read returns
+`ESTALE`. A new open of a file whose streaming download failed starts a
+fresh download instead of returning the old error. Readers still holding
+the failed download keep its bytes and its error; its partial, unlinked,
+stays charged against `cache_size` and counted among streaming
+descriptors until they close. A failed download keeps the contiguous
+prefix it fetched in the cache for files that were never cached whole.
+A canonical read-only open can read an already cached prefix while its
+source member reports unavailable. When that member is available, the
+open refills the file through streaming or a whole-file copy. An open
+that needs to replace a prefix returns `EAGAIN` while another descriptor
+holds it. Write opens, truncation, and changes to timestamps, mode, or
+ownership return `EROFS` until a read-only open refills the file. Storage
+preserves prefixes whose marker predates
+write protection or whose recorded stat has changed. They remain
+readable while all members report unavailable. With an available member,
+opening one returns `EIO` and leaves the local bytes in place. Those bytes
+require a separate recovery decision about which content to keep. If a prefix
+marker cannot be read because of an I/O or permission error, a write
+open or truncate fails without changing the bytes.
+A missing or failing source goes through the usual recompute and open
+error handling. Recomputing a file moves such a prefix
+aside while the command runs and puts it back if the command produces no
+file. A prefix that cannot be put back stays beside its path, counts
+toward the cache size, and is removed by the restart sweep. Losing it
+loses no writes because only known-clean prefixes can be set aside.
+A recomputable file whose members cannot be reached is recomputed. A selected member without
+range support uses the whole-file cache path, as do write opens and opens
+with streaming disabled.
+
+Cache pressure discards unfinished retained fills, fewest bytes first,
+to admit a reader or a whole-file copy.
+When no worker can start, a readerless fill is discarded. A worker must
+confirm even a fully fetched file with its member before publishing it.
 
 SSH read-ahead and retained fills use bulk SFTP capacity, as do rsync
 members' range reads. A worker claims bytes only after getting a bulk
@@ -604,7 +643,7 @@ mountpoint string as written, so they agree on such a spelling.
 ```bash
 storage control --profile media
 storage control --profile media --config ./storage.toml get
-storage control --cache '/var/cache/my media' set --max-streaming-sessions 4 --max-download-workers 2
+storage control --cache '/var/cache/my media' set --max-download-workers 2
 storage control --profile media set --streaming-keep-after-close 'all:32M,30%' --streaming-read-ahead-window 4M
 storage control --profile media downloads
 storage control --profile media cancel 474b595adc054281bced844067939d97
@@ -621,9 +660,7 @@ streaming downloads independently of background sync.
 
 | Live limit | Range | Effect |
 | --- | --- | --- |
-| `--max-streaming-sessions` | 1–1024 | Concurrent streaming files with readers. Additional cold opens fall back to a whole-file fetch. |
-| `--max-retained-streaming-sessions` | 0–1024 | Reader-free downloads retained after close. Set to `0` to discard unfinished downloads at future last closes. Existing retained downloads can finish. |
-| `--max-download-workers` | 1–32 | Ceiling for background download workers. When lowered, transfers in progress finish their current chunks before the lower cap applies. |
+| `--max-download-workers` | Positive integer or `auto` | Optional background transfer throttle. In-progress chunks finish when the throttle is lowered. Use `auto` to restore demand-driven growth. |
 | `--streaming-keep-after-close` | Sizes and percentages | Re-evaluates open, unqualified files using the read spans already observed. Files that qualify stay qualified for that download. |
 | `--streaming-read-ahead-window` | Non-negative size | Speculative window before qualification. A background range request already in flight can finish under the previous window. |
 

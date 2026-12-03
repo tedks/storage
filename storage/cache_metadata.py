@@ -373,6 +373,21 @@ PARTIAL_SUFFIX = ".storage.partial"
 # whole file. A whole-file fetch clears it from its copy (a member file may
 # carry it from an older copy that kept xattrs).
 PREFIX_XATTR = "user.storage.prefix"
+
+
+def streaming_prefix_marker(source: str, local: os.stat_result) -> bytes:
+    return f"2:{local.st_size}:{local.st_mtime_ns}:{source}".encode()
+
+
+def streaming_prefix_source(marker: bytes, local: os.stat_result) -> Optional[str]:
+    """Return the source of a known-clean prefix whose backing stat still matches."""
+    basis = f"2:{local.st_size}:{local.st_mtime_ns}:".encode()
+    if not marker.startswith(basis):
+        return None
+    try:
+        return marker[len(basis):].decode() or None
+    except UnicodeError:
+        return None
 _INTERNAL_CACHE_SUFFIXES = (
     PARTIAL_SUFFIX,
 )

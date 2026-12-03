@@ -8,6 +8,7 @@ streaming stays healthy under sustained reads and does not regress to the
 
 import errno
 import hashlib
+from contextlib import ExitStack
 import json
 import logging
 import queue
@@ -22,10 +23,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fuse import FuseOSError
+
 from storage.backends.local import LocalBackend
+from storage.cache_metadata import PREFIX_XATTR
 from storage.control import canonical_mountpoint
 from storage.fs import StorageFS
 from tests.fuse_mount import run_fuse, stop_fuse
+
+CONTROL_REQUEST_TIMEOUT = 30
 
 
 # Only a backstop for a test that never releases a held read: the test and
@@ -276,6 +282,10 @@ class TestStreamingSystemRegression(unittest.TestCase):
         (self.backend_dir / "recording 演奏.bin").write_bytes(self.payload)
         (self.backend_dir / "second file.bin").write_bytes(self.payload)
 
+        self.reader_payload = os.urandom(768 * 1024)
+        for index in range(10):
+            (self.backend_dir / f"reader-{index}.bin").write_bytes(self.reader_payload)
+
         self.backend = SlowRemoteLoopbackBackend("remote0", str(self.backend_dir), range_delay=0.003)
         self.fs = StorageFS(
             cache_root=self.cache_dir,
@@ -286,8 +296,10 @@ class TestStreamingSystemRegression(unittest.TestCase):
             start_sync=False,
             streaming_reads=True,
             streaming_chunk_size=64 * 1024,
-            max_streaming_sessions=4,
             mountpoint=canonical_mountpoint(str(self.mount_dir)),
+            # Automatic, as a profile that sets no max_download_workers mounts
+            # (tests/test_cli_mount.py checks the obsolete slot settings).
+            max_download_workers=None,
         )
 
         self.mount_thread = threading.Thread(
@@ -348,6 +360,52 @@ class TestStreamingSystemRegression(unittest.TestCase):
 
         return json.loads(raw.decode("utf-8"))
 
+    def test_cached_prefix_reopen_reads_to_member_eof(self):
+        name = "prefix.bin"
+        path = "/" + name
+        payload = b"p" * 4096 + b"tail" * 8192
+        (self.backend_dir / name).write_bytes(payload)
+        cache_path = self.cache_dir / name
+        partial = self.cache_dir / (name + self.fs._PARTIAL_SUFFIX)
+        read_file = self.backend.read_file
+
+        def disconnect_after_prefix(virtual_path, offset, size):
+            if offset >= 4096:
+                raise OSError(errno.EHOSTUNREACH, "synthetic member read failure")
+            return read_file(virtual_path, offset, size)
+
+        with patch.object(self.backend, "read_file", side_effect=disconnect_after_prefix):
+            fd = self.fs.open(path, os.O_RDONLY)
+            try:
+                self.assertEqual(self.fs.read(path, 4096, 0, fd), payload[:4096])
+                with self.assertRaises(FuseOSError):
+                    self.fs.read(path, 4096, 4096, fd)
+            finally:
+                self.fs.release(path, fd)
+            self.assertTrue(self._wait_for(lambda: cache_path.exists() and not partial.exists()))
+            self.assertEqual(cache_path.read_bytes(), payload[:4096])
+            self.assertIn(PREFIX_XATTR, os.listxattr(cache_path))
+
+        self.assertTrue(self.backend.is_available())
+        # A preceding stat can put the short size in the kernel. Use the
+        # mount's normal buffered open and sequential reads across that EOF.
+        reader = """
+import os
+import sys
+
+path = sys.argv[1]
+os.stat(path)
+with open(path, "rb") as source:
+    sys.stdout.buffer.write(source.read())
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", reader, str(self.mount_dir / name)],
+            capture_output=True, timeout=MOUNTED_STEP_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(len(result.stdout), len(payload))
+        self.assertEqual(result.stdout, payload)
+
     def test_streaming_seek_and_reopen_during_prefetch(self):
         """
         Reproduce mpv-like access:
@@ -406,10 +464,57 @@ class TestStreamingSystemRegression(unittest.TestCase):
         if stream_state is not None:
             self.assertNotIn(stream_state.get("status"), {"error", "failed"})
 
+    def test_legacy_eight_slots_do_not_limit_open_readers_or_preempt_a_transfer(self):
+        manager = self.fs._streaming_manager
+        manager.update_download_limits(max_download_workers=1)
+        blocked = threading.Event()
+        resume = threading.Event()
+        self.backend.hold_past = ("reader-0.bin", 256 * 1024, blocked, resume)
+        with patch.object(self.backend, "background_range_capacity", return_value=1), \
+                patch.object(self.backend, "copy_to_local") as copies, ExitStack() as handles:
+            try:
+                first = handles.enter_context(open(self.mount_dir / "reader-0.bin", "rb", buffering=0))
+                self.assertEqual(first.read(128 * 1024), self.reader_payload[:128 * 1024])
+                self.assertTrue(blocked.wait(timeout=5), "first speculative transfer never reached barrier")
+                for index in range(1, 10):
+                    other = handles.enter_context(open(self.mount_dir / f"reader-{index}.bin", "rb", buffering=0))
+                    self.assertEqual(os.pread(other.fileno(), 4096, 512 * 1024),
+                                     self.reader_payload[512 * 1024:516 * 1024])
+                stats = self.fs._streaming_stats_snapshot()
+                self.assertEqual(stats["active_reader_sessions"], 10)
+                self.assertEqual(stats["download_workers_running"], 1)
+                self.assertEqual(stats["streaming_fallback_opens"], 0)
+                copies.assert_not_called()
+            finally:
+                resume.set()
+
+    def test_staging_enospc_fails_open_and_leaves_the_next_attempt_clean(self):
+        path = self.mount_dir / "reader-0.bin"
+        real_truncate = os.ftruncate
+
+        def refuse_staging(fd, size):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")).name.startswith(".storage-staging-"):
+                raise OSError(errno.ENOSPC, "synthetic disk allocation failure")
+            return real_truncate(fd, size)
+
+        with patch("storage.streaming.os.ftruncate", side_effect=refuse_staging), \
+                patch.object(self.backend, "copy_to_local") as copies:
+            with self.assertRaises(OSError) as error:
+                path.open("rb")
+            self.assertEqual(error.exception.errno, errno.ENOSPC)
+            copies.assert_not_called()
+        self.assertEqual(list(self.cache_dir.glob("*.storage.partial")), [])
+        # pathlib's "*" matches dot files, so the glob above sees staging
+        # files too; named here so a change to either pattern is noticed.
+        self.assertEqual(list(self.cache_dir.glob(".storage-staging-*")), [])
+        self.assertEqual(self.fs._streaming_stats_snapshot()["streaming_open_error_cache_space"], 1)
+        with path.open("rb", buffering=0) as handle:
+            self.assertEqual(handle.read(4096), self.reader_payload[:4096])
+
     def test_reader_opens_and_reopened_fill_overtakes_closed_downloads(self):
         manager = self.fs._streaming_manager
         manager.update_download_limits(
-            max_streaming_sessions=2, max_download_workers=1, streaming_keep_after_close="256K,50%",
+            max_download_workers=1, streaming_keep_after_close="256K,50%",
         )
         payloads = self.contended_payloads
 
@@ -501,6 +606,9 @@ class TestStreamingSystemRegression(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
+    def _one_retained_session(self):
+        return self.fs._streaming_stats_snapshot()["retained_streaming_sessions"] == 1
+
     def test_live_mount_control(self):
         self.assertTrue(os.path.ismount(self.mount_dir), "requires a live scratch FUSE mount")
         control_socket = os.fsencode(self.cache_dir / ".storage.control.sock")
@@ -518,7 +626,8 @@ class TestStreamingSystemRegression(unittest.TestCase):
         release = self.backend.release_held_reads
 
         def command(*args, expected=0, json_output=True):
-            options = ["control", "--cache", str(self.cache_dir)]
+            options = ["control", "--cache", str(self.cache_dir),
+                       "--timeout", str(CONTROL_REQUEST_TIMEOUT)]
             if json_output:
                 options += ["--json-output"]
             result = self._run_control_cli(*options, *args, expected=expected)
@@ -550,19 +659,14 @@ class TestStreamingSystemRegression(unittest.TestCase):
                 self.assertEqual(handle.read_digest(512 * 1024, 64),
                                  sha256(self.payload[512 * 1024:512 * 1024 + 64]))
 
-                limits = command("set", "--max-streaming-sessions", "1",
-                                 "--max-retained-streaming-sessions", "3",
-                                 "--max-download-workers", "1")["limits"]
+                limits = command("set", "--max-download-workers", "1")["limits"]
                 self.assertEqual(limits, {
-                    "max_streaming_sessions": 1,
-                    "max_retained_streaming_sessions": 3,
                     "max_download_workers": 1,
                     "streaming_keep_after_close": {"mode": "any", "bytes": [256 * 1024], "percent": ["50"]},
                     "streaming_read_ahead_window": 4 * 1024 ** 2,
                 })
-                rejected = command("set", "--max-streaming-sessions", "2",
-                                   "--max-download-workers", "33", expected=1, json_output=False)
-                self.assertIn("max_download_workers", rejected.stderr)
+                rejected = command("set", "--max-download-workers", "0", expected=2, json_output=False)
+                self.assertIn("--max-download-workers", rejected.stderr)
                 self.assertEqual(command("get")["limits"], limits)
 
                 # A profile reaches this cache's socket only for its own mountpoint.
@@ -584,19 +688,20 @@ backends = [{json.dumps(str(self.backend_dir))}]
                 ).stdout)
                 self.assertEqual(mine["limits"], limits)
 
-                with HeldReader(self.mount_dir / second, 16, release) as fallback:
-                    self.assertEqual(fallback.first_digest, sha256(self.payload[:16]))
-                self.assertEqual(command("status")["stats"]["streaming_fallback_opens"], 1)
+
+                with HeldReader(self.mount_dir / second, 16) as reader:
+                    self.assertEqual(reader.first_digest, sha256(self.payload[:16]))
+                self.assertEqual(command("status")["stats"]["streaming_fallback_opens"], 0)
+                self.assertIsNone(command("set", "--max-download-workers", "auto")["limits"]["max_download_workers"])
 
                 legacy = json.loads(self._run_control_cli(
                     "debug", "streaming-stats", "--cache", str(self.cache_dir), "--json-output",
+                    "--timeout", str(CONTROL_REQUEST_TIMEOUT),
                 ).stdout)
                 self.assertEqual(legacy["pid"], status["stats"]["pid"])
                 self.assertEqual(legacy["active_streaming_sessions"], 1)
-            self.assertTrue(self._wait_for(
-                lambda: command("status")["stats"]["retained_streaming_sessions"] == 1,
-                timeout=MOUNTED_STEP_TIMEOUT,
-            ))
+            # Polled in-process: the CLI is not what this wait tests.
+            self.assertTrue(self._wait_for(self._one_retained_session, timeout=MOUNTED_STEP_TIMEOUT))
             self.assertTrue(partial.exists())
             self.assertEqual(command("cancel", original), {"id": original, "result": "cancelled"})
             self.assertEqual(command("downloads")["downloads"], [])
@@ -608,9 +713,9 @@ backends = [{json.dumps(str(self.backend_dir))}]
                 self.assertNotEqual(row["id"], original)
                 self.assertEqual(command("cancel", original, expected=4)["result"], "not-found")
                 self.assertEqual(command("downloads")["downloads"][0]["id"], row["id"])
-                command("set", "--max-retained-streaming-sessions", "0")
-            self.assertTrue(self._wait_for(lambda: not command("downloads")["downloads"],
-                                           timeout=MOUNTED_STEP_TIMEOUT))
+            self.assertTrue(self._wait_for(self._one_retained_session, timeout=MOUNTED_STEP_TIMEOUT))
+            self.assertEqual(command("cancel", row["id"])["result"], "cancelled")
+            self.assertEqual(command("downloads")["downloads"], [])
             self.assertFalse(partial.exists())
         finally:
             resume.set()
@@ -624,7 +729,8 @@ backends = [{json.dumps(str(self.backend_dir))}]
 
         def command(*args):
             return json.loads(self._run_control_cli(
-                "control", "--cache", str(self.cache_dir), "--json-output", *args,
+                "control", "--cache", str(self.cache_dir), "--json-output",
+                "--timeout", str(CONTROL_REQUEST_TIMEOUT), *args,
             ).stdout)
 
         defaults = command("get")["limits"]
@@ -662,9 +768,8 @@ backends = [{json.dumps(str(self.backend_dir))}]
                 self.assertTrue(entered.wait(5), "existing read span should now qualify")
                 command("set", "--streaming-keep-after-close", "100%")
 
-            self.assertTrue(self._wait_for(
-                lambda: command("status")["stats"]["retained_streaming_sessions"] == 1,
-            ))
+            # Polled in-process: the CLI is not what this wait tests.
+            self.assertTrue(self._wait_for(self._one_retained_session, timeout=30.0))
         finally:
             resume.set()
         cache_path = self.cache_dir / name

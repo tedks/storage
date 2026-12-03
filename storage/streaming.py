@@ -2,11 +2,13 @@ import errno
 import json
 import os
 import re
+import resource
 import secrets
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -18,8 +20,10 @@ from .backends.base import (
 )
 from .backends.local import NOREPLACE_UNSUPPORTED
 from .backends.local import rename_noreplace as _rename_noreplace
-from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
-from .cache_metadata import PREFIX_XATTR, confirm_member_stat, copy_member_attributes
+from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error
+from .cache_metadata import (
+    PREFIX_XATTR, confirm_member_stat, copy_member_attributes, streaming_prefix_marker,
+)
 from .control import STAGE_PREFIX, STOPPING_MESSAGE, ControlError, ControlServer, canonical_mountpoint
 from .models import FileLocation, FileMetadata, StreamingKeepAfterClose, SyncStatus
 from .streaming_settings import (
@@ -52,10 +56,6 @@ STREAMING_MAX_FOREGROUND_FRAGMENTS = 1024
 # scattered reads gets here, and losing a short span can only delay the
 # threshold, never fake it.
 STREAMING_MAX_TRACKED_READ_SPANS = 64
-DEFAULT_MAX_DOWNLOAD_WORKERS = 4
-MAX_DOWNLOAD_WORKERS = 32
-DEFAULT_MAX_RETAINED_STREAMING_SESSIONS = 64
-MAX_STREAMING_SESSION_LIMIT = 1024
 DOWNLOAD_WORKER_IDLE_SECONDS = 30.0
 # Yield a turn to a queued closed file after this many active-reader turns.
 ACTIVE_DOWNLOAD_BURST = 4
@@ -69,13 +69,26 @@ DOWNLOAD_TURN_YIELD_SECONDS = 0.5
 # confirmation yields only to one on another member (it needs the same
 # interactive channel; see _publication_wait_probe).
 LOCAL_PUBLICATION = object()
+# Automatic worker mode: ranged turns at once on a member that reports no
+# background_range_capacity of its own (local directories). SSH and rsync
+# members are bounded by their bulk SFTP capacity instead.
+AUTOMATIC_UNLIMITED_MEMBER_WORKERS = 4
+# Retained fills stop being kept once registered sessions (one partial
+# descriptor each) reach 1/this of the soft RLIMIT_NOFILE.
+STREAMING_DESCRIPTOR_SHARE = 2
+# How long an open waits for a claimed failed-session cleanup (a local
+# truncate, fsync and link of the prefix) before it returns EAGAIN.
+STREAMING_CLEANUP_WAIT_SECONDS = 30.0
 
-# link() errors after which _install_partial tries RENAME_NOREPLACE: no
-# hard links on the cache filesystem (EMLINK cannot happen on a fresh
+# link() errors after which _install_partial (and StorageFS's prefix
+# restore) tries RENAME_NOREPLACE: no hard links on the cache filesystem (EMLINK cannot happen on a fresh
 # partial, but the rename would work there too); renameat2 errors meaning
 # it has no RENAME_NOREPLACE either.
-_LINK_UNSUPPORTED = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK)
+LINK_UNSUPPORTED = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK)
 _NOREPLACE_UNSUPPORTED = NOREPLACE_UNSUPPORTED
+
+
+OBSOLETE_STREAMING_LIMITS = ("max_streaming_sessions", "max_retained_streaming_sessions")
 
 
 class _PublicationYielded(Exception):
@@ -88,17 +101,78 @@ class _PublicationYielded(Exception):
 
 
 def validate_download_limits(limits):
-    bounds = {
-        "max_streaming_sessions": (1, MAX_STREAMING_SESSION_LIMIT),
-        "max_retained_streaming_sessions": (0, MAX_STREAMING_SESSION_LIMIT),
-        "max_download_workers": (1, MAX_DOWNLOAD_WORKERS),
-    }
     for name, value in limits.items():
-        if name not in bounds:
+        if name in OBSOLETE_STREAMING_LIMITS:
+            raise ValueError(f"obsolete streaming setting: {name}")
+        if name != "max_download_workers":
             raise ValueError(f"unknown download limit: {name}")
-        low, high = bounds[name]
-        if type(value) is not int or not low <= value <= high:
-            raise ValueError(f"{name} must be an integer between {low} and {high}")
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"{name} must be a positive integer or automatic")
+
+
+class StreamingOpen(Enum):
+    CACHED = auto()
+    # The cache path holds a failed stream's promoted prefix that the index
+    # does not describe: not the file. The opener drops it and tries again.
+    PREFIX_CACHED = auto()
+    RANGE_UNSUPPORTED = auto()
+    SOURCE_MISSING = auto()
+
+
+# The largest file size a partial can be truncated to (off_t is signed 64-bit).
+_MAX_PARTIAL_SIZE = (1 << 63) - 1
+
+
+@dataclass(frozen=True)
+class StreamSource:
+    backend: Backend
+    # None when the member has no stat. Both are None for a member without
+    # range reads: it is never probed for a size it does not need.
+    member_stat: Optional[os.stat_result]
+    file_size: Optional[int]
+
+
+class StreamSourceError(OSError):
+    """No streaming source could be probed: the cause's errno, raised at open.
+
+    Distinct from the other open errors so StorageFS can still recompute a
+    recomputable file, as the whole-file path does when no member serves it.
+    """
+
+
+class _CleanupPending(Exception):
+    """The registered session's failed cleanup is claimed; wait for it to leave the registry."""
+
+    def __init__(self, session):
+        super().__init__("streaming cleanup in progress")
+        self.session = session
+
+
+def streaming_read_errno(exc: Exception) -> int:
+    """The errno read(2) returns for exc: a file gone from the member mid-read is stale, not absent.
+
+    ENOENT from read(2) would tell the caller its open file does not exist.
+    """
+    if isinstance(exc, FileNotFoundError):
+        return errno.ESTALE
+    error = streaming_errno(exc)
+    return errno.ESTALE if error == errno.ENOENT else error
+
+
+def streaming_errno(exc: Exception) -> int:
+    if isinstance(exc, BulkCapacityCancelled):
+        return errno.EINTR
+    if isinstance(exc, BulkCapacityTimeout):
+        return errno.EAGAIN
+    if isinstance(exc, OSError) and exc.errno:
+        return exc.errno
+    if isinstance(exc, TimeoutError):
+        return errno.ETIMEDOUT
+    if isinstance(exc, ConnectionError) or is_connection_error(exc):
+        return errno.EHOSTUNREACH
+    if isinstance(exc, MemoryError):
+        return errno.ENOMEM
+    return errno.EIO
 
 
 def _unique_control_fields(pairs):
@@ -192,6 +266,10 @@ class PrefetchSession:
     # Demand access can arrive before the index row exists. Carry the last
     # timestamp into the new row even if the pending index batch has flushed.
     last_access: float = 0.0
+    # Bytes charged to the cache (CacheManager.hold_unlinked_bytes) while
+    # this session is replaced with readers still on its unlinked partial;
+    # released when its descriptor closes.
+    unlinked_charge: int = 0
 
     def __post_init__(self):
         self.lock = threading.RLock()
@@ -215,6 +293,10 @@ class _DownloadPool:
     bounded by its connect deadline), never on a bulk channel. Local turns are taken first
     (at most ACTIVE_DOWNLOAD_BURST in a row while a range read is runnable)
     and neither count against nor wait for the member's bulk ceiling.
+    In automatic mode the member's range ceiling plus one bounds the
+    combined worker demand. Even a member with no bulk capacity can
+    publish, and releasing a range slot for publication cannot grow the
+    pool once per completed file.
     """
 
     def __init__(self, limit, run_turn, logger, on_turn_failure=None):
@@ -238,33 +320,73 @@ class _DownloadPool:
         # _refresh_contention.
         self.contended: frozenset = frozenset()
 
-    def _member_load(self):
-        """Turns per member that may hold a member channel (not local ones)."""
-        return Counter(session.backend.name for session, local in self.running.items() if not local)
-
-    def _eligible(self):
-        running_by_member = self._member_load()
-        for session, (_, local) in self.ready.items():
-            if local:
-                yield session
-                continue
+    def _member_loads(self):
+        """Count all turns and ranged turns separately by member."""
+        turns = Counter()
+        ranged = Counter()
+        for session, local in self.running.items():
             member = session.backend.name
-            capacity = session.backend.background_range_capacity()
-            if capacity is None or running_by_member[member] < capacity:
-                yield session
-                running_by_member[member] += 1
+            turns[member] += 1
+            if not local:
+                ranged[member] += 1
+        return turns, ranged
+
+    def _member_capacity(self, session):
+        """Concurrent turns allowed on the session's member; None for no member bound.
+
+        A member that sets no limit of its own (a local directory) gets
+        AUTOMATIC_UNLIMITED_MEMBER_WORKERS while the pool is automatic, so
+        demand alone (one ready file each) cannot start a thread per
+        retained fill. Under an explicit max_download_workers that limit is
+        such a member's only bound, as before.
+        """
+        capacity = session.backend.background_range_capacity()
+        if capacity is None and self.limit is None:
+            return AUTOMATIC_UNLIMITED_MEMBER_WORKERS
+        return capacity
+
+    def _turn_fits(self, session, local, turns, ranged):
+        if local and self.limit is not None:
+            return True
+        member = session.backend.name
+        capacity = self._member_capacity(session)
+        if self.limit is None:
+            # A drop in bulk capacity can leave old range turns running.
+            # Keep a publication slot available even during that drain.
+            worker_capacity = max(capacity, ranged[member]) + 1
+            if turns[member] >= worker_capacity:
+                return False
+        return local or capacity is None or ranged[member] < capacity
+
+    def _eligible(self, *, reserve=False):
+        # Growth reserves a slot for each counted session. Contention
+        # reports every kind of turn that could take the next slot.
+        turns, ranged = self._member_loads()
+        for session, (_, local) in self.ready.items():
+            if not self._turn_fits(session, local, turns, ranged):
+                continue
+            yield session
+            if reserve:
+                member = session.backend.name
+                turns[member] += 1
+                if not local:
+                    ranged[member] += 1
 
     def _grow(self):
-        demand = len(self.running) + sum(1 for _ in self._eligible())
+        demand = len(self.running) + sum(1 for _ in self._eligible(reserve=True))
         retried = False
-        while len(self.threads) < min(self.limit, demand):
-            worker = threading.Thread(target=self._run, name="storage-prefetch-worker", daemon=True)
-            self.threads.add(worker)
+        target = demand if self.limit is None else min(self.limit, demand)
+        while len(self.threads) < target:
+            worker = None
             try:
+                worker = threading.Thread(target=self._run, name="storage-prefetch-worker", daemon=True)
+                self.threads.add(worker)
                 worker.start()
-            except RuntimeError:
-                self.threads.remove(worker)
-                self.logger.exception("Could not start streaming download worker")
+            except (RuntimeError, OSError, MemoryError) as exc:
+                self.threads.discard(worker)
+                # Thread.start may report resource exhaustion as RuntimeError without an errno.
+                error = errno.ENOMEM if isinstance(exc, MemoryError) else getattr(exc, "errno", None)
+                self.logger.warning("streaming worker start failed errno=%s", error or "unknown")
                 # There may never be another offer to retry the first
                 # worker, e.g. when a complete file is queued to publish.
                 if self.threads or retried:
@@ -335,7 +457,8 @@ class _DownloadPool:
         more workers than it has threads, and its queued work waits just
         the same.
         """
-        if len(self.running) < min(self.limit, len(self.threads)):
+        workers = len(self.threads) if self.limit is None else min(self.limit, len(self.threads))
+        if len(self.running) < workers:
             self.contended = frozenset()
         else:
             self.contended = frozenset(
@@ -371,17 +494,21 @@ class _DownloadPool:
     def take_unstaffed(self, session=None):
         """Let a caller run a local-only publication when no thread starts.
 
-        Takes session's turn, or with None the first queued local one, and
-        returns the session taken, or None. The caller has checked that
+        Takes session's turn, or with None the first eligible queued local
+        turn, and returns the session taken, or None. The caller has checked that
         session needs only local work; queued local ones do by definition
         (being terminal is permanent).
         """
         with self.condition:
-            if self.threads or len(self.running) >= self.limit:
+            if self.threads or (self.limit is not None and len(self.running) >= self.limit):
                 return None
+            turns, ranged = self._member_loads()
             if session is None:
-                session = next((queued for queued, (_, local) in self.ready.items() if local), None)
-            if session is None or session not in self.ready:
+                session = next((queued for queued, (_, local) in self.ready.items()
+                                if local and self._turn_fits(queued, True, turns, ranged)), None)
+                if session is None:
+                    return None
+            elif session not in self.ready or not self._turn_fits(session, True, turns, ranged):
                 return None
             del self.ready[session]
             self.running[session] = True
@@ -403,25 +530,24 @@ class _DownloadPool:
             return len(self.threads), len(self.running), len(self.ready)
 
     def _take(self):
-        if len(self.running) >= self.limit:
+        if self.limit is not None and len(self.running) >= self.limit:
             return None
         local = active = closed = None
         # Member headroom is based on in-flight work. Each priority gets
         # its first choice of that headroom before either is selected.
-        running_by_member = self._member_load()
+        turns, ranged = self._member_loads()
         for session, (has_reader, is_local) in self.ready.items():
             if local is not None and active is not None and closed is not None:
                 break
             if is_local:
-                if local is None:
+                if local is None and self._turn_fits(session, True, turns, ranged):
                     local = session
                 continue
             chosen = active if has_reader else closed
             if chosen is not None:
                 # Its priority's choice is made; no capacity check for it.
                 continue
-            capacity = session.backend.background_range_capacity()
-            if capacity is not None and running_by_member[session.backend.name] >= capacity:
+            if not self._turn_fits(session, False, turns, ranged):
                 continue
             if has_reader and active is None:
                 active = session
@@ -503,18 +629,17 @@ class StreamingReadManager:
         state_manager,
         logger,
         get_config,
-        select_backend_for_read,
+        select_stream_source: Callable[[str], Optional[StreamSource]],
         streaming_reads: bool,
         streaming_chunk_size: int,
-        max_streaming_sessions: int,
         partial_suffix: str,
         stream_state_xattr: str,
         keep_after_close: Optional[StreamingKeepAfterClose] = None,
         on_finalized: Optional[Callable[["PrefetchSession"], None]] = None,
-        max_download_workers: int = DEFAULT_MAX_DOWNLOAD_WORKERS,
-        max_retained_streaming_sessions: int = DEFAULT_MAX_RETAINED_STREAMING_SESSIONS,
+        max_download_workers: Optional[int] = None,
         mountpoint: Optional[str] = None,
         read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
+        is_unindexed_prefix: Optional[Callable[[str, Path], bool]] = None,
     ):
         self.cache_manager = cache_manager
         # Reported to control clients, which refuse a socket that answers
@@ -534,14 +659,19 @@ class StreamingReadManager:
         self.state_manager = state_manager
         self.logger = logger
         self.get_config = get_config
-        self.select_backend_for_read = select_backend_for_read
+        # Probes the members for a source: None when no member has the
+        # file; raises when none could be probed.
+        self.select_stream_source = select_stream_source
+        # Whether the file at a cache path is a promoted prefix the index
+        # does not describe (StorageFS._is_unindexed_prefix).
+        self.is_unindexed_prefix = is_unindexed_prefix or (lambda canonical_path, cache_path: False)
+        # Descriptors held by streaming sessions and their staging files,
+        # registered or not (a replaced session's readers keep one open).
+        self._session_descriptors = 0
+        self._session_descriptors_lock = threading.Lock()
         self.streaming_reads = streaming_reads
         self.chunk_size = max(4096, int(streaming_chunk_size))
-        limits = {
-            "max_streaming_sessions": max_streaming_sessions,
-            "max_retained_streaming_sessions": max_retained_streaming_sessions,
-            "max_download_workers": max_download_workers,
-        }
+        limits = {"max_download_workers": max_download_workers}
         validate_download_limits(limits)
         if (type(read_ahead_window) is not int or read_ahead_window < 0
                 or read_ahead_window > MAX_READ_AHEAD_WINDOW):
@@ -572,6 +702,9 @@ class StreamingReadManager:
         self._streaming_stats = {
             "streaming_sessions_started": 0,
             "streaming_fallback_opens": 0,
+            "streaming_open_error_source_probe": 0,
+            "streaming_open_error_descriptors": 0,
+            "streaming_open_error_cache_space": 0,
             "foreground_remote_bytes": 0,
             "background_remote_bytes": 0,
             "foreground_fetches": 0,
@@ -710,7 +843,7 @@ class StreamingReadManager:
         return "cancelled", None
 
     def destroy(self):
-        """Stop every session; from here on, opens get no session (full-file path).
+        """Stop every session and reject subsequent streaming opens.
 
         The refusal is set in the same prefetch_sessions_lock section that
         takes the sessions, so an open racing destroy either registered
@@ -951,26 +1084,28 @@ class StreamingReadManager:
         payload = self._snapshot_streaming_state(session, status)
         self._log_streaming_state_change(session, payload)
 
-        # The detached check is not atomic with the setxattr below: a session
-        # detached in between could write one stale state onto a successor's
-        # partial. The successor would have to finish a remote get_size in
-        # that gap, and the xattr is informational, so it is not locked out.
-        # No fallback to the final path when the partial is gone: the
-        # final path may hold another file by then (a superseded session,
-        # see _install_partial), and the state describes this session only.
-        with session.lock:
-            if session.detached:
-                return
-            target_path = session.final_cache_path if session.finalized else session.partial_cache_path
-
-        try:
-            os.setxattr(
-                str(target_path),
-                self.stream_state_xattr,
-                json.dumps(payload, sort_keys=True).encode("utf-8"),
-            )
-        except OSError:
-            pass
+        # Written through the session's own descriptor, under io_lock so
+        # it stays open: a successor's partial at the same path (after a
+        # replacement, _attach) is never written, whatever the timing. Once
+        # the descriptor is closed only a finalized session writes, to its
+        # final path. A detached session writes nothing; its state is no
+        # longer anyone's.
+        value = json.dumps(payload, sort_keys=True).encode("utf-8")
+        with session.io_lock:
+            with session.lock:
+                if session.detached:
+                    return
+                io_fd = session.io_fd
+                target_path = session.final_cache_path if session.finalized else None
+            try:
+                if io_fd >= 0:
+                    # The session's own inode: a successor's partial at the
+                    # same path is never written, detached or not.
+                    os.setxattr(io_fd, self.stream_state_xattr, value)
+                elif target_path is not None:
+                    os.setxattr(str(target_path), self.stream_state_xattr, value)
+            except OSError:
+                pass
 
     def _streaming_stats_snapshot(self) -> Dict[str, object]:
         with self._streaming_stats_lock:
@@ -983,6 +1118,7 @@ class StreamingReadManager:
 
         stats.update({
             "active_streaming_sessions": active_streaming_sessions,
+            "streaming_session_descriptors": self.session_descriptor_count(),
             "active_reader_sessions": active_reader_sessions,
             "retained_streaming_sessions": retained_sessions,
             "download_workers": workers,
@@ -1304,7 +1440,7 @@ class StreamingReadManager:
                 if session.stop_requested:
                     raise FuseOSError(errno.EINTR)
                 if session.error is not None:
-                    raise FuseOSError(errno.EIO)
+                    raise FuseOSError(streaming_read_errno(session.error))
 
                 # Only what the reader asked for: not rounded up to a chunk,
                 # which is what made a 4 KiB sniff cost a whole chunk.
@@ -1335,43 +1471,95 @@ class StreamingReadManager:
                     source="foreground",
                 )
             except Exception as exc:
-                self.logger.warning(
-                    "streaming foreground fetch failed path=%s backend=%s range=[%d,%d): %r",
-                    session.canonical_path,
-                    session.backend.name,
-                    fetch[0],
-                    fetch[1],
-                    exc,
-                )
+                self.logger.warning("streaming foreground range failed errno=%d", streaming_errno(exc))
                 with session.lock:
                     if session.error is None:
                         session.error = exc
                     session.condition.notify_all()
                 self._update_streaming_state_xattr(session, "error")
-                raise FuseOSError(errno.EIO)
+                raise FuseOSError(streaming_read_errno(exc)) from exc
             finally:
                 with session.lock:
                     session.in_flight_ranges.remove(fetch)
                     self._schedule_background(session)
                     session.condition.notify_all()
 
+    def _count_session_descriptor(self, delta: int):
+        with self._session_descriptors_lock:
+            self._session_descriptors += delta
+
+    def session_descriptor_count(self) -> int:
+        with self._session_descriptors_lock:
+            return self._session_descriptors
+
     def _close_streaming_session_resources(self, session: PrefetchSession):
         with session.io_lock:
             with session.lock:
                 io_fd = session.io_fd
                 session.io_fd = -1
+                charge = session.unlinked_charge
+                session.unlinked_charge = 0
 
         if io_fd >= 0:
             try:
                 os.close(io_fd)
             except OSError:
                 pass
+            self._count_session_descriptor(-1)
+        if charge:
+            self.cache_manager.release_unlinked_bytes(charge)
+
+    def open_session_inode(self, session: PrefetchSession, flags: int) -> int:
+        """Open the session's own file for a reader that holds a ref on it.
+
+        Never by its path: once a session fails and a later open replaces
+        it, its partial path names the successor's file, whose range map is
+        not this session's (ranges this session has would read as the
+        successor's holes). /proc/self/fd reopens the inode the session
+        writes, linked, renamed into the cache or unlinked. io_lock keeps
+        the descriptor from closing meanwhile; it closes at the last
+        release, at destroy (the open gets ENOENT), or when finalize saw no
+        readers: then -1, and the caller opens the installed cache file by
+        name. Without procfs the open is EIO, logged.
+        """
+        with session.io_lock:
+            io_fd = session.io_fd
+            if io_fd >= 0:
+                try:
+                    return os.open(f"/proc/self/fd/{io_fd}", flags & ~os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    if os.path.isdir("/proc/self/fd"):
+                        raise
+                    self.logger.error("streaming needs /proc/self/fd to open a session's file")
+                    raise OSError(errno.EIO, "procfs unavailable") from None
+            with session.lock:
+                finalized = session.finalized
+        if finalized:
+            # Finalize closes the descriptor when it saw no readers, which a
+            # reader attaching after that decision does not change; the
+            # session's inode is then the cache file it installed, which the
+            # caller opens by name under its descriptor-table lock (-1).
+            return -1
+        raise FileNotFoundError(errno.ENOENT, "streaming session closed")
 
     def _remove_prefetch_session(self, session: PrefetchSession):
         with self.prefetch_sessions_lock:
             current = self.prefetch_sessions.get(session.canonical_path)
             if current is session:
                 self.prefetch_sessions.pop(session.canonical_path, None)
+
+    def _discard_staging_file(self, io_fd: int, path: Path):
+        # Best effort cleanup must preserve the failure which brought us here.
+        try:
+            os.close(io_fd)
+        except OSError:
+            pass
+        self._count_session_descriptor(-1)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.cache_manager.mark_cache_size_dirty()
 
     def _discard_unregistered_prefetch_session(self, session: PrefetchSession):
         self._close_streaming_session_resources(session)
@@ -1419,6 +1607,10 @@ class StreamingReadManager:
         unlinked before it as freed. The mark takes no cache lock (see
         CacheManager.mark_cache_size_dirty), so this lock never waits on a
         rescan or an eviction.
+
+        For a replaced session, the old reader pins the unlinked inode
+        and its bytes are already reserved. A fresh scan avoids charging
+        both the old name and the reservation on the replacement's open.
         """
         if self.prefetch_sessions.get(session.canonical_path) is session:
             self.prefetch_sessions.pop(session.canonical_path, None)
@@ -1442,6 +1634,8 @@ class StreamingReadManager:
         with self.prefetch_sessions_lock:
             with session.lock:
                 claimed = self._claim_detach(session)
+                # An open waiting for this cleanup (_wait_for_cleanup) retries.
+                session.condition.notify_all()
             if claimed:
                 self._unregister_and_unlink(session)
         self._close_streaming_session_resources(session)
@@ -1471,7 +1665,7 @@ class StreamingReadManager:
         except FileExistsError:
             return "taken"
         except OSError as exc:
-            if exc.errno not in _LINK_UNSUPPORTED:
+            if exc.errno not in LINK_UNSUPPORTED:
                 raise
             try:
                 return "installed" if _rename_noreplace(partial_path, final_path) else "taken"
@@ -1557,10 +1751,12 @@ class StreamingReadManager:
                     # A full fetch that loses the install race to this
                     # prefix must not index it (StorageFS._ensure_file_in_cache);
                     # an unmarked prefix is not kept.
-                    os.setxattr(io_fd, PREFIX_XATTR, b"1")
+                    marker = streaming_prefix_marker(session.backend.name, os.fstat(io_fd))
+                    os.setxattr(io_fd, PREFIX_XATTR, marker)
                     os.fsync(io_fd)
             else:
-                os.setxattr(str(session.partial_cache_path), PREFIX_XATTR, b"1")
+                marker = streaming_prefix_marker(session.backend.name, session.partial_cache_path.stat())
+                os.setxattr(str(session.partial_cache_path), PREFIX_XATTR, marker)
 
             final_path.parent.mkdir(parents=True, exist_ok=True)
             # A prefix is kept only for a file the index does not describe
@@ -2207,11 +2403,9 @@ class StreamingReadManager:
         Inline, a complete file is discarded, not published: no member stat
         confirms it (see _finalize_streaming_session).
 
-        While this caller holds the pool's turn (with one worker allowed,
-        its only one), another caller's take_unstaffed is refused and
-        returns, leaving its complete file queued. So after each turn this
-        one takes the next queued publication, until none is left or a
-        worker has started (the end of the turn retries one).
+        A caller denied a turn leaves its complete file queued. After each
+        turn this caller takes the next eligible queued publication, until
+        none can run or a worker has started (the end of the turn retries one).
         """
         with session.lock:
             claimed = self._download_pool.take_unstaffed(session) if self._download_terminal(session) else None
@@ -2219,55 +2413,67 @@ class StreamingReadManager:
             self._run_download_turn(claimed, inline=True)
             claimed = self._download_pool.take_unstaffed()
 
-    def _attach(self, session: PrefetchSession) -> bool:
-        """Add a reader to a registered session; False if it failed or its cleanup is claimed.
+    def _attach(self, session: PrefetchSession) -> Optional[PrefetchSession]:
+        """Add a reader to the registered session; None if it was failed and is now replaced.
 
-        Caller holds prefetch_sessions_lock. The claim is read under
-        session.lock, where it is taken together with the no-readers
-        decision (see _claim_failed_cleanup), so either this reader counts
-        in that decision or it does not attach. A refused open takes the
-        full-file path: if its fetch fills the final path first, promotion
-        leaves that file alone (see _install_partial); if promotion links
-        first, the opener gets the promoted prefix as the cached file, as
-        any open after a failed session's cleanup does.
+        Caller holds prefetch_sessions_lock. A failed session lacks bytes it
+        will never fetch, so a new open does not join it: it leaves the
+        registry here (claimed, its partial unlinked, as a stop does) and
+        the caller starts a fresh session. Readers still attached keep
+        their descriptors on its inode and its error; the last release, or
+        the worker's tail, closes its descriptor (see _stop_and_detach_session).
+        Without this, one transient member failure seen by a reader that
+        stays open would fail every later open of the file until it closed.
+        A failed session that has every byte is still joined: only its
+        finalize failed.
 
-        A session with an error set is refused too, before its cleanup is
-        claimed: an attach would get EIO on every range the session lacks,
-        where the full-file path may succeed. A session that has every byte
-        (prefetch_complete; only its finalize failed) is not refused: it
-        lacks no range. The costs of a refusal: the opener's open() fetches
-        the whole file before it returns (on the single-threaded loop that
-        holds up the mount, for a large file), and with the member down that
-        fetch fails after the SFTP timeout, so the opener gets the open's
-        error instead of the ranges the session had already cached. An
-        attach to an errored session with every byte leaves the cache with
-        the promoted file and no index row (as for a lone reader), where a
-        refusal would have run a full fetch that stores one.
+        Raises _CleanupPending once the failed cleanup is claimed: the
+        claimer is promoting the prefix by the partial's path, so the
+        session must not be detached from under it (a successor's partial
+        at that path could be installed in its place).
         """
         with session.lock:
-            if session.failed_cleanup_claimed or (
-                session.error is not None and not session.prefetch_complete
-            ):
-                refused = True
-            else:
-                refused = False
-                session.refcount += 1
-                readers = session.refcount
-                self._schedule_background(session)
-        if refused:
-            self.logger.info(
-                "streaming attach refused path=%s backend=%s: session failed or being cleaned up",
-                session.canonical_path,
-                session.backend.name,
-            )
-            return False
-        self.logger.info(
-            "streaming attach path=%s backend=%s readers=%d",
-            session.canonical_path,
-            session.backend.name,
-            readers,
-        )
+            if session.failed_cleanup_claimed:
+                raise _CleanupPending(session)
+            if session.error is not None and not session.prefetch_complete:
+                if self._claim_detach(session):
+                    if session.io_fd >= 0 and session.unlinked_charge == 0:
+                        # Its readers keep the partial's blocks once it is
+                        # unlinked. Charged first: a cache scan after the
+                        # unlink no longer sees the file.
+                        session.unlinked_charge = session.file_size
+                        self.cache_manager.hold_unlinked_bytes(session.file_size)
+                    self._unregister_and_unlink(session)
+                self._record_streaming_stat("streaming_failed_sessions_replaced")
+                self.logger.info(
+                    "streaming replacing failed session errno=%d", streaming_errno(session.error),
+                )
+                return None
+            session.refcount += 1
+            self._schedule_background(session)
+        return session
+
+    def _wait_for_cleanup(self, session: PrefetchSession) -> bool:
+        """Wait, holding no registry lock, until a claimed cleanup leaves the registry."""
+        deadline = time.monotonic() + STREAMING_CLEANUP_WAIT_SECONDS
+        with session.lock:
+            while not session.detached:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                session.condition.wait(remaining)
         return True
+
+    def report_open_error(self, reason: str, exc: Exception):
+        error = streaming_errno(exc)
+        if error in (errno.EMFILE, errno.ENFILE):
+            reason = "descriptors"
+        elif error == errno.ENOSPC and reason in ("cache_prepare", "cache_register", "cache_open"):
+            # The local cache filesystem is full, whichever stage saw it.
+            reason = "cache_space"
+        self._record_streaming_stat(f"streaming_open_error_{reason}")
+        self.logger.warning("streaming open failed reason=%s errno=%d", reason, error)
+
 
     def _download_session_counts(self):
         """Counts of files with readers and retained fills. Caller holds the registry lock."""
@@ -2290,65 +2496,6 @@ class StreamingReadManager:
         """A readerless fill still fetching. Caller holds session.lock."""
         return session.refcount == 0 and not StreamingReadManager._download_terminal(session)
 
-    def _reader_fits_locked(self, displaced: Optional[list] = None) -> bool:
-        """Whether a new reader's session fits; with displaced, make it fit.
-
-        Caller holds prefetch_sessions_lock. Files with readers are bounded
-        by max_streaming_sessions. This is asked only for a new session: an
-        open of a file whose session is registered (a reopen of a retained
-        fill, a second reader) attaches to it without this check, even when
-        that brings the files with readers over max_streaming_sessions; it
-        adds no partial or descriptor. All registered sessions (with readers,
-        retained, and complete or failed ones still publishing) are bounded
-        by that plus max_retained_streaming_sessions, which bounds partials
-        and descriptors. Readers come first: a retained fill never keeps a
-        reader out. Without displaced this only asks whether the reader
-        would fit once the retained fills are gone. With it, while the
-        total bound is full, the retained fill with the fewest bytes is
-        stopped and appended to displaced as (session, idle) for the caller
-        to pass to _complete_cancellation after dropping the lock. This is
-        what admits a reader when max_retained_streaming_sessions has been
-        lowered below the fills already retained, which otherwise drain.
-
-        Before each stop, the counts are taken again in this same lock
-        hold: nothing is stopped for a reader that would not fit with every
-        retained fill gone. (A fill can still complete or fail without this
-        lock between two stops, which can leave a stop made for nothing.)
-        """
-        limit = self._download_limits["max_streaming_sessions"]
-        bound = limit + self._download_limits["max_retained_streaming_sessions"]
-        while True:
-            active, retained = self._download_session_counts()
-            if active >= limit or len(self.prefetch_sessions) - retained >= bound:
-                return False
-            if displaced is None or len(self.prefetch_sessions) < bound:
-                return True
-            victim = fewest = None
-            for session in self.prefetch_sessions.values():
-                with session.lock:
-                    if self._retained(session):
-                        have = self._downloaded_bytes(session)
-                        if victim is None or have < fewest:
-                            victim, fewest = session, have
-            if victim is None:
-                # The fills counted as retained completed or failed since
-                # the count (neither takes this lock). Count again: the
-                # loop ends, since retained fills only leave while this
-                # lock is held, each pass stops one or sees fewer.
-                continue
-            with victim.lock:
-                # Re-checked under its lock: a fill that completed since
-                # the scan is never stopped (see _claim_detach).
-                if not self._retained(victim):
-                    continue
-                idle, _ = self._stop_background_locked(victim)
-                displaced.append((victim, idle))
-            self._record_streaming_stat("streaming_retained_reader_cancellations")
-
-    def _complete_displacements(self, displaced: list):
-        for session, idle in displaced:
-            self._complete_cancellation(session, idle)
-
     def _reclaim_retained_space_for_cache(self, file_size: int) -> bool:
         """CacheManager.reclaim_space: room for a whole-file fill.
 
@@ -2358,13 +2505,12 @@ class StreamingReadManager:
         uses. True means it stopped enough fills, or space was already
         there: the caller asks the cache again.
         """
-        return self._reclaim_retained_space(file_size, for_reader=False)
+        return self._reclaim_retained_space(file_size)
 
-    def _reclaim_retained_space(self, file_size: int, for_reader: bool = True) -> bool:
+    def _reclaim_retained_space(self, file_size: int) -> bool:
         """Make space for a reader or a whole-file fill by stopping retained fills.
 
-        Fills are stopped fewest bytes first, as for a reader's slot (see
-        _reader_fits_locked). The deficit is measured before the registry
+        Fills are stopped fewest bytes first. The deficit is measured before the registry
         lock, so space can come free while the candidates are chosen (a
         cancellation, a finalize, an eviction). A selection whose fills fall
         short measures again: True if the space is there now, another
@@ -2390,9 +2536,7 @@ class StreamingReadManager:
         while True:
             cancelled = []
             with self.prefetch_sessions_lock:
-                # A reader that would be refused a session anyway gets no
-                # cancellations made for it.
-                if self._destroying or (for_reader and not self._reader_fits_locked()):
+                if self._destroying:
                     return False
                 candidates = []
                 for session in self.prefetch_sessions.values():
@@ -2436,67 +2580,93 @@ class StreamingReadManager:
         self,
         virtual_path: str,
         canonical_path: str,
-    ) -> Optional[PrefetchSession]:
+    ) -> PrefetchSession | StreamingOpen:
+        """Attach to the file's session or start one; see StreamingOpen for the other outcomes.
+
+        A failed session whose cleanup is claimed is waited out (the
+        cleanup does local I/O only), then the open starts over: by then the
+        cleanup has promoted its prefix or removed it. A promoted prefix is
+        reported as PREFIX_CACHED, never CACHED: it is not the file.
+        """
+        while True:
+            try:
+                return self._create_or_attach_once(virtual_path, canonical_path)
+            except _CleanupPending as pending:
+                if not self._wait_for_cleanup(pending.session):
+                    exc = OSError(errno.EAGAIN, "streaming cleanup in progress")
+                    self.report_open_error("existing_session", exc)
+                    raise exc from None
+                self._record_streaming_stat("streaming_open_cleanup_waits")
+                # Start over: a promoted prefix is then PREFIX_CACHED, never CACHED.
+
+    def _cached_outcome(self, virtual_path: str, canonical_path: str) -> Optional[StreamingOpen]:
+        """CACHED for a whole cached file, PREFIX_CACHED for a promoted prefix, None for none."""
+        if not self.cache_manager.is_cached(virtual_path):
+            return None
+        return self._final_path_outcome(canonical_path, self.cache_manager.get_cache_path(virtual_path))
+
+    def _final_path_outcome(self, canonical_path: str, final_cache_path: Path) -> StreamingOpen:
+        if self.is_unindexed_prefix(canonical_path, final_cache_path):
+            return StreamingOpen.PREFIX_CACHED
+        return StreamingOpen.CACHED
+
+    def _create_or_attach_once(
+        self,
+        virtual_path: str,
+        canonical_path: str,
+    ) -> PrefetchSession | StreamingOpen:
+        """One attempt of _create_or_attach_prefetch_session.
+
+        Same-path concurrency: StorageFS.open, the only caller, holds the
+        file's path lock (_path_locked) for the whole open, so two opens of
+        one file never race through staging and registration here. The
+        staging-name and admission-join handling below are defence for any
+        other caller; the rejection of council finding R3-I1 (#190) relies
+        on that lock, so a second caller, or a narrower lock, reopens it.
+        Other files' opens, workers and releases do run concurrently.
+        """
         with self.prefetch_sessions_lock:
             if self._destroying:
-                return None
+                raise OSError(errno.EINTR, "streaming manager is shutting down")
             existing = self.prefetch_sessions.get(canonical_path)
             if existing:
-                if not self._attach(existing):
-                    return None
-                return existing
+                attached = self._attach(existing)
+                if attached is not None:
+                    return attached
 
-            if not self._reader_fits_locked():
-                self.logger.warning(
-                    "Streaming session limit reached (%d); falling back to full-file cache for %s",
-                    self._download_limits["max_streaming_sessions"],
-                    canonical_path,
-                )
-                return None
-
-        backend = self.select_backend_for_read(canonical_path)
-        if not backend:
-            self.logger.debug("streaming session unavailable: no readable backend for %s", canonical_path)
-            return None
-
-        if not backend.supports_range_reads():
-            self.logger.debug(
-                "streaming session unavailable: backend %s lacks range-read support for %s",
-                backend.name,
-                canonical_path,
-            )
-            return None
-
-        member_stat = None
         try:
-            # One round trip either way: get_size is a stat on every member.
-            try:
-                member_stat = backend.stat(canonical_path)
-            except NotImplementedError:
-                pass
-            file_size = getattr(member_stat, "st_size", None)
-            if file_size is None:
-                file_size = backend.get_size(canonical_path)
+            source = self.select_stream_source(canonical_path)
         except Exception as exc:
-            self.logger.debug(
-                "streaming session unavailable: failed to stat %s on %s: %s",
-                canonical_path,
-                backend.name,
-                exc,
-            )
-            return None
+            # A whole file cached meanwhile serves the open; a promoted
+            # prefix does not. The caller reports the error (it may still
+            # recompute the file).
+            if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
+                return StreamingOpen.CACHED
+            raise StreamSourceError(streaming_errno(exc), "streaming source probe failed") from exc
+        if source is None:
+            if self._cached_outcome(virtual_path, canonical_path) == StreamingOpen.CACHED:
+                return StreamingOpen.CACHED
+            self._record_streaming_stat("streaming_source_not_found")
+            self.logger.debug("streaming source unavailable reason=not_found")
+            return StreamingOpen.SOURCE_MISSING
 
-        if file_size < 0:
-            self.logger.debug(
-                "streaming session unavailable: invalid size %s for %s",
-                file_size,
-                canonical_path,
-            )
-            return None
+        backend, member_stat, file_size = source.backend, source.member_stat, source.file_size
+        if not backend.supports_range_reads():
+            return StreamingOpen.RANGE_UNSUPPORTED
+        if type(file_size) is not int or file_size < 0:
+            exc = OSError(errno.EIO, "streaming source returned an invalid size")
+            self.report_open_error("source_size", exc)
+            raise exc
+        if file_size > _MAX_PARTIAL_SIZE:
+            exc = OSError(errno.EFBIG, "streaming source size exceeds the largest local file")
+            self.report_open_error("source_size", exc)
+            raise exc
 
         final_cache_path = self.cache_manager.get_cache_path(virtual_path)
+        cached = self._cached_outcome(virtual_path, canonical_path)
+        if cached is not None:
+            return cached
         partial_cache_path = self._partial_cache_path(final_cache_path)
-        final_cache_path.parent.mkdir(parents=True, exist_ok=True)
         # Prepared under a name of its own and renamed onto the partial path
         # at registration, inside prefetch_sessions_lock: another open that
         # also missed the registry prepares its own file meanwhile, and only
@@ -2511,151 +2681,113 @@ class StreamingReadManager:
 
         io_fd = -1
         try:
+            final_cache_path.parent.mkdir(parents=True, exist_ok=True)
             for attempt in range(2):
                 with self.cache_manager.admit_streaming_partial(file_size) as admitted:
                     if admitted:
                         io_fd = os.open(str(staging_path), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+                        self._count_session_descriptor(1)
                         os.ftruncate(io_fd, file_size)
                         # Charged by reservation, not by name, until it is
                         # registered or discarded (released below).
                         reservation = self.cache_manager.reserve_new_file(file_size, os.fstat(io_fd))
                         break
+                # No room for a partial of our own. A concurrent open of the
+                # same file may have registered one since the lookup above
+                # (its partial is what filled the budget): join it. Not
+                # reachable through StorageFS.open (see the docstring).
+                with self.prefetch_sessions_lock:
+                    existing = None if self._destroying else self.prefetch_sessions.get(canonical_path)
+                    attached = self._attach(existing) if existing is not None else None
+                if attached is not None:
+                    return attached
                 if attempt or not self._reclaim_retained_space(file_size):
-                    self.logger.warning(
-                        "streaming session unavailable: insufficient cache space for %s (%d bytes)",
-                        canonical_path, file_size,
-                    )
-                    return None
-        except OSError as exc:
-            self.logger.debug(
-                "streaming session unavailable: failed to prepare partial cache file %s for %s: %s",
-                staging_path,
-                final_cache_path,
-                exc,
-            )
+                    # A concurrent cache winner needs no additional space.
+                    if os.path.lexists(final_cache_path):
+                        return self._final_path_outcome(canonical_path, final_cache_path)
+                    raise OSError(errno.ENOSPC, "streaming cache budget exhausted")
+        except BaseException as exc:
+            # Until the session owns it, the staging file is ours to remove,
+            # whatever was raised (OverflowError from ftruncate, say).
             if io_fd >= 0:
-                os.close(io_fd)
-                try:
-                    staging_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return None
+                self._discard_staging_file(io_fd, staging_path)
+            if isinstance(exc, OSError):
+                self.report_open_error("cache_space" if exc.errno == errno.ENOSPC else "cache_prepare", exc)
+            raise
 
-        session = PrefetchSession(
-            canonical_path=canonical_path,
-            virtual_path=virtual_path,
-            backend=backend,
-            file_size=file_size,
-            final_cache_path=final_cache_path,
-            partial_cache_path=staging_path,
-            chunk_size=self.chunk_size,
-            io_fd=io_fd,
-            refcount=1,
-            member_stat=member_stat,
-        )
-
-        displaced = []
         try:
-            return self._register_prefetch_session(session, displaced)
+            session = PrefetchSession(
+                canonical_path=canonical_path,
+                virtual_path=virtual_path,
+                backend=backend,
+                file_size=file_size,
+                final_cache_path=final_cache_path,
+                partial_cache_path=staging_path,
+                chunk_size=self.chunk_size,
+                io_fd=io_fd,
+                refcount=1,
+                member_stat=member_stat,
+            )
+        except BaseException as exc:
+            try:
+                self._discard_staging_file(io_fd, staging_path)
+            finally:
+                self.cache_manager.release_new_file(reservation)
+            if isinstance(exc, MemoryError):
+                self.report_open_error("cache_prepare", exc)
+                raise OSError(errno.ENOMEM, "streaming session allocation failed") from exc
+            raise
+
+        # Until it is registered, the staging session (its descriptor and
+        # file) is this open's: every way out below that does not register
+        # it discards it, whatever was raised.
+        registered = False
+        try:
+            with self.prefetch_sessions_lock:
+                if self._destroying:
+                    raise OSError(errno.EINTR, "streaming manager is shutting down")
+                existing = self.prefetch_sessions.get(canonical_path)
+                if existing:
+                    attached = self._attach(existing)
+                    if attached is not None:
+                        return attached
+                    # A failed session left the registry: register this one.
+                if os.path.lexists(final_cache_path):
+                    # A concurrent fill or local writer already owns the final path.
+                    return self._final_path_outcome(canonical_path, final_cache_path)
+                # No registered session owns the name. An orphan left by an
+                # earlier unlink failure can be replaced safely here.
+                try:
+                    os.replace(staging_path, partial_cache_path)
+                except OSError as exc:
+                    self.report_open_error("cache_register", exc)
+                    raise
+                session.partial_cache_path = partial_cache_path
+                self.prefetch_sessions[canonical_path] = session
+                registered = True
         finally:
-            # After the registry lock: both take the cache lock. By now the
-            # file is registered under its partial name or discarded; the
-            # release marks the size stale, so the next scan counts the
-            # partial by name instead of by reservation.
-            self.cache_manager.release_new_file(reservation)
-            self._complete_displacements(displaced)
-
-    def _register_prefetch_session(self, session: PrefetchSession, displaced: list) -> Optional[PrefetchSession]:
-        """Register a prepared session, or attach to one registered meanwhile.
-
-        Retained fills this displaces for room go to displaced (see
-        _reader_fits_locked).
-        """
-        canonical_path = session.canonical_path
-        final_cache_path = session.final_cache_path
-        partial_cache_path = self._partial_cache_path(final_cache_path)
-        staging_path = session.partial_cache_path
-        backend = session.backend
-        file_size = session.file_size
-        with self.prefetch_sessions_lock:
-            if self._destroying:
-                self._discard_unregistered_prefetch_session(session)
-                return None
-            existing = self.prefetch_sessions.get(canonical_path)
-            if existing:
-                self._discard_unregistered_prefetch_session(session)
-                if not self._attach(existing):
-                    return None
-                return existing
-            if os.path.lexists(final_cache_path):
-                # Filled since open() found the file uncached: a full-file
-                # fetch by a writer or another open, or create(). That file
-                # is the one to read (see _install_partial).
-                self.logger.info(
-                    "streaming session unavailable: %s was cached during setup",
-                    canonical_path,
-                )
-                self._discard_unregistered_prefetch_session(session)
-                return None
-
-            def refuse():
-                self.logger.warning(
-                    "Streaming session limit reached (%d) during registration; falling back to full-file cache for %s",
-                    self._download_limits["max_streaming_sessions"],
-                    canonical_path,
-                )
-                # Unlinks the staging file, or the partial path it was
-                # renamed to, which no registered session owns.
-                self._discard_unregistered_prefetch_session(session)
-
-            # Asked first without displacing anything, so no retained fill
-            # is stopped for a reader whose rename then fails.
-            if not self._reader_fits_locked():
-                refuse()
-                return None
-            # Replaces any partial a detached session failed to unlink. No
-            # registered session owns the path: detaching unlinks it inside
-            # this lock, and a registered one would have been attached above.
-            # The reservation follows the inode to the new name
-            # (reserve_new_file).
+            # Keep the reservation through discard or rename, then let
+            # scans count the named partial. The registry lock is released.
             try:
-                os.replace(staging_path, partial_cache_path)
-            except OSError as exc:
-                self.logger.debug(
-                    "streaming session unavailable: failed to install partial cache file %s: %s",
-                    partial_cache_path,
-                    exc,
-                )
-                self._discard_unregistered_prefetch_session(session)
-                return None
-            session.partial_cache_path = partial_cache_path
-            # Refuses after the check above only if a retained fill
-            # completed or failed in between, which takes no registry lock.
-            try:
-                fits = self._reader_fits_locked(displaced)
-            except BaseException:
-                # Not registered: nothing else would close the descriptor
-                # or unlink the partial. Fills already stopped are
-                # completed by the caller (_complete_displacements).
-                self._discard_unregistered_prefetch_session(session)
-                raise
-            if not fits:
-                refuse()
-                return None
-            self.prefetch_sessions[canonical_path] = session
+                if not registered:
+                    self._discard_unregistered_prefetch_session(session)
+            finally:
+                self.cache_manager.release_new_file(reservation)
 
-        self.cache_manager.mark_cache_size_dirty()
-        self._record_streaming_stat("streaming_sessions_started", 1)
-
-        self.logger.info(
-            "streaming session started for %s via backend %s (size=%d, chunk=%d)",
-            canonical_path,
-            backend.name,
-            file_size,
-            session.chunk_size,
-        )
-        self._update_streaming_state_xattr(session, "awaiting-read")
-
+        # Registered: the caller owns the ref, and bookkeeping does not fail the open.
+        try:
+            self.cache_manager.mark_cache_size_dirty()
+            self._record_streaming_stat("streaming_sessions_started", 1)
+            self.logger.info(
+                "streaming session started for %s via backend %s (size=%d, chunk=%d)",
+                canonical_path,
+                backend.name,
+                file_size,
+                session.chunk_size,
+            )
+            self._update_streaming_state_xattr(session, "awaiting-read")
+        except Exception:
+            self.logger.exception("streaming session start bookkeeping failed")
         return session
 
     def _should_stop_on_last_close(self, session: PrefetchSession) -> bool:
@@ -2673,8 +2805,37 @@ class StreamingReadManager:
             and not session.finalized
             and not session.prefetch_complete
             and session.error is None
-            and not session.readers_consumed
+            and (not session.readers_consumed or self._retained_descriptors_low(session))
         )
+
+    def _retained_descriptors_low(self, session: PrefetchSession) -> bool:
+        """Whether retaining this fill would leave too few descriptors for the mount.
+
+        Caller holds prefetch_sessions_lock. Every session holds one
+        descriptor on its partial whether or not it has readers, and so does
+        a replaced session while its readers keep it, out of the registry;
+        session_descriptor_count counts them all, staging files included.
+        Retained fills are refused once those reach
+        1 / STREAMING_DESCRIPTOR_SHARE of the soft RLIMIT_NOFILE: the rest
+        stays for readers' descriptors, the database, member connections
+        and whole-file copies. The fill is discarded as an unqualified one
+        is; nothing else changes.
+        """
+        try:
+            soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        except (OSError, ValueError):
+            return False
+        if soft == resource.RLIM_INFINITY or soft <= 0:
+            return False
+        held = self.session_descriptor_count()
+        if held * STREAMING_DESCRIPTOR_SHARE < soft:
+            return False
+        self._record_streaming_stat("streaming_retained_descriptor_cancellations")
+        self.logger.warning(
+            "streaming not retaining an unfinished fill: sessions hold %d descriptors (soft limit %d)",
+            held, soft,
+        )
+        return True
 
     def _stop_background_locked(self, session: PrefetchSession) -> tuple[bool, OSError | None]:
         """Unregister a stopped session. Return whether its worker is idle and any unlink error.
@@ -2719,22 +2880,20 @@ class StreamingReadManager:
                     return ""
                 if session.finalized:
                     return "close"
-                if session.detached:
-                    return ""
-
-                if not self._download_terminal(session) and not self._should_stop_on_last_close(session):
-                    _, retained = self._download_session_counts()
-                    if retained > self._download_limits["max_retained_streaming_sessions"]:
-                        self._record_streaming_stat("streaming_retained_limit_cancellations")
-                        idle, _ = self._stop_background_locked(session)
-                        return "stopped" if idle else "stopped-in-flight"
-                if self._should_stop_on_last_close(session):
-                    idle, _ = self._stop_background_locked(session)
-                    return "stopped" if idle else "stopped-in-flight"
                 # Decided with the decrement, not after it: see worker_done.
+                # Before the detached check: a failed session that a new
+                # open replaced (_attach) is detached with readers still on
+                # it, and its last release closes its descriptor here
+                # (cleanup skips the path of a detached session).
                 if (session.error is not None and session.worker_done
                         and self._claim_failed_cleanup(session)):
                     return "cleanup-failed"
+                if session.detached:
+                    return ""
+
+                if self._should_stop_on_last_close(session):
+                    idle, _ = self._stop_background_locked(session)
+                    return "stopped" if idle else "stopped-in-flight"
                 self._schedule_background(session)
                 if not self._download_terminal(session) and self._download_pool.unstaffed(session):
                     # No worker thread could start, and that offer retried
