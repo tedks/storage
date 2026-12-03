@@ -551,6 +551,34 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 peer_release.set()
             self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
 
+    def test_kernel_lookup_cannot_validate_old_stat_with_new_memos_evidence(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        path = "/coherent.txt"
+        member_file = self.backend1_dir / "coherent.txt"
+        member_file.write_bytes(b"old")
+        self.assertEqual(self.fs.getattr(path)["st_size"], 3)
+        member_file.unlink()
+        with patch.object(self.backends["backend2"], "listdir_attrs", side_effect=ConnectionError):
+            self.fs.readdir("/", 0)
+            self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+        member_file.write_bytes(b"new verified content")
+
+        old = namespace._stat_memo[path][None]
+        real_hints = namespace.read_source_hints
+
+        def publish_new_stat_before_hints(resolved):
+            now = time.monotonic()
+            attrs = dict(old.attrs, st_size=member_file.stat().st_size)
+            namespace._stat_memo_put(path, None, attrs, namespace._stat_epoch,
+                                      _Observation(now, now), "backend1")
+            return real_hints(resolved)
+
+        # Simulate a concurrent stat committing exactly between the old
+        # separate memo read and hint validation in the kernel lookup.
+        with patch.object(namespace, "read_source_hints", side_effect=publish_new_stat_before_hints):
+            self.assertEqual(self.fs.getattr(path)["st_size"], len(b"new verified content"))
+
     def test_overlapping_member_miss_and_stat_force_lookup_and_stream_probes(self):
         namespace = self.fs.namespace
         namespace.progressive_listings = True
