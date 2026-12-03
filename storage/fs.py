@@ -319,6 +319,7 @@ class StorageFS(Operations):
             bulk_cold_copies=bulk_cold_copies,
         )
         self.cache_manager.descriptor_guard = self._eviction_descriptor_guard
+        self.cache_manager.eviction_descriptors = self._eviction_descriptors
         # Before any worker, eviction or FUSE request (docs/member-rename-repairs.md).
         self.cache_manager.recover_views(list(backends))
         self.replication_manager = ReplicationManager(self.state_manager, backends)
@@ -592,6 +593,12 @@ class StorageFS(Operations):
         accesses, so the path stays pinned until release.
         """
         return self._descriptor_guard(virtual_path, include_prefetch=True)
+
+    @contextlib.contextmanager
+    def _eviction_descriptors(self):
+        """Keep all victims unpinned from batch revalidation through unlink."""
+        with self._fd_lock:
+            yield {entry.canonical_path for entry in self._fd_map.values()}
 
     def _has_open_descriptor(self, virtual_path: str) -> bool:
         """Whether any descriptor other than a prefetch session is open on the path."""

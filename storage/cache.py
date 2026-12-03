@@ -14,9 +14,9 @@ import secrets
 import time
 import threading
 from pathlib import Path
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
-from typing import Callable, ContextManager, Optional, List, Set, Tuple
+from typing import Callable, ContextManager, NamedTuple, Optional, List, Set, Tuple
 
 from .backends.base import Backend, bulk_request
 from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
@@ -166,6 +166,13 @@ class _InFlight:
         self.withhold = withhold
 
 
+class _EvictionVictim(NamedTuple):
+    path: str
+    access: Optional[float]
+    identity: Tuple[int, int]
+    allocated_bytes: int
+
+
 class CacheFetch(Enum):
     FAILED = 0
     INSTALLED = 1
@@ -207,6 +214,7 @@ class CacheManager:
         # written through one after the stat would die with the inode.
         # None (no StorageFS attached: tests, CLI tools) means no descriptors.
         self.descriptor_guard: Optional[Callable[[str], ContextManager[bool]]] = None
+        self.eviction_descriptors: Optional[Callable[[], ContextManager[Set[str]]]] = None
         # Set by StorageFS: NamespaceService.forget_listed_attrs, which
         # StorageFS._invalidate_file_cache also calls. Called before a cached
         # file is evicted and when one is recorded dirty, so getattr never
@@ -976,7 +984,7 @@ class CacheManager:
 
     def _evict_by_access(
         self, bytes_needed: int, *, recomputable: Optional[bool], dry_run: bool = False,
-        count: bool = False,
+        count: bool = False, victims: Optional[List[_EvictionVictim]] = None,
     ):
         """Whether bytes_needed were freed (or, dry, could be); with count,
         the bytes found instead, stopping once they reach bytes_needed.
@@ -985,7 +993,7 @@ class CacheManager:
             return 0 if count else True
         with self._lock:
             freed, deferred = self._evict_access_pass(
-                bytes_needed, recomputable=recomputable, dry_run=dry_run,
+                bytes_needed, recomputable=recomputable, dry_run=dry_run, victims=victims,
             )
             if deferred and freed < bytes_needed:
                 # Refresh the ordering once before giving up on this tier.
@@ -993,8 +1001,10 @@ class CacheManager:
                 # measurement over instead of counting their blocks twice.
                 if dry_run:
                     freed = 0
+                    if victims is not None:
+                        victims.clear()
                 more_freed, deferred = self._evict_access_pass(
-                    bytes_needed - freed, recomputable=recomputable, dry_run=dry_run,
+                    bytes_needed - freed, recomputable=recomputable, dry_run=dry_run, victims=victims,
                 )
                 freed += more_freed
             if count:
@@ -1003,6 +1013,7 @@ class CacheManager:
 
     def _evict_access_pass(
         self, bytes_needed: int, *, recomputable: Optional[bool], dry_run: bool,
+        victims: Optional[List[_EvictionVictim]],
     ) -> Tuple[int, bool]:
         """Return the bytes reclaimed and whether recency calls for a fresh pass."""
         freed = 0
@@ -1034,7 +1045,7 @@ class CacheManager:
                     try:
                         reclaimed = self._evict_if_still_clean(
                             virtual_path, cache_path, recomputable=recomputable,
-                            selected_access=selected_access, dry_run=dry_run,
+                            selected_access=selected_access, dry_run=dry_run, victims=victims,
                         )
                     except OSError as e:
                         print(f"Warning: Failed to evict {virtual_path}: {e}")
@@ -1086,7 +1097,7 @@ class CacheManager:
         if needed <= 0:
             self._refused_for_allowance = True
             return False
-        if not self._free_space(needed, must_cover=cover):
+        if not self._free_space(needed, pending_cover=needed_with_pending):
             return False
         if needed_with_pending() <= 0:
             return True
@@ -1117,7 +1128,7 @@ class CacheManager:
             if os.path.lexists(cache_path):
                 return self._WINNER
 
-    def _free_space(self, needed: int, must_cover: Optional[int] = None) -> bool:
+    def _free_space(self, needed: int, pending_cover: Optional[Callable[[], int]] = None) -> bool:
         """Evict CLEAN copies in access order until `needed` bytes are freed.
 
         A dry run first keeps useful copies when even every eligible victim
@@ -1132,29 +1143,89 @@ class CacheManager:
             return True
         if self._known_shortfall(needed):
             return False
-        # The epoch is read before the walk, so a close during it voids the
-        # result. The index's content count (access-time flushes excluded:
-        # access order cannot change what an exhaustive walk found
-        # eligible) is read before and after it: a status, row or location
-        # change during the walk may have made a copy eligible behind it,
-        # so the shortfall is then not remembered at all.
-        epoch = self._evictable_epoch
-        changes = self.state_manager.content_change_count()
-        freeable = self._freeable_bytes(needed)
-        if freeable is None:
-            self._shortfall = None
-            return False
-        if freeable < needed:
-            if changes == self.state_manager.content_change_count():
-                self._shortfall = (epoch, changes, time.monotonic(), freeable)
-            else:
-                self._shortfall = None
-            return False
+        if pending_cover is None:
+            if self._measure_eviction(needed) is None:
+                return False
+            return self._evict_by_access(needed, recomputable=None)
+
+        # A changed plan gets one fresh selection before we defer. Never
+        # reclaim substitutes using a previous plan's allowance coverage.
+        for _ in range(2):
+            stamp = self._eviction_stamp()
+            victims: List[_EvictionVictim] = []
+            freeable = self._measure_eviction(needed, victims)
+            if freeable is None:
+                return False
+            if freeable < pending_cover():
+                self._refused_for_allowance = True
+                return False
+            applied = self._apply_eviction_plan(victims, stamp, pending_cover)
+            if applied is not None:
+                return applied
+        return False
+
+    def _eviction_stamp(self) -> Tuple[int, int]:
+        return self._evictable_epoch, self.state_manager.content_change_count()
+
+    def _measure_eviction(
+        self, needed: int, victims: Optional[List[_EvictionVictim]] = None,
+    ) -> Optional[int]:
+        # A close or content change may have made a passed row eligible.
+        # Ordinary demand order alone does not invalidate an exhaustive walk.
+        epoch, changes = self._eviction_stamp()
+        freeable = (self._freeable_bytes(needed) if victims is None
+                    else self._freeable_bytes(needed, victims=victims))
         self._shortfall = None
-        if must_cover is not None and freeable < must_cover:
-            self._refused_for_allowance = True
-            return False
-        return self._evict_by_access(needed, recomputable=None)
+        if freeable is None or freeable < needed:
+            if freeable is not None and changes == self.state_manager.content_change_count():
+                self._shortfall = (epoch, changes, time.monotonic(), freeable)
+            return None
+        return freeable
+
+    def _apply_eviction_plan(
+        self, victims: List[_EvictionVictim], stamp: Tuple[int, int],
+        pending_cover: Callable[[], int],
+    ) -> Optional[bool]:
+        """Revalidate the selected prefix as one batch before removing any inode."""
+        with ExitStack() as guards:
+            for victim in victims:
+                if not guards.enter_context(self._path_guard(victim.path)):
+                    return None
+            guards.enter_context(self.state_manager.eviction_index_guard())
+            if self.eviction_descriptors is not None:
+                pinned = guards.enter_context(self.eviction_descriptors())
+                if any(victim.path in pinned for victim in victims):
+                    return None
+            elif self.descriptor_guard is not None:
+                for victim in victims:
+                    if guards.enter_context(self.descriptor_guard(victim.path)):
+                        return None
+            if stamp != self._eviction_stamp():
+                return None
+            for victim in victims:
+                checked: List[_EvictionVictim] = []
+                try:
+                    self._evict_if_still_clean(
+                        victim.path, self.get_cache_path(victim.path), recomputable=None,
+                        dry_run=True, selected_access=victim.access, victims=checked,
+                        descriptors_guarded=True,
+                    )
+                except OSError:
+                    return None
+                if checked != [victim]:
+                    return None
+            if sum(victim.allocated_bytes for victim in victims) < pending_cover():
+                self._refused_for_allowance = True
+                return False
+            for victim in victims:
+                path = self.get_cache_path(victim.path)
+                try:
+                    self._unlink_eviction_victim(victim.path, path)
+                    self._record_eviction(victim.path, path, victim.allocated_bytes)
+                except OSError as exc:
+                    logger.warning("Failed to evict %s: %s", victim.path, exc)
+                    return False
+        return True
 
     def _known_shortfall(self, needed: int) -> bool:
         shortfall = self._shortfall
@@ -1168,9 +1239,11 @@ class CacheManager:
             return False
         return needed > freeable
 
-    def _freeable_bytes(self, needed: int) -> Optional[int]:
+    def _freeable_bytes(
+        self, needed: int, *, victims: Optional[List[_EvictionVictim]] = None,
+    ) -> Optional[int]:
         """Bytes an eviction pass could free, or None after an incomplete retry."""
-        return self._evict_by_access(needed, recomputable=None, dry_run=True, count=True)
+        return self._evict_by_access(needed, recomputable=None, dry_run=True, count=True, victims=victims)
 
     def _grants_unavailable(self, reason: str) -> bool:
         """Refuse a streaming grant the filesystem cannot measure; log it once."""
@@ -1582,6 +1655,7 @@ class CacheManager:
     def _evict_if_still_clean(
         self, virtual_path: str, cache_path: Path, *, recomputable: Optional[bool] = False,
         dry_run: bool = False, selected_access: Optional[float] = None,
+        victims: Optional[List[_EvictionVictim]] = None, descriptors_guarded: bool = False,
     ) -> Optional[int]:
         """Reclaim cache bytes if the row is still CLEAN and describes the file.
 
@@ -1623,7 +1697,8 @@ class CacheManager:
             # the old name: the cached copy stays until the repair is resolved.
             if self.member_repairs.covers(virtual_path) or self.member_repairs.kept_inode(cache_path):
                 return 0
-            guard = self.descriptor_guard(virtual_path) if self.descriptor_guard else nullcontext(False)
+            guard = (self.descriptor_guard(virtual_path)
+                     if self.descriptor_guard and not descriptors_guarded else nullcontext(False))
             with guard as is_open:
                 if is_open:
                     return 0
@@ -1657,31 +1732,45 @@ class CacheManager:
                     if selected_access is not None and last_access > selected_access:
                         return None
                     freed = self._path_data_bytes(cache_path, st)
-                    if dry_run or freed == 0:
+                    if dry_run:
+                        if victims is not None and freed:
+                            victims.append(_EvictionVictim(virtual_path, selected_access, identity, freed))
                         return freed
-                    if self.forget_listed_attrs:
-                        self.forget_listed_attrs(virtual_path)
+                    if freed == 0:
+                        return 0
                     if truncate:
+                        if self.forget_listed_attrs:
+                            self.forget_listed_attrs(virtual_path)
                         truncated = self._truncate_recomputable(cache_path, st)
                         if truncated is None:
                             return 0
                     else:
-                        cache_path.unlink()
+                        self._unlink_eviction_victim(virtual_path, cache_path)
             if stale:
-                # Even in a dry run: the mismatch is verified, and the dirty
-                # transition is what makes the file sync. Nothing is reclaimed.
-                self.mark_file_dirty(virtual_path, cache_path)
+                # Batch revalidation only rejects the plan. A normal scan
+                # publishes the verified dirty transition, even in a dry run.
+                if not descriptors_guarded:
+                    self.mark_file_dirty(virtual_path, cache_path)
                 return 0
-            self._current_size_bytes = max(0, self._current_size_bytes - freed)
             if truncate:
+                self._current_size_bytes = max(0, self._current_size_bytes - freed)
                 row.size = 0
                 row.checksum = None
                 row.last_modified = truncated.st_mtime
                 self.store_file_metadata(row, cache_path=cache_path)
             else:
-                self.state_manager.remove_file_location(virtual_path, "cache")
-                self._note_cache_absent([(virtual_path, cache_path)])
+                self._record_eviction(virtual_path, cache_path, freed)
             return freed
+
+    def _unlink_eviction_victim(self, virtual_path: str, cache_path: Path):
+        if self.forget_listed_attrs:
+            self.forget_listed_attrs(virtual_path)
+        cache_path.unlink()
+
+    def _record_eviction(self, virtual_path: str, cache_path: Path, freed: int):
+        self._current_size_bytes = max(0, self._current_size_bytes - freed)
+        self.state_manager.remove_file_location(virtual_path, "cache")
+        self._note_cache_absent([(virtual_path, cache_path)])
 
     def _note_cache_absent(self, entries: List[Tuple[str, Path]]):
         """Drop paths with no cache file from later eviction scans until their rows are written.

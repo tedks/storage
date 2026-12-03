@@ -1046,13 +1046,19 @@ class StateManager:
         self._flush_access_updates()
 
     @contextmanager
+    def eviction_index_guard(self):
+        """Keep the rows and pending access marks stable across eviction."""
+        with self._access_lock, self._db_lock:
+            yield
+
+    @contextmanager
     def eviction_metadata(self, virtual_path: str) -> Iterator[Optional[Tuple[FileMetadata, float]]]:
         """Hold a candidate's row and effective access time stable during eviction.
 
         Take the locks in flush order so a demand mark is visible either in
         the pending batch or in the row, even if a flush just moved it.
         """
-        with self._access_lock, self._db_lock:
+        with self.eviction_index_guard():
             row = self.get_file_metadata(virtual_path)
             if row is None:
                 yield None
