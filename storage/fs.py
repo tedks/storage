@@ -688,8 +688,8 @@ class StorageFS(Operations):
 
         The checksum records for the path go whether or not it is cached, is
         dirty or has a writer open: they describe the members, which changed.
-        Return a verified replacement's repair error so revalidation can
-        refuse stale write admission while the inode is still recoverable.
+        Return repair or removal errors so revalidation can refuse stale
+        write admission while the inode is still recoverable.
         """
         # Resolve canonical path for metadata lookup.  Suffixed conflict
         # paths (e.g. /foo.remote0) store metadata under the canonical
@@ -741,8 +741,10 @@ class StorageFS(Operations):
                         self._forget_cached_copy_attrs(virtual_path)
                         cache_path.unlink()
                         self._reap_stale_inode(st)
-                except OSError:
+                except FileNotFoundError:
                     return
+                except OSError as error:
+                    return error
 
             if stale:
                 # A write whose row update was lost: keep the file and record
@@ -2071,9 +2073,8 @@ class StorageFS(Operations):
             return
         repair_error = self._invalidate_file_cache(resolved.requested_path)
         if repair_error is not None:
-            # The member was observed to have another version. A failed
-            # repair kept the inode, but cannot make it a writable baseline
-            # or count as a fresh check.
+            # The member has another version. Keep the retained inode
+            # stale and leave the check due after failed repair or removal.
             self._mark_last_good_stale(cache_path, witness)
             return repair_error
         if self.cache_manager.is_cached(resolved.requested_path):
@@ -2115,7 +2116,9 @@ class StorageFS(Operations):
         # denial before trying to unlink them.
         try:
             self._mark_last_good_stale(resolved.cache_path, witness, read_denied=True)
-            self._invalidate_file_cache(resolved.requested_path)
+            error = self._invalidate_file_cache(resolved.requested_path)
+            if error is not None:
+                raise error
         except Exception as exc:
             self.logger.warning("could not invalidate read-denied copy %s: %s",
                                 resolved.cache_path, exc)
