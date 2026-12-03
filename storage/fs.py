@@ -125,12 +125,13 @@ class MemberCheck:
 
 @dataclass
 class StaleWitness:
-    """An O_PATH reference to the inode being checked, and any unwritten mark."""
+    """An O_PATH reference to the inode being checked and its unwritten restrictions."""
 
     fd: int
     key: Tuple[int, int]
     checks: int = 0
     mark: Optional[bytes] = None
+    write_denied: bool = False
 
 
 class StorageFS(Operations):
@@ -1942,7 +1943,16 @@ class StorageFS(Operations):
 
         # Reserve before the probe can learn a denial. Keep the reservation
         # through any in-place fill, whose confirmation can also deny access.
-        witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, cache_stat))
+        try:
+            witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, cache_stat))
+        except FuseOSError as exc:
+            if (stale_mark == STALE_READ_DENIED
+                    and exc.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE)
+                    and self._last_good_mark(cache_path) == STALE_READ_DENIED):
+                # No safe new probe, but the existing denial still decides
+                # admission. No member or descriptor is needed to enforce it.
+                return
+            raise
         try:
             member_stat = backend.stat(canonical_path)
         except FileNotFoundError:
@@ -1984,7 +1994,8 @@ class StorageFS(Operations):
                 self._invalidate_read_denied(resolved, witness)
                 raise FuseOSError(errno.EACCES)
             if not mode & stat.S_IWUSR:
-                restrict_cached_member_write(cache_path, cache_stat)
+                with self._member_checks_lock:
+                    self._persist_member_write_denial(cache_path, witness)
         baseline = members.get(backend.name)
         if observed is None and not must_refetch:
             # No mtime: only a known size that differs from the cached copy's
@@ -2135,7 +2146,8 @@ class StorageFS(Operations):
         if self._stale_witnesses.get(witness.key) is not witness:
             return  # publication may have already closed it
         try:
-            if (not witness.checks and witness.mark is None) or os.fstat(witness.fd).st_nlink == 0:
+            idle = not witness.checks and witness.mark is None and not witness.write_denied
+            if idle or os.fstat(witness.fd).st_nlink == 0:
                 del self._stale_witnesses[witness.key]
                 os.close(witness.fd)
         except OSError as exc:
@@ -2240,30 +2252,25 @@ class StorageFS(Operations):
         with self._member_checks_lock:
             try:
                 key = self._stale_inode_key(cache_path)
+                if key is None:
+                    return
+                durable = self._read_stale_mark(cache_path)
             except FuseOSError as exc:
                 if not discarded:
                     raise
-                self.logger.warning("could not identify discarded stale copy %s: %s", cache_path, exc)
-                return
-            if key is None:
+                self.logger.warning("could not read marker of discarded copy %s: %s", cache_path, exc)
                 return
             witness = self._stale_witnesses.get(key)
-            if not discarded:
-                durable = self._read_stale_mark(cache_path)
-                remembered = witness.mark if witness is not None else None
-                if STALE_READ_DENIED in (durable, remembered) or (
-                        durable is None and remembered is None):
-                    return
-            try:
-                os.removexattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
-            except OSError as exc:
-                if exc.errno == errno.ENODATA:
-                    pass
-                elif exc.errno in (errno.ENOENT, errno.ENOTSUP):
-                    return
-                else:
-                    self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
-                    return
+            remembered = witness.mark if witness is not None else None
+            if not discarded and STALE_READ_DENIED in (durable, remembered):
+                return
+            if durable is not None:
+                try:
+                    os.removexattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+                        self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
+                        return
             if witness is not None:
                 self._forget_stale_witness(witness)
 
@@ -2786,13 +2793,17 @@ class StorageFS(Operations):
     def chmod(self, path, mode):
         """Change file mode"""
         resolved = self._resolve_path(path)
-        with self._path_locked(resolved.canonical_path):
+        with self._path_locked(resolved.canonical_path), self._member_checks_lock:
             try:
                 before = os.lstat(resolved.cache_path)
                 os.chmod(resolved.cache_path, mode)
             except OSError as e:
                 raise FuseOSError(e.errno)
             self._forget_member_fields(resolved.cache_path, before, "st_mode", "st_ctime")
+            witness = self._stale_witnesses.get((before.st_dev, before.st_ino))
+            if witness is not None and witness.write_denied:
+                witness.write_denied = False
+                self._release_stale_witness(witness)
 
     def chown(self, path, uid, gid):
         """Change file owner"""
@@ -2825,9 +2836,30 @@ class StorageFS(Operations):
             self.logger.warning("could not retire member fields %s of %s: %s",
                                 ",".join(fields), cache_path, exc)
 
-    @staticmethod
-    def _require_imported_write_permission(cache_path: Path):
-        StorageFS._require_imported_permission(cache_path, stat.S_IWUSR)
+    def _persist_member_write_denial(self, cache_path: Path, witness: StaleWitness) -> None:
+        """Under the member-check lock, retain a revocation if its xattr write fails."""
+        witness.write_denied = True
+        local = os.lstat(cache_path)
+        if (self._stale_witnesses.get(witness.key) is not witness
+                or (local.st_dev, local.st_ino) != witness.key):
+            raise FuseOSError(errno.EAGAIN)
+        restrict_cached_member_write(cache_path, local)
+        witness.write_denied = False
+        self._release_stale_witness(witness)
+
+    def _require_imported_write_permission(self, cache_path: Path):
+        if os.geteuid() == 0:
+            return
+        with self._member_checks_lock:
+            if self._stale_witnesses:
+                witness = self._stale_witnesses.get(self._stale_inode_key(cache_path))
+                if witness is not None and witness.write_denied:
+                    try:
+                        self._persist_member_write_denial(cache_path, witness)
+                    except OSError:
+                        pass  # still denied even if the mode has to stay in memory
+                    raise FuseOSError(errno.EACCES)
+        self._require_imported_permission(cache_path, stat.S_IWUSR)
 
     @staticmethod
     def _require_imported_permission(cache_path: Path, bit: int):

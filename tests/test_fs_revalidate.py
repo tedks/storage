@@ -2429,6 +2429,14 @@ class TestRefreshRound5(RevalidateTestBase):
             fn(*args)
         self.assertEqual(raised.exception.errno, code)
 
+    def assert_witness_closed(self, witness):
+        try:
+            st = os.fstat(witness.fd)
+        except OSError as exc:
+            self.assertEqual(exc.errno, errno.EBADF)
+        else:
+            self.assertNotEqual((st.st_dev, st.st_ino), witness.key)
+
     def changed_v1(self):
         """v1 cached and checked, the member at v2, the check past the age."""
         self.rewrite_member("live.log", b"version 1", mtime=1_000_000_000)
@@ -2548,6 +2556,33 @@ class TestRefreshRound5(RevalidateTestBase):
         self.fs.chmod("/f.txt", 0o644)
         self.age_checks()
         self.fs.release("/f.txt", self.fs.open("/f.txt", os.O_RDWR))
+
+    def test_unpersisted_write_denial_blocks_offline_mutation(self):
+        path = "/f.txt"
+        source = self.rewrite_member("f.txt", b"original", mtime=1_000_000_000)
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "f.txt"
+        source.chmod(0o444)
+        self.age_checks()
+        setxattr = os.setxattr
+
+        def refuse_attributes(target, name, *args, **kwargs):
+            if Path(target) == cached and name == MEMBER_ATTRS_XATTR:
+                raise OSError(errno.EIO, "cannot persist narrowed source mode")
+            return setxattr(target, name, *args, **kwargs)
+
+        with patch.object(os, "setxattr", side_effect=refuse_attributes):
+            self.assert_errno(errno.EIO, self.fs.open, path, os.O_RDWR)
+            self.member.set_available(False)
+            self.assertEqual(self.read_through(path), b"original")
+            for flags in (os.O_RDWR, os.O_WRONLY, os.O_WRONLY | os.O_TRUNC):
+                self.assert_errno(errno.EACCES, self.fs.open, path, flags)
+            self.assert_errno(errno.EACCES, self.fs.truncate, path, 0)
+        self.assertEqual(cached.read_bytes(), b"original")
+        self.assert_errno(errno.EACCES, self.fs.open, path, os.O_WRONLY)
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.fs.chmod(path, 0o644)
+        self.fs.release(path, self.fs.open(path, os.O_RDWR))
 
     def test_ns_only_baseline_refetches_an_older_same_size_version_after_restart(self):
         real_stat = self.member.stat
@@ -3160,7 +3195,7 @@ class TestRefreshRound5(RevalidateTestBase):
                 self.assertEqual(aliased.read_bytes(), b"original")
                 self.fs.unlink(alias)
         self.assertEqual(self.fs._stale_witnesses, {})
-        self.assert_errno(errno.EBADF, os.fstat, witness.fd)
+        self.assert_witness_closed(witness)
 
     def test_witness_budget_stops_new_probes_without_losing_offline_dirty_or_denial(self):
         denied, due, dirty = "/denied.log", "/due.log", "/dirty.log"
@@ -3197,7 +3232,7 @@ class TestRefreshRound5(RevalidateTestBase):
             # The denied inode becomes durable when its marker can be written.
             self.assert_errno(errno.EACCES, self.read_through, denied)
             self.assertEqual(self.fs._stale_witnesses, {})
-            self.assert_errno(errno.EBADF, os.fstat, witness.fd)
+            self.assert_witness_closed(witness)
             self.member.set_available(True)
             self.assertEqual(self.read_through(due), b"warm")
             self.assertEqual(self.fs._stale_witnesses, {})
@@ -3240,6 +3275,54 @@ class TestRefreshRound5(RevalidateTestBase):
         finally:
             self.fs.release(path, fh)
 
+    def test_a_durable_denial_keeps_its_errno_when_no_witness_fits(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.age_checks()
+        real_open = os.open
+
+        def no_witness(target, flags, *args, **kwargs):
+            if flags & os.O_PATH:
+                raise OSError(errno.EMFILE, "descriptor table exhausted")
+            return real_open(target, flags, *args, **kwargs)
+
+        with self.count_stats() as stats:
+            with patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0):
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            with patch.object(os, "open", side_effect=no_witness):
+                self.assert_errno(errno.EACCES, self.read_through, path)
+        stats.assert_not_called()
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+    def test_discard_clears_a_volatile_mark_without_removing_an_absent_xattr(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        fh = self.fs.open(path, os.O_WRONLY)
+        try:
+            self.deny_read_with_unwritable_marker(path)
+        finally:
+            self.fs.release(path, fh)
+        self.member.set_available(False)
+        remove = os.removexattr
+
+        def broken_remove(target, name, *args, **kwargs):
+            if name == STALE_LAST_GOOD_XATTR:
+                raise OSError(errno.EIO, "cannot remove cache marker")
+            return remove(target, name, *args, **kwargs)
+
+        with self.unwritable_access_marker(), patch.object(os, "removexattr", side_effect=broken_remove):
+            self.fs.release(path, self.fs.open(path, os.O_WRONLY | os.O_TRUNC))
+            self.assertEqual(self.read_through(path), b"")
+        self.assertEqual(self.fs._stale_witnesses, {})
+
     def test_witness_cleanup_after_eviction_and_unmount(self):
         path = "/live.log"
         cached = self.cache_dir / "live.log"
@@ -3261,7 +3344,7 @@ class TestRefreshRound5(RevalidateTestBase):
                     self.fs.destroy("/")
                     self.assertEqual(cached.read_bytes(), b"original")
                 self.assertEqual(self.fs._stale_witnesses, {})
-                self.assert_errno(errno.EBADF, os.fstat, witness.fd)
+                self.assert_witness_closed(witness)
                 if evict:
                     self.assertEqual(self.read_through(path), b"original")
 
@@ -3270,19 +3353,19 @@ class TestRefreshRound5(RevalidateTestBase):
         cached = self.cache_dir / "live.log"
         replace = os.replace
         record = self.fs._record_fetched
-        displaced_fds = []
+        displaced = []
 
         def observe_replacement(source, target, *args, **kwargs):
             if Path(target) == cached:
                 witness, = self.fs._stale_witnesses.values()
                 self.assertEqual(os.fstat(witness.fd).st_ino, cached.stat().st_ino)
-                displaced_fds.append(witness.fd)
+                displaced.append(witness)
             return replace(source, target, *args, **kwargs)
 
         def record_install(*args, **kwargs):
-            fd, = displaced_fds
+            witness, = displaced
             self.assertEqual(self.fs._stale_witnesses, {})
-            self.assert_errno(errno.EBADF, os.fstat, fd)
+            self.assert_witness_closed(witness)
             return record(*args, **kwargs)
 
         with patch.object(os, "replace", side_effect=observe_replacement), patch.object(
