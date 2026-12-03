@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Tuple
 import click
 
 from .backends.base import Backend
-from .backends.ssh import SSHBackend, SSHProbeCleanupError
+from .backends.ssh import SSHBackend, SSHProbeCleanupError, SSHProbeOpenTimeout
 from .file_config import FileConfig, get_file_config, get_inherited_config, set_file_config
 from .fs import fuse_mount_options, listing_fresh_window, mount_storage
 from .mount_profiles import (
@@ -64,7 +64,14 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
                             failed_connections.add(scope)
                             continue
                         clients[scope] = client
-                    identity = backend.filesystem_identity(client)
+                    try:
+                        identity = backend.filesystem_identity(client)
+                    except SSHProbeOpenTimeout as exc:
+                        backend.logger.debug("member %s: filesystem probe failed: %s", name, exc)
+                        # The reader can still report active after a silent peer.
+                        # ExitStack owns cleanup; only reuse needs to stop here.
+                        del clients[scope]
+                        continue
                 else:
                     identity = backend.filesystem_identity()
                     if not backend.probe_reached_host:

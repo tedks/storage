@@ -29,7 +29,8 @@ from .base import (
 )
 from .ssh_pool import (
     CommandTimeout, MemberConnection, MemberUnavailable, RootAvailability,
-    SFTPLease, is_connection_error, is_transient_oserror, run_channel_command,
+    SFTPLease, is_channel_open_timeout, is_connection_error, is_transient_oserror,
+    run_channel_command,
 )
 
 _T = TypeVar("_T")
@@ -141,6 +142,10 @@ class _SSHConnectionConfig:
     key_filename: Optional[str]
     connect_timeout: float
     bulk_capacity_wait_timeout: Optional[float]
+
+
+class SSHProbeOpenTimeout(RuntimeError):
+    """A shared startup connection did not answer a session-open request."""
 
 
 class SSHProbeCleanupError(RuntimeError):
@@ -909,7 +914,8 @@ class SSHBackend(Backend):
         """The device id of this root (stat -c %d), on this host and port.
 
         A startup caller can pass a transient client shared by compatible
-        roots. The serving pool must stay unopened until FUSE daemonizes.
+        roots. An unanswered channel open raises SSHProbeOpenTimeout for
+        that caller to retire the client. The serving pool stays unopened.
         """
         self.probe_reached_host = False
         probe = (self.filesystem_probe_connection() if probe_client is None
@@ -926,7 +932,14 @@ class SSHBackend(Backend):
                         raise socket.timeout("filesystem probe timed out")
                     return left
 
-                channel = client.get_transport().open_session(timeout=remaining())
+                transport = client.get_transport()
+                open_timeout = remaining()
+                try:
+                    channel = transport.open_session(timeout=open_timeout)
+                except Exception as exc:
+                    if probe_client is not None and is_channel_open_timeout(exc):
+                        raise SSHProbeOpenTimeout(str(exc)) from exc
+                    raise
                 try:
                     rc, output = run_channel_command(channel, cmd, remaining)
                     text = output.decode(errors="replace").strip()
@@ -935,7 +948,7 @@ class SSHBackend(Backend):
                     return (self.host, self.port, int(text))
                 finally:
                     channel.close()
-        except SSHProbeCleanupError:
+        except (SSHProbeCleanupError, SSHProbeOpenTimeout):
             raise
         except Exception as exc:
             self.logger.debug("member %s: filesystem probe failed: %s", self.name, exc)

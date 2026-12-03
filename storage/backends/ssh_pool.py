@@ -331,10 +331,12 @@ def run_bounded(chan, timeout: float, fn):
         watchdog.cancel(deadline)
 
 
-def _is_open_timeout(exc: BaseException) -> bool:
+def is_channel_open_timeout(exc: BaseException) -> bool:
     """paramiko reports a channel open that got no reply as an SSHException."""
     return isinstance(exc, socket.timeout) or (
-        isinstance(exc, paramiko.SSHException) and "timeout" in str(exc).lower())
+        isinstance(exc, paramiko.SSHException)
+        and not isinstance(exc, paramiko.ChannelException)
+        and "timeout" in str(exc).lower())
 
 
 class _State(enum.Enum):
@@ -1187,7 +1189,7 @@ class MemberConnection:
                     if self.is_current(generation):
                         raise
                     continue
-                if transport.is_active() and not _is_open_timeout(exc):
+                if transport.is_active() and not is_channel_open_timeout(exc):
                     raise  # the transport is fine; the open was rejected
                 # The open got no reply in time, or found the transport gone.
                 self._fail_transport(generation, exc)
@@ -1321,7 +1323,7 @@ class MemberConnection:
                 raise MemberUnavailable(
                     f"SSH member {self.name}: the server refused an exec channel") from exc
             except Exception as exc:
-                if not transport.is_active() or _is_open_timeout(exc):
+                if not transport.is_active() or is_channel_open_timeout(exc):
                     body_error = exc
                 raise
             with self._cond:

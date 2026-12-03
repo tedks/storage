@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import paramiko
 from click.testing import CliRunner
 
 from storage.backends.local import LocalBackend
@@ -1070,6 +1071,60 @@ backends = ["{self.temp_dir / 'a'}", "{self.temp_dir / 'b'}"]
         self.assertEqual(result.exit_code, 0, msg=result.output + result.stderr)
         mount.assert_called_once()
         return result
+
+    def test_mount_recovers_from_unanswered_channel_open(self):
+        config = self.temp_dir / "storage.toml"
+        config.write_text(f"""
+[mounts.sh]
+mountpoint = "{self.temp_dir / 'mnt'}"
+cache = "{self.temp_dir / 'cache'}"
+backends = [
+  "ssh://u@h.example:/bad",
+  "ssh://u@h.example:/left",
+  "ssh://u@h.example:/right",
+]
+""")
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                clients = []
+                opened = []
+
+                def open_client(backend):
+                    member = SimpleNamespace(commands=[], probe_results={}, fs=(0, b"7\n"))
+                    client = _FakeClient(member)
+                    clients.append(client)
+                    opened.append(str(backend.remote_path))
+                    if len(clients) == 1:
+                        open_session = client.transport.open_session
+
+                        def first_transport_open(timeout):
+                            if not refused:
+                                assert client.transport.is_active()
+                                raise paramiko.SSHException("Timeout opening channel.")
+                            client.transport.open_session = open_session
+                            raise paramiko.ChannelException(1, "Administratively prohibited")
+
+                        client.transport.open_session = first_transport_open
+                    return client
+
+                def mount_storage(*args, **kwargs):
+                    self.assertTrue(all(c.closed and c.transport.joined for c in clients))
+
+                with patch.object(SSHBackend, "_open_client", autospec=True,
+                                  side_effect=open_client), \
+                     patch("storage.cli_mount.mount_storage", side_effect=mount_storage) as mount:
+                    result = CliRunner().invoke(main, ["mount", "--config", str(config), "sh"])
+
+                self.assertEqual(0, result.exit_code, result.output)
+                mount.assert_called_once()
+                expected_opens = ["/bad"] if refused else ["/bad", "/left"]
+                self.assertEqual(expected_opens, opened)
+                self.assertEqual(
+                    ["stat -L -c %d -- /left", "stat -L -c %d -- /right"],
+                    [command for client in clients for command in client.transport.member.commands],
+                )
+                self.assertIn("Warning: members remote1, remote2 store on the same filesystem",
+                              result.stderr)
 
     def test_warns_by_name_on_stderr_without_paths(self):
         result = self._mount()
