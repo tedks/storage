@@ -2165,11 +2165,11 @@ class StorageFS(Operations):
                 # This check's inode stopped being named during the probe.
                 # The pathname is no longer a place to store its restriction.
                 raise FuseOSError(errno.EAGAIN)
-            # A staleness observation cannot narrow a known or unreadable
-            # read-denial marker. Confirmed denial is safe to record directly.
-            if (witness.mark != STALE_READ_DENIED
-                    and self._read_stale_mark(cache_path, witness) == STALE_READ_DENIED):
-                witness.mark = STALE_READ_DENIED
+            # Keep a durable denial and never overwrite unknown evidence.
+            durable = self._read_stale_mark(cache_path)
+            if durable == STALE_READ_DENIED or durable == witness.mark:
+                self._forget_stale_witness(witness)
+                return True
             return self._persist_stale_witness(cache_path, witness)
 
     def _persist_stale_witness(self, cache_path: Path, witness: StaleWitness) -> bool:
@@ -2179,9 +2179,12 @@ class StorageFS(Operations):
         except OSError as exc:
             self.logger.warning("could not mark %s stale: %s", cache_path, exc)
             return False
-        witness.mark = None  # the inode itself now carries the restriction
-        self._release_stale_witness(witness.key)
+        self._forget_stale_witness(witness)
         return True
+
+    def _forget_stale_witness(self, witness: StaleWitness) -> None:
+        witness.mark = None
+        self._release_stale_witness(witness.key)
 
     @staticmethod
     def _stale_inode_key(cache_path: Path) -> Optional[Tuple[int, int]]:
@@ -2200,26 +2203,26 @@ class StorageFS(Operations):
             if key is None:
                 return None
             witness = self._stale_witnesses.get(key)
-            mark = self._read_stale_mark(cache_path, witness)
-            if witness is not None and witness.mark is not None:
-                # Retry local persistence even while the member is offline or
-                # a DIRTY row prevents revalidation. An unreadable xattr above
-                # still fails closed without replacing unknown evidence.
-                witness.mark = mark
-                self._persist_stale_witness(cache_path, witness)
+            durable = self._read_stale_mark(cache_path)
+            if witness is None or witness.mark is None:
+                return durable
+            mark = witness.mark
+            if durable == STALE_READ_DENIED or durable == mark:
+                self._forget_stale_witness(witness)
+                return durable
+            # Retry persistence even offline or when a DIRTY row prevents
+            # revalidation. A read error above leaves both forms of evidence.
+            self._persist_stale_witness(cache_path, witness)
             return mark
 
     @staticmethod
-    def _read_stale_mark(cache_path: Path, witness: Optional[StaleWitness]) -> Optional[bytes]:
+    def _read_stale_mark(cache_path: Path) -> Optional[bytes]:
         try:
-            mark = os.getxattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
+            return os.getxattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
         except OSError as exc:
             if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
                 raise FuseOSError(exc.errno or errno.EIO) from exc
-            mark = None
-        if witness is not None and (mark is None or witness.mark == STALE_READ_DENIED):
-            return witness.mark
-        return mark
+            return None
 
     def _is_stale_last_good(self, cache_path: Path) -> bool:
         return self._last_good_mark(cache_path) is not None
@@ -2236,8 +2239,12 @@ class StorageFS(Operations):
             if key is None:
                 return
             witness = self._stale_witnesses.get(key)
-            if not discarded and self._read_stale_mark(cache_path, witness) in (None, STALE_READ_DENIED):
-                return
+            if not discarded:
+                durable = self._read_stale_mark(cache_path)
+                remembered = witness.mark if witness is not None else None
+                if STALE_READ_DENIED in (durable, remembered) or (
+                        durable is None and remembered is None):
+                    return
             try:
                 os.removexattr(str(cache_path), STALE_LAST_GOOD_XATTR, follow_symlinks=False)
             except OSError as exc:
@@ -2249,8 +2256,7 @@ class StorageFS(Operations):
                     self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
                     return
             if witness is not None:
-                witness.mark = None
-                self._release_stale_witness(key)
+                self._forget_stale_witness(witness)
 
     @staticmethod
     def _is_range_available(ranges: List[Tuple[int, int]], start: int, end: int) -> bool:
@@ -2959,7 +2965,7 @@ class StorageFS(Operations):
             repair_error = self._revalidate_cached_file(resolved, witnesses, keep_named=not streams)
             if repair_error is not None and not read_only:
                 raise FuseOSError(_full_fill_errno(repair_error)) from repair_error
-        stale_mark = self._last_good_mark(cache_path) if resolved.backend_name is None else None
+        stale_mark = self._last_good_mark(cache_path)
         refresh_due = resolved.canonical_path in self._refresh_pending
         reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
         if stale_mark == STALE_READ_DENIED and reads_bytes and not refresh_due:
@@ -3927,7 +3933,7 @@ class StorageFS(Operations):
         """Update file timestamps"""
         resolved = self._resolve_path(path)
         cache_path = resolved.cache_path
-        if not resolved.backend_name and self._is_stale_last_good(cache_path):
+        if self._is_stale_last_good(cache_path):
             # A known stale copy is no baseline for a change (a touch would
             # record a modification of old bytes).
             raise FuseOSError(errno.EAGAIN)
