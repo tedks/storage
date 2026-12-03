@@ -1610,6 +1610,7 @@ class CacheManager:
                     member_stat = None
                 except NotImplementedError:
                     member_stat = None
+            self._note_fill_write_denial(replace_identity, member_stat)
             if enforce_read_denial and _denies_read(member_stat):
                 self.note_fill_read_denial(errno.EACCES)
                 return CacheFetch.FAILED
@@ -1663,6 +1664,19 @@ class CacheManager:
     def fill_read_denied(self) -> bool:
         return bool(getattr(self._fill_errno, "read_denied", False))
 
+    def _note_fill_write_denial(self, replace_identity, *stats) -> None:
+        """A failed refresh can revoke writes on the inode it leaves named."""
+        if replace_identity is None or os.geteuid() == 0:
+            return
+        for st in stats:
+            mode = getattr(st, "st_mode", None)
+            if type(mode) is int and not mode & stat_module.S_IWUSR:
+                self._fill_errno.write_denied_identity = replace_identity
+                return
+
+    def fill_write_denied(self, replace_identity: tuple) -> bool:
+        return getattr(self._fill_errno, "write_denied_identity", None) == replace_identity
+
     def take_fill_errno(self) -> Optional[int]:
         """The errno this thread's last failed fill reported, once (cleared,
         with the associated provenance and installation notes)."""
@@ -1670,6 +1684,7 @@ class CacheManager:
         self._fill_errno.code = None
         self._fill_errno.absent = False
         self._fill_errno.read_denied = False
+        self._fill_errno.write_denied_identity = None
         self._fill_errno.installed = None
         return code
 
@@ -1727,6 +1742,7 @@ class CacheManager:
             current = regular_file_stat(cache_path)
             return current is None or cache_identity(current) != replace_identity
 
+        self._note_fill_write_denial(replace_identity, member_stat)
         with self._lock:
             reserved = self._round_up(expected_size)
             admitted = self._admit_whole_copy(lambda: self.ensure_space(reserved), cache_path, winner=other_winner)
@@ -1786,18 +1802,21 @@ class CacheManager:
                 # retry inside confirm_member_stat and the second call.
                 budget = StatBudget(2)
                 fd_stats = bound.source_stats if bound is not None else ()
+                self._note_fill_write_denial(replace_identity, *fd_stats)
                 read_denied = read_denied or any(_denies_read(fd_st) for fd_st in fd_stats)
                 try:
                     newest, version = confirm_member_stat(
                         backend, source_virtual_path, member_stat, st.st_size, budget,
                         full_fill=True)
                     token_seen = token_seen or has_version_token(newest)
+                    self._note_fill_write_denial(replace_identity, newest)
                     read_denied = read_denied or _denies_read(newest)
                     if version == MemberVersion.UNCONFIRMED and budget.remaining:
                         newest, version = confirm_member_stat(
                             backend, source_virtual_path, member_stat, st.st_size, budget,
                             full_fill=True)
                         token_seen = token_seen or has_version_token(newest)
+                        self._note_fill_write_denial(replace_identity, newest)
                         read_denied = read_denied or _denies_read(newest)
                 except OSError as exc:
                     if reads_bytes and read_denied:
@@ -1906,6 +1925,9 @@ class CacheManager:
             # and a failure after the link leaves the sum unknown.
             with self._lock:
                 self._size_dirty = True
+            if bound is not None:
+                # A transfer can fail before returning its descriptor evidence.
+                self._note_fill_write_denial(replace_identity, *bound.source_stats)
             # A byte-reading open must retain a read denial observed in
             # source attributes even if a later step failed locally.
             if reads_bytes and (read_denied or (bound is not None and any(
