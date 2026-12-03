@@ -99,10 +99,18 @@ class _EntryAttrs(NamedTuple):
     member_observations: Dict[str, _Observation]
 
 
+class _MemberTransfer(NamedTuple):
+    receiver: concurrent.futures.Future
+    displaced: Optional[concurrent.futures.Future]
+    source: Optional[concurrent.futures.Future]
+    child_seq: int
+
+
 @dataclass
 class _ProgressiveMemberListing:
     ticket: _ListingTicket
     receiver: Optional[concurrent.futures.Future] = None
+    completed: Optional[concurrent.futures.Future] = None
 
 
 def _member_mutation(path_args: int):
@@ -1192,7 +1200,17 @@ class NamespaceService:
                 else:
                     ticket = self._begin_listing_locked(path)
                     first = concurrent.futures.Future()
-                    self._first_publications[path] = (ticket.generation, first)
+                    # Reserve peer results before switching owners. Local
+                    # directory I/O can block before callbacks attach.
+                    adopted = {}
+                    # No executor-lock holder takes listing_lock. Receiver
+                    # delivery and cancellation also happen outside both.
+                    with self._listing_executors_lock:
+                        for member in self.backends:
+                            active = self._progressive_member_listings.get((path, member))
+                            if active is not None and active.ticket.generation == ticket.generation:
+                                adopted[member] = self._transfer_member_receiver_locked(active)
+                        self._first_publications[path] = (ticket.generation, first)
         # The snapshot and the attributes are published, dropped and pruned
         # together; a snapshot is served only with its attributes, so the
         # `ls -l` that follows a readdir never probes per entry.
@@ -1209,7 +1227,7 @@ class NamespaceService:
         if progressive:
             if ticket is None:
                 return first.result()
-            return self._progressive_readdir(path, ticket, first)
+            return self._progressive_readdir(path, ticket, first, adopted)
 
         ticket = self._begin_listing(path)
         try:
@@ -1218,14 +1236,23 @@ class NamespaceService:
             self._end_listing(path)
 
     def _progressive_readdir(self, path: str, ticket: _ListingTicket,
-                             first: concurrent.futures.Future):
+                             first: concurrent.futures.Future,
+                             adopted: Dict[str, _MemberTransfer]):
         """Return after a successful member listing. Publish later unions on completion."""
         started_at = time.monotonic()
         listed_wall = time.time()
+        pending = {member: transfer.receiver for member, transfer in adopted.items()}
         try:
+            for transfer in adopted.values():
+                self._finish_member_transfer(transfer)
             cache_names = self._local_listing(path)
-            pending, ticket = self._submit_member_listings(path, ticket, progressive=True)
+            pending, ticket = self._submit_member_listings(path, ticket, receivers=pending)
+            if adopted:
+                ticket = _ListingTicket(ticket.generation, min(
+                    ticket.child_seq, min(transfer.child_seq for transfer in adopted.values())))
         except BaseException as exc:
+            for member, receiver in pending.items():
+                self._release_member_receiver((path, member), receiver)
             self._finish_progressive(path, first)
             first.set_exception(exc)
             raise
@@ -1257,6 +1284,7 @@ class NamespaceService:
                             path, ticket, started_at, listed_wall, cache_names,
                             outcomes, complete=finished, first=first,
                         )
+                        self._release_member_receiver((path, member), future)
                         if not first.done():
                             first.set_result(entries)
                 except Exception as exc:
@@ -1265,6 +1293,7 @@ class NamespaceService:
                     else:
                         self.logger.exception("could not publish a later directory listing")
                 finally:
+                    self._release_member_receiver((path, member), future)
                     if finished:
                         self._finish_progressive(path, first)
 
@@ -1442,36 +1471,38 @@ class NamespaceService:
 
     def _submit_member_listings(
         self, path: str, ticket: _ListingTicket, background: bool = False,
-        *, progressive: bool = False,
+        *, receivers: Optional[Dict[str, concurrent.futures.Future]] = None,
     ) -> Tuple[Dict[str, Optional[concurrent.futures.Future]], _ListingTicket]:
         """Start or take over member work. None means list the member inline."""
-        futures: Dict[str, Optional[concurrent.futures.Future]] = {}
+        progressive = receivers is not None
+        futures: Dict[str, Optional[concurrent.futures.Future]] = dict(receivers or {})
         if len(self.backends) <= 1 and not background:
             return {name: None for name in self.backends}, ticket
         oldest_child_seq = ticket.child_seq
         for backend_name, backend in self.backends.items():
+            if backend_name in futures:
+                continue
             key = (path, backend_name)
             operation = None
-            displaced = None
-            receiver = concurrent.futures.Future() if progressive else None
+            receiver = None
             with self._listing_executors_lock:
                 active = self._progressive_member_listings.get(key)
                 if progressive and active is not None and active.ticket.generation == ticket.generation:
-                    displaced, active.receiver = active.receiver, receiver
-                    oldest_child_seq = min(oldest_child_seq, active.ticket.child_seq)
-                    futures[backend_name] = receiver
+                    transfer = self._transfer_member_receiver_locked(active)
+                    oldest_child_seq = min(oldest_child_seq, transfer.child_seq)
+                    futures[backend_name] = transfer.receiver
                 else:
                     busy = (background and backend_name in self._hung_listings) or (
-                        (progressive or background) and active is not None
+                        (progressive or background) and active is not None and active.completed is None
                     )
                     if not busy and (progressive or (background and self.progressive_listings)):
+                        receiver = concurrent.futures.Future() if progressive else None
                         operation = _ProgressiveMemberListing(ticket, receiver)
                         self._progressive_member_listings[key] = operation
             if backend_name in futures:
                 # A superseded scan's callback can finish its bookkeeping
                 # now, even if the underlying operation stays blocked.
-                if displaced is not None:
-                    displaced.cancel()
+                self._finish_member_transfer(transfer)
                 continue
             if busy:
                 skipped: concurrent.futures.Future = concurrent.futures.Future()
@@ -1507,17 +1538,50 @@ class NamespaceService:
             futures[backend_name] = receiver if progressive else future
         return futures, _ListingTicket(ticket.generation, oldest_child_seq)
 
+    @staticmethod
+    def _transfer_member_receiver_locked(operation: _ProgressiveMemberListing) -> _MemberTransfer:
+        receiver = concurrent.futures.Future()
+        displaced, operation.receiver = operation.receiver, receiver
+        return _MemberTransfer(receiver, displaced, operation.completed, operation.ticket.child_seq)
+
+    def _finish_member_transfer(self, transfer: _MemberTransfer):
+        if transfer.displaced is not None:
+            transfer.displaced.cancel()
+        if transfer.source is not None:
+            self._deliver_member_result(transfer.receiver, transfer.source)
+
+    @staticmethod
+    def _deliver_member_result(receiver, source):
+        # Once delivery starts, the publication owner check fences the old scan.
+        if receiver.set_running_or_notify_cancel():
+            try:
+                result = source.result()
+            except Exception as exc:
+                receiver.set_exception(exc)
+            else:
+                receiver.set_result(result)
+
+    def _release_member_receiver(self, key, receiver):
+        with self._listing_executors_lock:
+            active = self._progressive_member_listings.get(key)
+            if active is not None and active.receiver is receiver:
+                if active.completed is None:
+                    active.receiver = None
+                else:
+                    del self._progressive_member_listings[key]
+
     def _complete_progressive_member(self, key: Tuple[str, str], future: concurrent.futures.Future):
         with self._listing_executors_lock:
-            receiver = self._progressive_member_listings.pop(key).receiver
+            operation = self._progressive_member_listings[key]
+            receiver = operation.receiver
+            if receiver is None:
+                del self._progressive_member_listings[key]
+            else:
+                # Keep a completed result transferable through callback delivery.
+                operation.completed = future
         try:
             if receiver is not None:
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    receiver.set_exception(exc)
-                else:
-                    receiver.set_result(result)
+                self._deliver_member_result(receiver, future)
         finally:
             self._end_listing(key[0])
 

@@ -329,6 +329,78 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "recovered"})
             self.assertEqual(peer.call_count, 2)
 
+    def test_progressive_expiry_keeps_peer_completion_during_local_listing(self):
+        for invalidate in (False, True):
+            with self.subTest(invalidate=invalidate):
+                self._peer_completes_during_local_listing(invalidate)
+
+    def _peer_completes_during_local_listing(self, invalidate):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        namespace.invalidate_dir_cache_entry("/")
+        old = self.backend1_dir / "old"
+        new = self.backend1_dir / "new"
+        late = self.backend2_dir / "late"
+        old.touch()
+        late.touch()
+        peer_entered, release_peer, local_entered, release_local = (
+            threading.Event() for _ in range(4))
+        read_peer = self.backends["backend2"].listdir_attrs
+        read_local = namespace._local_listing
+
+        def peer_listing(path):
+            if peer_entered.is_set():
+                raise ConnectionError("peer became unavailable")
+            result = read_peer(path)
+            peer_entered.set()
+            self.assertTrue(release_peer.wait(5))
+            return result
+
+        def hold_local(path):
+            local_entered.set()
+            self.assertTrue(release_local.wait(5))
+            return read_local(path)
+
+        with patch.object(self.backends["backend2"], "listdir_attrs",
+                          side_effect=peer_listing) as peer, \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as caller:
+            try:
+                self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "old"})
+                self.assertTrue(peer_entered.wait(2))
+                old.unlink()
+                new.touch()
+                with namespace.listing_lock:
+                    _, entries = namespace.readdir_snapshot["/"]
+                    namespace.readdir_snapshot["/"] = (
+                        time.monotonic() - namespace.listing_stale_limit - 1, entries)
+                with patch.object(namespace, "_local_listing", side_effect=hold_local):
+                    replacement = caller.submit(self.fs.readdir, "/", 0)
+                    self.assertTrue(local_entered.wait(2))
+                    release_peer.set()
+                    # Wait for the done callback to forward B while the
+                    # replacement is still in its local directory read.
+                    namespace._listing_executor("backend2", foreground=True).submit(
+                        lambda: None).result(2)
+                    if invalidate:
+                        late.unlink()
+                        namespace.invalidate_dir_cache_entry("/")
+                    release_local.set()
+                    replacement.result(2)
+                self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+                if invalidate:
+                    self.assertNotIn("/", namespace.readdir_snapshot)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new"})
+                    self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+                    self.assertEqual(peer.call_count, 2)
+                else:
+                    self.assertEqual(peer.call_count, 1)
+                    self.assertEqual(set(self.fs.readdir("/", 0)), {".", "..", "new", "late"})
+            finally:
+                release_peer.set()
+                release_local.set()
+                new.unlink(missing_ok=True)
+                late.unlink(missing_ok=True)
+
     def test_progressive_expired_read_shares_background_member(self):
         namespace = self.fs.namespace
         namespace.progressive_listings = True
