@@ -944,6 +944,13 @@ class SSHBackend(Backend):
         finally:
             _close_probe_client(client, self.connect_timeout)
 
+    def filesystem_probe_active(self, client) -> bool:
+        """Whether a transient startup probe can be reused for another root."""
+        if self._uses_openssh:
+            return client.is_active()
+        transport = client.get_transport()
+        return transport is not None and transport.is_active()
+
     def filesystem_identity(self, probe_client=None):
         """The device id of this root (stat -c %d), on this host and port.
 

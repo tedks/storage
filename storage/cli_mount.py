@@ -48,13 +48,11 @@ def shared_filesystems(backends: Dict[str, Backend]) -> List[List[str]]:
                     continue
                 if backend.shares_transport():
                     client = clients.get(scope)
-                    if client is not None:
-                        transport = client.get_transport()
-                        if transport is None or not transport.is_active():
-                            # A previous root lost the authenticated connection.
-                            # Try this root on a fresh one and let the stack
-                            # close and join both transports before daemonizing.
-                            client = None
+                    if client is not None and not backend.filesystem_probe_active(client):
+                        # A previous root lost the authenticated connection.
+                        # Try this root on a fresh one and let the stack
+                        # close both probe connections before daemonizing.
+                        client = None
                     if client is None:
                         try:
                             client = probes.enter_context(backend.filesystem_probe_connection())
