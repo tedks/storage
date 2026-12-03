@@ -2423,17 +2423,31 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(old.io_fd, -1)
         self.assertEqual(partial.stat().st_ino, old_inode)
         self.assertEqual(cache.get_total_cache_size(), block)
+        self.assertFalse(cache._size_dirty)
 
         real_replace = os.replace
+        real_lock = cache._lock
         accounting_lock_available = []
+        dirty_at_unlock = []
+        replacement_seen = False
+
+        class ObserveCacheUnlock:
+            def __enter__(self):
+                return real_lock.__enter__()
+
+            def __exit__(self, *exc):
+                if replacement_seen and not dirty_at_unlock:
+                    dirty_at_unlock.append(cache._size_dirty)
+                return real_lock.__exit__(*exc)
 
         def probe_cache_lock():
-            acquired = cache._lock.acquire(blocking=False)
+            acquired = real_lock.acquire(blocking=False)
             if acquired:
-                cache._lock.release()
+                real_lock.release()
             accounting_lock_available.append(acquired)
 
         def replace(src, dst):
+            nonlocal replacement_seen
             real_replace(src, dst)
             if dst == partial:
                 # Probe from another thread because the lock is reentrant.
@@ -2441,11 +2455,14 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 probe = threading.Thread(target=probe_cache_lock)
                 probe.start()
                 probe.join(timeout=3)
+                replacement_seen = True
 
-        with patch("storage.streaming.os.replace", side_effect=replace):
+        with patch.object(cache, "_lock", ObserveCacheUnlock()), \
+                patch("storage.streaming.os.replace", side_effect=replace):
             second = self.fs.open(path, os.O_RDONLY)
         try:
             self.assertEqual(accounting_lock_available, [False])
+            self.assertEqual(dirty_at_unlock, [True])
             self.assertNotEqual(partial.stat().st_ino, old_inode)
             self.assertEqual(cache.get_total_cache_size(), 0)
             self.assertEqual(self.fs.read(path, block, 0, second), payload[:block])
