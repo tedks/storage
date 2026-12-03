@@ -9,8 +9,8 @@ type: task
 component: desktop
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: unstarted
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-12-02T18:41:58-00:00
 references: []
 log_events:
@@ -18,3 +18,9 @@ log_events:
   who: Ted Smith
   what: created
   comment: ""
+- time: 2026-12-03T01:36:42-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: Both verifier/refresh completion orders at 8d3ae6ff6cd5e0dfc31226ceab5443b4d4c2d252
+    prove that only the verifier requests hashes for the equal-size duplicate. Landed
+    in desktop staging as 04dae21fa8e5f14d5abf6ddd328d638d5a29c5fa.
