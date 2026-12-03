@@ -656,7 +656,7 @@ class CacheManager:
             installed = self.fetch_into_cache(
                 backend, source_virtual_path, self.get_cache_path(virtual_path), member_stat,
                 confirmed=confirmed, reserved=file_size,
-                replace_identity=replace_identity,
+                replace_identity=replace_identity, reads_bytes=reads_bytes,
             )
             self.state_manager.update_access_time(virtual_path)
             return CacheFetch.INSTALLED if installed else CacheFetch.ALREADY_CACHED
@@ -730,7 +730,8 @@ class CacheManager:
     def fetch_into_cache(self, backend: Backend, source_virtual_path: str, cache_path: Path,
                          member_stat=None, *, confirmed: Optional[list] = None,
                          reserved: Optional[int] = None,
-                         replace_identity: Optional[tuple] = None) -> bool:
+                         replace_identity: Optional[tuple] = None,
+                         reads_bytes: bool = True) -> bool:
         """Copy a member file to cache_path through a temp file beside it.
 
         The copy runs without the cache lock into a fresh name that ends in
@@ -812,7 +813,7 @@ class CacheManager:
                         token_seen = token_seen or has_version_token(newest)
                         read_denied = read_denied or _denies_read(newest)
                 except OSError as exc:
-                    if read_denied:
+                    if reads_bytes and read_denied:
                         self.note_fill_read_denial(errno.EACCES)
                     elif isinstance(exc, PermissionError) and exc.errno in (errno.EACCES, errno.EPERM):
                         self.note_fill_read_denial(exc.errno)
@@ -871,7 +872,7 @@ class CacheManager:
                 # and a copy already cached (the last good one) stays as it
                 # is. The open reports EAGAIN, retryable, for read-only and
                 # writable opens alike (CTO-208-MMAP-FALLBACK).
-                if read_denied:
+                if reads_bytes and read_denied:
                     # A read denial seen in this attempt wins over any copy,
                     # the last good one included (the open reports EACCES).
                     self.note_fill_read_denial(errno.EACCES)
@@ -942,10 +943,10 @@ class CacheManager:
             # and a failure after the link leaves the sum unknown.
             with self._lock:
                 self._size_dirty = True
-            # A copy can collect descriptor evidence and then fail while
-            # applying attributes. Keep any read denial it observed.
-            if read_denied or (bound is not None and any(
-                    _denies_read(fd_st) for fd_st in bound.source_stats)):
+            # A byte-reading open must retain a read denial observed in
+            # source attributes even if a later step failed locally.
+            if reads_bytes and (read_denied or (bound is not None and any(
+                    _denies_read(fd_st) for fd_st in bound.source_stats))):
                 self.note_fill_read_denial(errno.EACCES)
             elif bound is not None and bound.source_read_denial is not None:
                 self.note_fill_read_denial(bound.source_read_denial)
