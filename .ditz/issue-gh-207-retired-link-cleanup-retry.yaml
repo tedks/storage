@@ -1,0 +1,27 @@
+id: gh-207-retired-link-cleanup-retry
+title: Retry failed retired-cache-link unlinks during a mount
+desc: 'PR #208 makes a displaced cache inode remain charged through a hidden hardlink
+  while existing readers keep it open. When the last descriptor closes, release_replaced_inode
+  drops tracking before attempting unlink. A transient unlink failure leaves the link
+  on disk and correctly charged until the startup sweep. Repeated failures can consume
+  cache space for the rest of the mount.
+
+
+  Find an existing bounded cleanup point for retry. Confirm the exact retired inode
+  and that it has no holder under the existing allocator and descriptor lock order.
+  Keep its charge until unlink succeeds and reap its access witness only once the
+  last link is gone. Fault-inject a failed unlink followed by success and cover both
+  descriptor close orders.'
+type: bugfix
+component: storage
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T20:22:35-00:00
+references: []
+log_events:
+- time: 2026-12-03T20:22:35-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
