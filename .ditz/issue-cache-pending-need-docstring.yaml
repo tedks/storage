@@ -1,0 +1,18 @@
+id: cache-pending-need-docstring
+title: Document the live allowance admission inputs
+desc: 'PR #191 now derives base and combined need from one measurement. Update _admit_beside_pending
+  docstring to name pending as the live allowance, explain how current base need is
+  derived from total coverage and describe eviction_limit for finishing whole copies.'
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T02:21:19-00:00
+references: []
+log_events:
+- time: 2026-12-03T02:21:19-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
