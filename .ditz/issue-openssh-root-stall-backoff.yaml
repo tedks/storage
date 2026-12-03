@@ -1,0 +1,26 @@
+id: openssh-root-stall-backoff
+title: Qualify root stall backoff for owned OpenSSH transports
+desc: 'The default Paramiko transport backs off one root after consecutive SFTP stalls
+  on a transport that positively answers a probe. Owned OpenSSH currently uses operation
+  timeouts, master or session failures, and independent explicit root state. The staged
+  OpenSSH transport does not distinguish a persistently stalled filesystem from a
+  server that has stopped responding but whose local master process is still alive.
+
+
+  Design a bounded positive reachability probe before assigning an automatic stall
+  cooldown. Verify old-generation outcomes cannot suppress the new generation and
+  a healthy sibling remains usable. Compare idle and mixed-traffic cost under low
+  MaxSessions. Keep the existing default Paramiko policy and owned attach-only model.'
+type: feature
+component: listing
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:48:00-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:48:00-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
