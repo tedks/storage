@@ -29,7 +29,8 @@ from storage.fs import StorageFS
 from storage.models import SyncStatus
 from storage.mount_profiles import parse_keep_after_close
 from storage.streaming import (
-    ACTIVE_DOWNLOAD_BURST, PrefetchSession, StreamingOpen, StreamSource, _DownloadPool, _PublicationYielded,
+    ACTIVE_DOWNLOAD_BURST, LOCAL_PUBLICATION, PrefetchSession, StreamingOpen, StreamSource, _DownloadPool,
+    _PublicationYielded,
     validate_download_limits,
 )
 
@@ -85,12 +86,14 @@ class TestDownloadPoolCapacity(unittest.TestCase):
         shared = object()
         first = session("root1", shared)
         sibling = session("root2", shared)
+        publication = session("publication", shared)
         separate = session("other", object())
 
         pool = _DownloadPool(None, None, None)
         pool.running[first] = False
-        pool.ready = {sibling: (True, False), separate: (True, False)}
-        self.assertEqual(list(pool._eligible()), [separate])
+        pool.ready = {sibling: (True, False), separate: (True, False), publication: (False, True)}
+        self.assertEqual(list(pool._eligible()), [separate, publication])
+        self.assertIs(pool._take(), publication)
         self.assertIs(pool._take(), separate)
         self.assertIsNone(pool._take())
 
@@ -2718,6 +2721,27 @@ class TestFSStreamingIntegration(unittest.TestCase):
 
         self.addCleanup(restore)
         return pool
+
+    def test_waiters_ignore_shared_capacity_and_yield_to_other_transports(self):
+        manager = self.fs._streaming_manager
+        session = self._probe_session(5.0)
+        session.prefetch_complete = False
+        session.error = None
+        shared_scope = object()
+        session.backend.io_capacity_scope = lambda: shared_scope
+        pool = self._with_contention({shared_scope, (LOCAL_PUBLICATION, shared_scope)})
+        confirmation = manager._publication_wait_probe(session)
+        token = object()
+        self.assertIsNone(confirmation(token, 1.0))
+
+        pool.contended = frozenset({shared_scope})
+        bulk, _restart = manager._bulk_wait_probe(session)
+        with patch("storage.streaming.time.monotonic", side_effect=(0.0, 1.0, 2.0)):
+            self.assertIsNone(bulk())
+            self.assertIsNone(bulk())
+            pool.contended = frozenset({object()})
+            self.assertEqual(bulk(), "streaming turn yielded to other work")
+        self.assertEqual(confirmation(token, 1.0), "streaming publication yielded to other work")
 
     def test_confirmation_wait_budget_is_not_reset_by_a_yield(self):
         manager = self.fs._streaming_manager
