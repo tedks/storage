@@ -563,8 +563,9 @@ depends on its members:
   TCP_NODELAY to reduce delay for small interactive requests during bulk
   transfers. Each root still has
   its own files, availability, member name and replication role. A startup
-  same-filesystem check can make one temporary connection for that login,
-  which closes before the serving connection opens.
+  same-filesystem check reuses a temporary connection for that login and
+  reconnects after a lost probe. All temporary connections close before
+  the serving connection opens.
 - Those system `ssh` runs share one OpenSSH connection per host and user
   (`ControlMaster=auto`, bounded by `ControlPersist=60`), so an upload does
   not handshake again and a watcher rides the same connection. The sockets
