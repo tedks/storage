@@ -1,0 +1,21 @@
+id: streaming-keep-policy-control-roundtrip
+title: Allow control clients to forward the reported keep policy
+desc: 'The #188 Opus review at 8353b96 observed that streaming.get now places the
+  structured retention policy under limits, while streaming.set takes a policy string.
+  Existing clients that forward a whole get limits map after editing a scheduler limit
+  must send only the desired keys or serialize the policy themselves. Evaluate a canonical
+  writable representation while preserving current documented string input and structured
+  status shape.'
+type: task
+component: streaming
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:59:46-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:59:46-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
