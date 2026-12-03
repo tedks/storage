@@ -1,0 +1,25 @@
+id: listing-partial-coverage-reporting
+title: Report missing members in best-effort directory listings
+desc: "The Dec 2 listing integration accepts best-effort enumeration. A genuinely
+  cold directory with no names available can return dots when every member fails.
+  Keep local, dirty, and retained member names discoverable during outages. Progressive
+  #194\u2013196 does not require a desktop completeness flag.\n\nRetain typed non-success
+  observations and report failed, unavailable, timed-out and cancelled members under
+  a bounded warning and retry policy. Preserve the distinction between successful-empty
+  observations and failures. Define any future client completeness signal separately
+  from the native Nautilus update bridge. Keep the current best-effort behavior until
+  a separate behavior change is approved. See docs/specs/live-union-listings.md and
+  oq-listing-cold-partial-result."
+type: feature
+component: listing
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-03T00:34:43-00:00
+references: []
+log_events:
+- time: 2026-12-03T00:34:43-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
