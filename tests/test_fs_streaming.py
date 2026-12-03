@@ -3045,7 +3045,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.fs.read("/late.bin", len(payload), 0, vfd)
             self.assertTrue(self._wait_for(lambda: session.finalized, timeout=8.0))
 
-        def attach_finished(requested, canonical):
+        def attach_finished(requested, canonical, **kwargs):
             with session.lock:
                 session.refcount += 1
             return session
@@ -3851,8 +3851,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
         real_create = manager._create_or_attach_prefetch_session
         successor = {}
 
-        def attach_then_replace(virtual_path, canonical_path):
-            attached = real_create(virtual_path, canonical_path)
+        def attach_then_replace(virtual_path, canonical_path, **kwargs):
+            attached = real_create(virtual_path, canonical_path, **kwargs)
             self.assertIs(attached, session_a)
             with session_a.lock:
                 session_a.error = OSError(errno.EHOSTUNREACH, "simulated drop")
@@ -5624,10 +5624,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
         real_create = manager._create_or_attach_prefetch_session
         outcomes = [StreamingOpen.PREFIX_CACHED]
 
-        def first_prefix(virtual_path, canonical_path):
+        def first_prefix(virtual_path, canonical_path, **kwargs):
             if outcomes:
                 return outcomes.pop()
-            return real_create(virtual_path, canonical_path)
+            return real_create(virtual_path, canonical_path, **kwargs)
 
         with patch.object(manager, "_create_or_attach_prefetch_session", side_effect=first_prefix):
             fd = self.fs.open('/changed.bin', os.O_RDONLY)
@@ -5785,9 +5785,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 go.wait(timeout=10.0)
             return real_truncate(fd, size)
 
-        def counted(virtual_path, canonical_path):
+        def counted(virtual_path, canonical_path, **kwargs):
             entered.append(threading.current_thread().name)
-            return real_create(virtual_path, canonical_path)
+            return real_create(virtual_path, canonical_path, **kwargs)
 
         results = {}
 
@@ -5964,10 +5964,10 @@ class TestFSStreamingIntegration(unittest.TestCase):
             self.assertTrue(finish_record.wait(timeout=10.0))
             return real_on_finalized(session)
 
-        def held_attach(virtual_path, canonical_path):
+        def held_attach(virtual_path, canonical_path, **kwargs):
             before_attach.set()
             self.assertTrue(attach.wait(timeout=10.0))
-            return real_create(virtual_path, canonical_path)
+            return real_create(virtual_path, canonical_path, **kwargs)
 
         def held_close(session):
             settling.set()

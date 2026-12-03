@@ -1490,12 +1490,12 @@ class StorageFS(Operations):
                 member_stat = backend.stat(canonical_path)
             except NotImplementedError:
                 member_stat = None
+            mode = getattr(member_stat, "st_mode", None)
+            if os.geteuid() != 0 and type(mode) is int and not mode & stat.S_IRUSR:
+                raise _MemberProbeDenied(errno.EACCES, "source mode denies reads", canonical_path)
             size = getattr(member_stat, "st_size", None)
             if size is None:
                 size = backend.get_size(canonical_path)
-            mode = getattr(member_stat, "st_mode", None)
-            if os.geteuid() != 0 and type(mode) is int and not mode & stat.S_IRUSR:
-                self.cache_manager.note_fill_read_denial(errno.EACCES)
             return StreamSource(backend, member_stat, size)
 
         with self._member_checks_lock:
@@ -1517,6 +1517,8 @@ class StorageFS(Operations):
         for backend in sorted(candidates, key=lambda b: (b.name not in known, b.speed_priority)):
             try:
                 return probe(backend)
+            except _MemberProbeDenied:
+                raise
             except FileNotFoundError:
                 continue
             except Exception as exc:
@@ -2571,10 +2573,11 @@ class StorageFS(Operations):
     def _finalize_streaming_session(self, session: PrefetchSession):
         self._streaming_manager._finalize_streaming_session(session)
 
-    def _create_or_attach_prefetch_session(self, virtual_path: str, canonical_path: str) -> PrefetchSession | StreamingOpen:
+    def _create_or_attach_prefetch_session(
+        self, virtual_path: str, canonical_path: str, *, probe_existing_prefix: bool = True,
+    ) -> PrefetchSession | StreamingOpen:
         return self._streaming_manager._create_or_attach_prefetch_session(
-            virtual_path,
-            canonical_path,
+            virtual_path, canonical_path, probe_existing_prefix=probe_existing_prefix,
         )
 
     def _release_prefetch_session(self, session: PrefetchSession):
@@ -2636,7 +2639,15 @@ class StorageFS(Operations):
         local = regular_file_stat(cache_path)
         if local is None or streaming_prefix_source(marker, local) is None:
             return None
-        return witnesses.enter_context(self._reserve_stale_witness(cache_path, local))
+        try:
+            return witnesses.enter_context(self._reserve_stale_witness(cache_path, local))
+        except FuseOSError as exc:
+            if (exc.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE)
+                    and self._stale_inode_key(cache_path) == (local.st_dev, local.st_ino)
+                    and self._read_stale_mark(cache_path) == STALE_READ_DENIED):
+                # Without room for a probe, the existing marker decides.
+                raise FuseOSError(errno.EACCES) from exc
+            raise
 
     def _note_prefix_read_denial(self, path: Path, witness: Optional[StaleWitness]) -> None:
         if witness is not None:
@@ -3020,27 +3031,6 @@ class StorageFS(Operations):
         self.cache_manager.note_fill_errno(errno.ENOENT)
         return False
 
-    def _attempt_prefix_stream(
-        self, resolved: ResolvedPath, prefix_path: Path, witness: Optional[StaleWitness],
-    ) -> PrefetchSession | StreamingOpen:
-        # The range selector can see a denied mode before the manager checks
-        # for a prefix or prepares its staging inode.
-        self.cache_manager.take_fill_errno()
-        try:
-            stream = self._create_or_attach_prefetch_session(
-                resolved.requested_path, resolved.canonical_path,
-            )
-        finally:
-            denied = self.cache_manager.fill_read_denied()
-            self.cache_manager.take_fill_errno()
-            if denied:
-                self._note_prefix_read_denial(prefix_path, witness)
-        if denied and witness is not None and stream != StreamingOpen.CACHED:
-            if isinstance(stream, PrefetchSession):
-                self._release_prefetch_session(stream)
-            raise FuseOSError(errno.EACCES)
-        return stream
-
     def _open_stream(
         self, resolved: ResolvedPath, *, check_late_prefix: bool, witnesses: contextlib.ExitStack,
     ) -> tuple[PrefetchSession | StreamingOpen | None, Optional[Path], Optional[StaleWitness]]:
@@ -3058,7 +3048,10 @@ class StorageFS(Operations):
             prefix_witness = self._reserve_prefix_refill(resolved, witnesses)
         aside = None
         try:
-            stream = self._attempt_prefix_stream(resolved, cache_path, prefix_witness)
+            stream = self._create_or_attach_prefetch_session(
+                resolved.requested_path, canonical_path,
+                probe_existing_prefix=prefix_witness is not None,
+            )
             if (isinstance(stream, StreamingOpen) and stream != StreamingOpen.CACHED
                     and (check_late_prefix or stream != StreamingOpen.RANGE_UNSUPPORTED)
                     and self._has_known_offline_prefix(canonical_path, cache_path)):
@@ -3080,7 +3073,7 @@ class StorageFS(Operations):
             handed_off = False
             stream = None
             try:
-                stream = self._attempt_prefix_stream(resolved, aside or cache_path, prefix_witness)
+                stream = self._create_or_attach_prefetch_session(resolved.requested_path, canonical_path)
                 if (aside is not None and stream not in (StreamingOpen.CACHED, StreamingOpen.RANGE_UNSUPPORTED)
                         and self._has_known_offline_prefix(canonical_path, aside)):
                     raise FuseOSError(errno.EHOSTUNREACH)
@@ -3113,7 +3106,7 @@ class StorageFS(Operations):
                 return StreamingOpen.PREFIX_CACHED, None, None
             # Restore the prefix before trying recompute so it observes the
             # same protection as recompute after a failed whole-file copy.
-            if self._try_recompute(resolved):
+            if not isinstance(exc.__cause__, _MemberProbeDenied) and self._try_recompute(resolved):
                 return None, None, None
             self._streaming_manager.report_open_error("source_probe", exc)
             raise FuseOSError(exc.errno or errno.EIO) from exc
