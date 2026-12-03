@@ -3521,7 +3521,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
             if metadata.virtual_path == '/gap.bin' and not injected:
                 injected.append(metadata.last_access)
                 with patch("storage.fs.time.time", return_value=5.0):
-                    self.fs._mark_demand_access('/gap.bin', session)
+                    self.fs._mark_demand_access(self.fs._fd_map[vfd])
                 self.fs.state_manager._flush_access_updates(force=True)
                 injected.append(self.fs.state_manager.get_file_metadata('/gap.bin'))
             return real_store(metadata, *args, **kwargs)

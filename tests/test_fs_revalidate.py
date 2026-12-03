@@ -14,8 +14,10 @@ import stat
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1922,6 +1924,58 @@ class TestEvictionAccessAfterRename(RevalidateTestBase):
 
     def test_completed_read_follows_directory_rename(self):
         self._assert_rename_keeps_the_source_access(directory=True)
+
+    def test_read_completing_at_the_local_move_marks_the_repointed_path(self):
+        self.rewrite_member("a", b"hot")
+        state = self.fs.state_manager
+        fh = self.fs.open("/a", os.O_RDONLY)
+        try:
+            state.flush_access_times()
+            previous = state.get_file_metadata("/a").last_access
+
+            local_move = threading.Event()
+            read_blocked_or_done = threading.Event()
+            real_lock = state._access_lock
+            real_rename = Path.rename
+
+            class ObservedAccessLock:
+                def __enter__(self):
+                    if not real_lock.acquire(blocking=False):
+                        read_blocked_or_done.set()
+                        real_lock.acquire()
+
+                def __exit__(self, *exc):
+                    real_lock.release()
+
+            def read_at_move():
+                try:
+                    if not local_move.wait(timeout=5):
+                        raise AssertionError("rename did not reach the local move")
+                    return self.fs.read("/a", 3, 0, fh)
+                finally:
+                    read_blocked_or_done.set()
+
+            def cache_rename(path, target):
+                if path == self.cache_dir / "a":
+                    local_move.set()
+                    self.assertTrue(read_blocked_or_done.wait(timeout=5),
+                                    "read neither reached the access lock nor finished")
+                return real_rename(path, target)
+
+            with patch.object(state, "_access_lock", ObservedAccessLock()), \
+                    patch.object(Path, "rename", cache_rename), \
+                    patch.object(state, "ACCESS_FLUSH_INTERVAL_SECONDS", float("inf")), \
+                    ThreadPoolExecutor(max_workers=1) as executor:
+                read = executor.submit(read_at_move)
+                self.fs.rename("/a", "/z")
+                self.assertEqual(read.result(timeout=5), b"hot")
+                self.assertNotIn("/a", state._pending_access_updates)
+                self.assertGreater(state._pending_access_updates["/z"], previous)
+
+            state.flush_access_times()
+            self.assertGreater(state.get_file_metadata("/z").last_access, previous)
+        finally:
+            self.fs.release("/z", fh)
 
     def test_refused_rename_keeps_accesses_at_each_original_name(self):
         for name in ("a/child", "z/other"):

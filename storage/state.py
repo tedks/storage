@@ -143,6 +143,14 @@ class StateManager:
         """
         return self._db_lock
 
+    @property
+    def access_lock(self) -> threading.RLock:
+        """Order pending access marks with operations that change their paths.
+
+        Take this lock before metadata_lock and before a descriptor lock.
+        """
+        return self._access_lock
+
     def _configure_connection(self, conn: Optional[sqlite3.Connection] = None):
         """Configure SQLite pragmas for lower write amplification."""
         conn = conn or self.conn

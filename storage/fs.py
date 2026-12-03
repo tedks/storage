@@ -2331,11 +2331,6 @@ class StorageFS(Operations):
         target_cache = self.cache_manager.get_cache_path(new)
         target_before = regular_file_stat(target_cache)
         try:
-            # The caller holds the paths or the namespace lock. Persist
-            # completed accesses while the source and destination still
-            # have their own rows, before NamespaceService takes the index
-            # lock (the access batch takes the access lock first).
-            self.state_manager.flush_access_times()
             self.namespace.rename(old, new, on_local_moved=lambda: self._repoint_descriptors(old, new))
         except BaseException:
             # If the cached copy moved but the rename failed after (or
@@ -2592,7 +2587,7 @@ class StorageFS(Operations):
 
                 vfd = self._fd_counter
                 self._fd_counter += 1
-                self._fd_map[vfd] = FDEntry(
+                entry = FDEntry(
                     virtual_path=resolved.requested_path,
                     cache_path=cache_path,
                     real_fd=real_fd,
@@ -2602,11 +2597,12 @@ class StorageFS(Operations):
                     prefetch_session=prefetch_session,
                     view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
                 )
+                self._fd_map[vfd] = entry
             if resolved.backend_name and flags & os.O_TRUNC:
-                self._mark_view_changed(cache_path, self._fd_map[vfd].view_ino)
+                self._mark_view_changed(cache_path, entry.view_ino)
 
             if resolved.backend_name is None:
-                self._mark_demand_access(resolved.canonical_path, prefetch_session)
+                self._mark_demand_access(entry)
 
             return vfd
 
@@ -2678,12 +2674,19 @@ class StorageFS(Operations):
         except OSError as e:
             raise FuseOSError(e.errno)
 
-    def _mark_demand_access(self, canonical_path: str, session: Optional[PrefetchSession]):
+    def _mark_demand_access(self, entry: FDEntry):
         accessed_at = self.state_manager.access_stamp()
+        session = entry.prefetch_session
         if session is not None:
             with session.lock:
                 session.last_access = max(session.last_access, accessed_at)
-        self.cache_manager.mark_accessed(canonical_path, accessed_at=accessed_at)
+        # Finalize can take session.lock under the index lock, so release
+        # it before entering the access batch. Rename excludes that batch
+        # from the flush through descriptor repointing.
+        with self.state_manager.access_lock:
+            with self._fd_lock:
+                canonical_path = entry.canonical_path
+            self.cache_manager.mark_accessed(canonical_path, accessed_at=accessed_at)
 
     def read(self, path, size, offset, fh):
         """Read from a file"""
@@ -2711,13 +2714,7 @@ class StorageFS(Operations):
                 data = os.read(entry.real_fd, size)
 
             if entry.backend_name is None:
-                # Read under _fd_lock, as write() does: a rename re-points
-                # the entry. Unlike write() this takes no index lock; an
-                # access mark that lands on the pre-rename path only loses
-                # that one access for eviction order.
-                with self._fd_lock:
-                    canonical_path = entry.canonical_path
-                self._mark_demand_access(canonical_path, session)
+                self._mark_demand_access(entry)
 
             return data
 
@@ -2744,17 +2741,14 @@ class StorageFS(Operations):
             self.cache_manager.mark_cache_size_dirty()
 
             if entry.backend_name is None:
-                # The path is read under the index lock, which a rename
-                # holds from the cache move until it has re-pointed the
-                # descriptors: the mark lands on the row that describes
-                # this file now, never on a path whose row has moved.
-                with self.state_manager.metadata_lock:
-                    with self._fd_lock:
-                        canonical_path, cache_path = entry.canonical_path, entry.cache_path
-                    self._mark_cache_file_dirty(canonical_path, cache_path)
-                # Outside the index lock: the access batch takes its own
-                # lock before the index lock.
-                self.cache_manager.mark_accessed(canonical_path)
+                # Keep the write's row update and access mark at the same
+                # name. Rename takes these locks before it moves either.
+                with self.state_manager.access_lock:
+                    with self.state_manager.metadata_lock:
+                        with self._fd_lock:
+                            canonical_path, cache_path = entry.canonical_path, entry.cache_path
+                        self._mark_cache_file_dirty(canonical_path, cache_path)
+                    self.cache_manager.mark_accessed(canonical_path)
 
             return written
 
