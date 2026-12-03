@@ -6596,6 +6596,70 @@ class TestFSStreamingIntegration(unittest.TestCase):
                     self.backend.set_available(True)
                 self.assertEqual(self._read_whole(resolved.requested_path, 64), payload)
 
+    def test_alternate_member_denial_preserves_the_original_offline_prefix(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        name = "alternate-denial.bin"
+        cache_path, resolved = self._prefix_and_resolved(name)
+        (self.backend_dir / name).write_bytes(b"prefix and remainder")
+        other_dir = self.temp_dir / "prefix-alternate-denied"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        manager = self.fs._streaming_manager
+        select = manager.select_stream_source
+        probes = 0
+
+        def source_goes_offline_on_retry(canonical_path):
+            nonlocal probes
+            probes += 1
+            if probes == 2:
+                self.backend.set_available(False)
+            return select(canonical_path)
+
+        path = resolved.requested_path
+        try:
+            with patch.object(manager, "select_stream_source", side_effect=source_goes_offline_on_retry), \
+                    patch.object(other, "stat", side_effect=PermissionError(errno.EACCES, "alternate refused")), \
+                    self.assertRaises(FuseOSError) as denied:
+                self._read_whole(path, 64)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            self.assertEqual(probes, 2)
+            self._assert_prefix_restored(cache_path)
+            self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cache_path))
+            self.assertEqual(self._read_whole(path, 64), b"prefix")
+        finally:
+            self.backend.set_available(True)
+
+    def test_original_member_denial_survives_failure_after_alternate_selection(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        name = "denial-before-alternate.bin"
+        cache_path, resolved = self._prefix_and_resolved(name)
+        other_dir = self.temp_dir / "prefix-alternate-readable"
+        other_dir.mkdir()
+        (other_dir / name).write_bytes(b"prefix and remainder")
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends[other.name] = other
+        path = resolved.requested_path
+
+        with patch.object(self.backend, "stat", side_effect=PermissionError(errno.EACCES, "source refused")), \
+                patch.object(other, "stat", wraps=other.stat) as alternate_stat, \
+                patch("storage.streaming.os.ftruncate", side_effect=OSError(errno.EIO, "staging failed")), \
+                self.assertRaises(FuseOSError) as failed:
+            self._read_whole(path, 64)
+        self.assertEqual(alternate_stat.call_count, 2)
+        self.assertEqual(failed.exception.errno, errno.EIO)
+        self._assert_prefix_restored(cache_path)
+        self.assertEqual(os.getxattr(cache_path, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.backend.set_available(False)
+        try:
+            with self.assertRaises(FuseOSError) as offline:
+                self._read_whole(path, 64)
+            self.assertEqual(offline.exception.errno, errno.EACCES)
+        finally:
+            self.backend.set_available(True)
+
     def test_failed_probe_does_not_serve_a_prefix_cached_meanwhile(self):
         manager = self.fs._streaming_manager
         cache_path = self.cache_dir / "gone.bin"
