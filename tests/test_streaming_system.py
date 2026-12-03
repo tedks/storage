@@ -23,7 +23,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fuse import FuseOSError
+
 from storage.backends.local import LocalBackend
+from storage.cache_metadata import PREFIX_XATTR
 from storage.control import canonical_mountpoint
 from storage.fs import StorageFS
 from tests.fuse_mount import run_fuse, stop_fuse
@@ -356,6 +359,51 @@ class TestStreamingSystemRegression(unittest.TestCase):
             raise
 
         return json.loads(raw.decode("utf-8"))
+
+    def test_cached_prefix_reopen_reads_to_member_eof(self):
+        name = "prefix.bin"
+        path = "/" + name
+        payload = b"p" * 4096 + b"tail" * 8192
+        (self.backend_dir / name).write_bytes(payload)
+        cache_path = self.cache_dir / name
+        partial = self.cache_dir / (name + self.fs._PARTIAL_SUFFIX)
+        read_file = self.backend.read_file
+
+        def disconnect_after_prefix(virtual_path, offset, size):
+            if offset >= 4096:
+                raise OSError(errno.EHOSTUNREACH, "synthetic member read failure")
+            return read_file(virtual_path, offset, size)
+
+        with patch.object(self.backend, "read_file", side_effect=disconnect_after_prefix):
+            fd = self.fs.open(path, os.O_RDONLY)
+            try:
+                self.assertEqual(self.fs.read(path, 4096, 0, fd), payload[:4096])
+                with self.assertRaises(FuseOSError):
+                    self.fs.read(path, 4096, 4096, fd)
+            finally:
+                self.fs.release(path, fd)
+            self.assertTrue(self._wait_for(lambda: cache_path.exists() and not partial.exists()))
+            self.assertEqual(cache_path.read_bytes(), payload[:4096])
+            self.assertIn(PREFIX_XATTR, os.listxattr(cache_path))
+
+        self.assertTrue(self.backend.is_available())
+        # A preceding stat can put the short size in the kernel. Use the
+        # mount's normal buffered open and sequential reads across that EOF.
+        reader = """
+import os
+import sys
+
+path = sys.argv[1]
+os.stat(path)
+with open(path, "rb") as source:
+    sys.stdout.buffer.write(source.read())
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", reader, str(self.mount_dir / name)],
+            check=True, capture_output=True, timeout=MOUNTED_STEP_TIMEOUT,
+        )
+        self.assertEqual(len(result.stdout), len(payload))
+        self.assertEqual(result.stdout, payload)
 
     def test_streaming_seek_and_reopen_during_prefetch(self):
         """
