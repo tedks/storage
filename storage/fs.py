@@ -2523,7 +2523,7 @@ class StorageFS(Operations):
 
     def getattr(self, path, fh=None):
         """Get file attributes"""
-        return self.namespace.getattr(path, read_lookup=True)
+        return self.namespace.getattr(path, kernel_lookup=True)
 
     def readdir(self, path, fh):
         """Read directory contents"""

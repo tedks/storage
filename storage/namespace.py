@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from fuse import FuseOSError
 
 from .backends.base import Backend, MemberSourceMissing
-from .backends.ssh_pool import member_failure_errno
+from .backends.ssh_pool import is_connection_error, member_failure_errno
 from .cache_metadata import (
     cached_member_attributes, legacy_member_mtime, regular_file_stat, reported_mode,
     stale_record_mode,
@@ -808,7 +808,7 @@ class NamespaceService:
 
         return visible
 
-    def getattr(self, path: str, *, read_lookup: bool = False):
+    def getattr(self, path: str, *, kernel_lookup: bool = False):
         """Get file attributes, never with set-ID bits on a regular file.
 
         Whatever answers (the cache file, its member record, a listing or a
@@ -816,7 +816,7 @@ class NamespaceService:
         would honour with the member's uid on a mount without nosuid, is
         not reported (cache_metadata.reported_mode).
         """
-        attrs = self._getattr(path, read_lookup=read_lookup)
+        attrs = self._getattr(path, kernel_lookup=kernel_lookup)
         mode = attrs.get("st_mode")
         if type(mode) is int:
             stripped = reported_mode(mode)
@@ -824,8 +824,8 @@ class NamespaceService:
                 attrs = dict(attrs, st_mode=stripped)
         return attrs
 
-    def _getattr(self, path: str, *, read_lookup: bool):
-        """Get attributes. A read lookup needs definite absence before returning ENOENT."""
+    def _getattr(self, path: str, *, kernel_lookup: bool):
+        """Get attributes for a path, including the kernel lookup before a mutation."""
         resolved = self.resolve_path(path)
 
         try:
@@ -867,10 +867,10 @@ class NamespaceService:
             else:
                 backend_iter = list(self.backends.items())
 
-            listed = self._listed_attrs(resolved, backend_iter, read_lookup=read_lookup)
+            listed = self._listed_attrs(resolved, backend_iter, kernel_lookup=kernel_lookup)
             read_hints = None
             if listed is LISTED_MISSING:
-                if not read_lookup:
+                if not kernel_lookup:
                     raise FuseOSError(errno.ENOENT)
                 read_hints = self.read_source_hints(resolved)
                 if not read_hints[0]:
@@ -896,7 +896,7 @@ class NamespaceService:
             # _stat_memo): a directory reached by path, whose parent was never
             # listed, would otherwise cost a member stat at every getattr.
             remembered, epoch = self._stat_memo_get(resolved.canonical_path, resolved.backend_name)
-            present, missing = (read_hints or self.read_source_hints(resolved)) if read_lookup else ({}, set())
+            present, missing = (read_hints or self.read_source_hints(resolved)) if kernel_lookup else ({}, set())
             if remembered is not None:
                 # A newer successful listing can displace this member's
                 # memo while another member's result is still unknown.
@@ -914,13 +914,17 @@ class NamespaceService:
                     backend_iter.sort(key=lambda item: item[0] != known)
             failures = []
             unavailable = False
+            confirmed_miss = False
             for backend_name, backend in backend_iter:
-                if backend_name in missing or not backend:
+                if not backend:
                     continue
                 if not backend.is_available():
-                    if resolved.backend_name and not read_lookup:
+                    if resolved.backend_name and not kernel_lookup:
                         raise FuseOSError(errno.EHOSTUNREACH)
                     unavailable = True
+                    continue
+                if backend_name in missing:
+                    confirmed_miss = True
                     continue
                 try:
                     began = time.monotonic()
@@ -947,8 +951,11 @@ class NamespaceService:
                         backend_name)
                     return answer
                 except Exception as backend_error:
-                    if read_lookup and not isinstance(backend_error, FileNotFoundError):
-                        failures.append(member_failure_errno(backend_error))
+                    if isinstance(backend_error, FileNotFoundError):
+                        confirmed_miss = True
+                    elif kernel_lookup:
+                        failures.append((member_failure_errno(backend_error),
+                                         is_connection_error(backend_error)))
                     self.logger.debug(
                         "getattr backend fallback failed for %s on %s: %s",
                         resolved.canonical_path,
@@ -956,9 +963,19 @@ class NamespaceService:
                         backend_error,
                     )
 
-            if read_lookup and exc.errno == errno.ENOENT:
+            if kernel_lookup and exc.errno == errno.ENOENT:
+                # LOOKUP also precedes CREATE, MKDIR and rename. A definitive
+                # miss on a responsive member lets the kernel proceed while
+                # other members are offline, unless we know the name already.
+                if (
+                    (unavailable or failures) and confirmed_miss and not resolved.backend_name
+                    and all(transport for _, transport in failures) and not present
+                    and self.state_manager.get_file_metadata(resolved.canonical_path) is None
+                ):
+                    raise FuseOSError(errno.ENOENT)
                 if failures:
-                    error = next((error for error in failures if error != errno.EHOSTUNREACH), failures[0])
+                    error = next((error for error, _ in failures if error != errno.EHOSTUNREACH),
+                                 failures[0][0])
                     raise FuseOSError(error)
                 if unavailable:
                     raise FuseOSError(errno.EHOSTUNREACH)
@@ -970,7 +987,7 @@ class NamespaceService:
 
             raise FuseOSError(exc.errno)
 
-    def _listed_attrs(self, resolved: ResolvedPath, backend_iter, *, read_lookup=False):
+    def _listed_attrs(self, resolved: ResolvedPath, backend_iter, *, kernel_lookup=False):
         """Attributes of a path from its parent's listing, if any.
 
         Walks the members in the order getattr probes them, skipping the
@@ -1013,7 +1030,7 @@ class NamespaceService:
                 result = self._walk_listing_locked(listing, name, available)
                 if result is LISTED_MISSING:
                     if not self._answers_missing(listing[0], now) or (
-                        read_lookup and any(
+                        kernel_lookup and any(
                             member not in listing[1] or name in listing[1][member]
                             for member, backend in backend_iter if backend
                         )

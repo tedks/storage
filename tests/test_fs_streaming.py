@@ -565,9 +565,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
         path = "/transient.txt"
         payload = b"only holder returned after one timeout"
         (holder_dir / path[1:]).write_bytes(payload)
-        with patch.object(holder, "lstat", side_effect=TimeoutError("member is slow")) as probe:
+        with patch.object(holder, "stat", side_effect=TimeoutError("member is slow")) as probe:
             with self.assertRaises(FuseOSError) as timeout:
-                self.fs.getattr(path)
+                self.fs.open(path, os.O_RDONLY)
             self.assertEqual(timeout.exception.errno, errno.ETIMEDOUT)
         probe.assert_called_once_with(path)
         self.assertEqual(self.fs.getattr(path)["st_size"], len(payload))

@@ -746,6 +746,32 @@ class TestSymlinkReplicationThreaded(TestSymlinkReplication):
     fuse_threads = True
 
 
+class TestCreationDuringMemberOutage(_MountedCase):
+    START_SYNC = False
+
+    def test_file_and_directory_creation_keep_useful_negative_lookups(self):
+        self.assertTrue(os.path.ismount(self.mount_dir))
+        (self.backend1_dir / "existing.txt").write_text("healthy member")
+        offline = self.fs.backends["backend2"]
+        offline.set_available(False)
+        with patch.object(offline, "listdir_attrs", side_effect=ConnectionError("offline")):
+            self.assertEqual(set(os.listdir(self.mount_dir)), {"existing.txt"})
+            self.assertEqual((self.mount_dir / "existing.txt").read_text(), "healthy member")
+            with self.subTest("file after a partial listing"):
+                (self.mount_dir / "new.txt").write_text("locally writable")
+                self.assertEqual((self.cache_dir / "new.txt").read_text(), "locally writable")
+            with self.subTest("directory without a listing"):
+                self.fs.namespace.invalidate_dir_cache_entry("/")
+                (self.mount_dir / "new-dir").mkdir()
+                self.assertTrue((self.cache_dir / "new-dir").is_dir())
+            self.assertEqual(set(os.listdir(self.mount_dir)),
+                             {"existing.txt", "new.txt", "new-dir"})
+
+
+class TestCreationDuringMemberOutageThreaded(TestCreationDuringMemberOutage):
+    fuse_threads = True
+
+
 class TestProgressiveListing(_MountedCase):
     START_SYNC = False
     FS_KWARGS = {"progressive_listings": True}

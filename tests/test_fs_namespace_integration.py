@@ -657,6 +657,23 @@ class TestFSNamespaceIntegration(unittest.TestCase):
                 self.fs.getattr('/late.txt')
         self.assertEqual(raised.exception.errno, errno.ENOENT)
 
+    def test_getattr_keeps_source_loss_for_indexed_name_during_partial_outage(self):
+        path = "/recorded.txt"
+        now = time.time()
+        self.fs.state_manager.set_file_metadata(FileMetadata(
+            virtual_path=path, size=5, checksum="recorded", last_access=now,
+            last_modified=now, sync_status=SyncStatus.CLEAN, replica_count=1,
+            recomputable=False, recompute_cmd=None, encrypted=False, encryption_key_id=None,
+        ))
+        self.fs.state_manager.add_file_location(FileLocation(
+            virtual_path=path, backend_name="backend2", checksum="recorded",
+            last_synced=now, is_cached=False,
+        ))
+        self.backends["backend2"].set_available(False)
+        with self.assertRaises(FuseOSError) as raised:
+            self.fs.getattr(path)
+        self.assertEqual(raised.exception.errno, errno.EHOSTUNREACH)
+
     def test_getattr_probes_name_dropped_from_listing(self):
         # A dropped name is unknown, not absent: a file synced after the
         # listing and then evicted is on a member the listing never saw.
