@@ -150,6 +150,22 @@ class TestFSNamespaceIntegration(unittest.TestCase):
             self.assertTrue(self._wait_for(lambda: "second" in self.fs.readdir("/", 0)))
             self.assertCountEqual(calls, self.backends)
 
+    def test_progressive_cold_lookup_claims_scan_before_starting_member_work(self):
+        namespace = self.fs.namespace
+        namespace.progressive_listings = True
+        original = namespace._progressive_readdir
+
+        def before_member_work(*args):
+            # The initial cache miss and in-flight registration must be
+            # indivisible. A second caller can arrive before member work starts.
+            with namespace.listing_lock:
+                self.assertIn("/", namespace._first_publications)
+            return original(*args)
+
+        with patch.object(namespace, "_progressive_readdir", side_effect=before_member_work):
+            self.assertEqual(set(self.fs.readdir("/", 0)), {".", ".."})
+        self.assertTrue(self._wait_for(lambda: not namespace._listings_in_flight))
+
     def test_progressive_empty_success_and_late_invalidation(self):
         namespace = self.fs.namespace
         namespace.progressive_listings = True
@@ -323,6 +339,21 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         self.assertEqual(file_attrs['st_size'], len("listed"))
         self.assertEqual(file_attrs['st_mtime'], (self.backend1_dir / "listed.txt").stat().st_mtime)
         self.assertTrue(stat.S_ISDIR(dir_attrs['st_mode']))
+
+    def test_source_hints_keep_newer_listed_type_over_an_old_stat(self):
+        path = "/changed-type"
+        member_path = self.backend2_dir / path[1:]
+        member_path.touch()
+        self.assertTrue(stat.S_ISREG(self.fs.getattr(path)["st_mode"]))
+        member_path.unlink()
+        member_path.symlink_to("elsewhere")
+        self.assertIn(path[1:], self.fs.readdir("/", 0))
+
+        namespace = self.fs.namespace
+        present, missing = namespace.read_source_hints(namespace.resolve_path(path))
+        self.assertEqual(set(present), {"backend2"})
+        self.assertTrue(stat.S_ISLNK(present["backend2"]))
+        self.assertEqual(missing, {"backend1"})
 
     def test_getattr_listing_attrs_follow_member_order(self):
         (self.backend1_dir / "both.txt").write_text("one")
