@@ -3546,6 +3546,7 @@ class TestRefreshRound5(RevalidateTestBase):
         cached = self.cache_dir / "live.log"
         os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
         self.member.set_available(False)
+        baseline_mtime = cached.stat().st_mtime_ns
         real_open = os.open
 
         def refuse_open(flag, error):
@@ -3558,6 +3559,7 @@ class TestRefreshRound5(RevalidateTestBase):
         with patch.object(self.fs, "_STALE_WITNESS_LIMIT", 0):
             self.assert_errno(errno.EAGAIN, self.fs.truncate, path, 0)
             self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+            self.assert_errno(errno.EAGAIN, self.fs.create, path, 0o600)
         with refuse_open(os.O_PATH, errno.EMFILE):
             self.assert_errno(errno.EMFILE, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
         with patch.object(os, "ftruncate", side_effect=OSError(errno.EIO, "discard failed")):
@@ -3565,7 +3567,10 @@ class TestRefreshRound5(RevalidateTestBase):
 
         self.assertEqual(self.fs._stale_witnesses, {})
         self.assertEqual(cached.read_bytes(), b"original")
+        self.assertEqual(cached.stat().st_mtime_ns, baseline_mtime)
         self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(self.fs.sweep_stale_cache_metadata(), 0)
+        self.assertEqual(self.fs.state_manager.get_file_metadata(path).sync_status, SyncStatus.CLEAN)
 
     def test_discard_identity_is_known_before_original_bytes_are_truncated(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
