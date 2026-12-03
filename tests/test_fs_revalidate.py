@@ -2502,6 +2502,18 @@ class TestRefreshRound5(RevalidateTestBase):
         copies.assert_not_called()
         self.assertFalse((self.cache_dir / "f.txt").exists())
 
+    def test_cold_write_only_copy_timeout_keeps_eagain(self):
+        from storage.backends.ssh_pool import BulkCapacityTimeout
+
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"secret", mtime=1_000_000_000).chmod(0o200)
+        with patch.object(self.member, "copy_to_local",
+                          side_effect=BulkCapacityTimeout("no capacity")) as copy:
+            self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY)
+        copy.assert_called_once()
+        self.assertFalse((self.cache_dir / "f.txt").exists())
+        self.assertEqual(self.partials(), [])
+
     def test_source_open_permission_error_cannot_serve_last_good(self):
         self.changed_v1()
         real_open = os.open
@@ -2613,7 +2625,7 @@ class TestRefreshRound5(RevalidateTestBase):
         self.age_checks()
         self.fs.release("/f.txt", self.fs.open("/f.txt", os.O_RDWR))
 
-    def test_unpersisted_write_denial_blocks_offline_mutation(self):
+    def test_unpersisted_write_denial_preserves_reads_and_blocks_mutation(self):
         path = "/f.txt"
         source = self.rewrite_member("f.txt", b"original", mtime=1_000_000_000)
         self.assertEqual(self.read_through(path), b"original")
@@ -2628,7 +2640,10 @@ class TestRefreshRound5(RevalidateTestBase):
             return setxattr(target, name, *args, **kwargs)
 
         with patch.object(os, "setxattr", side_effect=refuse_attributes):
-            self.assert_errno(errno.EIO, self.fs.open, path, os.O_RDWR)
+            self.assertEqual(self.read_through(path), b"original")
+            self.assert_errno(errno.EACCES, self.fs.open, path, os.O_RDWR)
+            self.age_checks()
+            self.assertEqual(self.read_through(path), b"original")
             self.member.set_available(False)
             self.assertEqual(self.read_through(path), b"original")
             for flags in (os.O_RDWR, os.O_WRONLY, os.O_WRONLY | os.O_TRUNC):
