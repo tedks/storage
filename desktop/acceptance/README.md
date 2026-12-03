@@ -66,8 +66,12 @@ the caller list survives byte for byte, including loader substitutions.
 
 `child_preloads` uses the same private desktop and synthetic mount. It registers
 two file associations, selects each file through the private Nautilus
-FileManager1 interface, and opens it with Return on the private X display. A Nix Bash
-and a system Bash record which preloads they received and loaded. The test
+FileManager1 interface, and opens it with Return on the private X display.
+When the file row lacks keyboard focus, a single click on its name cell moves
+focus before Return. The Nautilus 50.2.2 double-click timed out on both the
+staged baseline and the integration candidate.
+
+A Nix Bash and a system Bash record which preloads they received and loaded. The test
 checks that two caller preloads survive in order, including one with the
 bridge's basename, and that the bridge and its mount settings stay out of
 the child environment. It repeats the directory update checks in the same

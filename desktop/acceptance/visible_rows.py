@@ -188,10 +188,10 @@ def verify_child_launches(Atspi, view, row, callers, cases, preload):
 
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
-    def selected(name):
+    def has_state(name, state):
         item = row(name, view)
         while item is not None and item != view:
-            if item.get_state_set().contains(Atspi.StateType.SELECTED):
+            if item.get_state_set().contains(state):
                 return True
             item = item.get_parent()
         return False
@@ -208,8 +208,22 @@ def verify_child_launches(Atspi, view, row, callers, cases, preload):
                 GLib.Variant("(ass)", ([target.as_uri()], "")), None,
                 Gio.DBusCallFlags.NO_AUTO_START, 2000, None,
             )
-            until(lambda: selected(target.name), f"Nautilus did not select {target.name}")
+            def selected():
+                return has_state(target.name, Atspi.StateType.SELECTED)
+
+            until(selected, f"Nautilus did not select {target.name}")
             keyboard.focus(target.parent.name)
+            if not has_state(target.name, Atspi.StateType.FOCUSED):
+                # An existing window can keep GTK focus on the scroll pane.
+                # Click the selected name cell once to focus the actual list item.
+                item = row(target.name, view)
+                if item.get_role() == Atspi.Role.TABLE_ROW:
+                    item = item.get_child_at_index(0)
+                bounds = item.get_extents(Atspi.CoordType.WINDOW)
+                assert bounds.width > 0 and bounds.height > 0, f"{target.name} is offscreen"
+                assert Atspi.generate_mouse_event(bounds.x + bounds.width // 2,
+                                                  bounds.y + bounds.height // 2, "b1c")
+                until(selected, f"{target.name} lost selection after focusing the list")
             keyboard.press(((0xFF0D, 1), (0xFF0D, 0)))
 
             def receipt():
