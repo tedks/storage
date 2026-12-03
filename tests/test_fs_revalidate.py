@@ -3677,6 +3677,33 @@ class TestRefreshRound5(RevalidateTestBase):
                 self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
                 self.assertEqual(self.fs._stale_witnesses, {})
 
+    def test_discard_cannot_adopt_a_replacement_after_marker_lookup(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        replacement = self.cache_dir / "replacement"
+        replacement.write_bytes(b"replacement")
+        for name in (cached, replacement):
+            os.setxattr(name, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.member.set_available(False)
+        last_good_mark = self.fs._last_good_mark
+
+        def replace_after_lookup(target):
+            mark = last_good_mark(target)
+            if target == cached:
+                os.replace(replacement, cached)
+            return mark
+
+        with patch.object(self.fs, "_last_good_mark", side_effect=replace_after_lookup):
+            self.assert_errno(errno.EAGAIN, self.fs.create, path, 0o600)
+
+        self.assertEqual(cached.read_bytes(), b"replacement")
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(self.fs._stale_witnesses, {})
+
     def test_witness_cleanup_after_eviction_and_unmount(self):
         path = "/live.log"
         cached = self.cache_dir / "live.log"
