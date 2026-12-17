@@ -115,8 +115,11 @@ class SyncRaceTestBase(ThreadingTestBase):
 class TestUploadRacingRename(SyncRaceTestBase):
     def test_replaced_target_descriptor_does_not_block_current_inode_sync(self):
         source, target = "/source.txt", "/target.txt"
-        self.cache("source.txt", b"before sync")
-        self.cache("target.txt", b"old target")
+        self.write_file(source, b"before sync")
+        self.write_file(target, b"old target")
+        self.start_sync()
+        self.wait_synced(source)
+        self.wait_synced(target)
         member_target = self.member_dir / "target.txt"
 
         displaced = self.fs.open(target, os.O_RDWR)
@@ -129,7 +132,6 @@ class TestUploadRacingRename(SyncRaceTestBase):
                 self.assertEqual(b"new content", self.read_all(target, current))
                 self.assertEqual(0, self.fs.fsync(target, False, displaced))
 
-                self.start_sync()
                 self.fs.sync_manager.queue_sync(target, force=True)
                 self.wait_idle()
                 self.assertEqual(b"before sync", member_target.read_bytes())
