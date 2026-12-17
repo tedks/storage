@@ -18,6 +18,7 @@ py_library(
         "conflicts.py",
         "control.py",
         "crypto.py",
+        "desktop_additions.py",
         "foreground_admission.py",
         "fs.py",
         "index_audit.py",
