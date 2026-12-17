@@ -3485,9 +3485,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertEqual(data, payload)
         self.assertIsInstance(session.error, OSError)
         self.assertEqual(session.error.errno, errno.EAGAIN)
-        # Not installed as a confirmed fill: the failed session's usual
-        # cleanup applies (at most an unindexed prefix, refetched on open).
+        self.assertTrue(session.background_finished.wait(timeout=5))
         self.assertIsNone(self.fs.state_manager.get_file_metadata("/cut.bin"))
+        self.assertFalse((self.cache_dir / "cut.bin").exists())
 
     def test_streaming_open_uses_cached_file_without_prefetch_session(self):
         payload = os.urandom(128 * 1024)
