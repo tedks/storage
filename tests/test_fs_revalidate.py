@@ -3762,6 +3762,89 @@ class TestRefreshRound5(RevalidateTestBase):
                 self.assertEqual(alias.read_bytes(), b"original")
                 self.assertEqual(os.getxattr(alias, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
 
+    def test_open_checks_the_replacement_descriptor(self):
+        from storage.cache_metadata import (
+            STALE_LAST_GOOD_XATTR, STALE_READ_DENIED, copy_member_attributes,
+        )
+
+        cases = (
+            ("read-mark", os.O_RDONLY, STALE_READ_DENIED, 0o644, errno.EACCES),
+            ("write-mark", os.O_WRONLY, b"1", 0o644, errno.EAGAIN),
+            ("read-mode", os.O_RDONLY, None, 0o200, errno.EACCES),
+            ("write-mode", os.O_WRONLY, None, 0o444, errno.EACCES),
+            ("allowed", os.O_RDONLY, None, 0o644, None),
+        )
+        for name, flags, mark, mode, error in cases:
+            with self.subTest(name=name):
+                path = "/" + name
+                self.rewrite_member(name, b"old")
+                self.assertEqual(self.read_through(path), b"old")
+                cached = self.cache_dir / name
+                replacement = self.cache_dir / (name + "-replacement")
+                replacement.write_bytes(b"new")
+                fd = os.open(replacement, os.O_RDWR)
+                try:
+                    copy_member_attributes(fd, SimpleNamespace(st_mode=stat.S_IFREG | mode))
+                finally:
+                    os.close(fd)
+                if mark is not None:
+                    os.setxattr(replacement, STALE_LAST_GOOD_XATTR, mark)
+
+                real_open = os.open
+                opened = []
+
+                def replace_before_open(target, open_flags, *args, **kwargs):
+                    if target == str(cached) and open_flags == flags:
+                        os.replace(replacement, cached)
+                        fd = real_open(target, open_flags, *args, **kwargs)
+                        opened.append(fd)
+                        return fd
+                    return real_open(target, open_flags, *args, **kwargs)
+
+                def read_or_close():
+                    handle = self.fs.open(path, flags)
+                    try:
+                        if flags == os.O_RDONLY:
+                            return self.fs.read(path, 3, 0, handle)
+                    finally:
+                        self.fs.release(path, handle)
+
+                with patch.object(os, "open", side_effect=replace_before_open):
+                    if error is None:
+                        self.assertEqual(read_or_close(), b"new")
+                    else:
+                        self.assert_errno(error, read_or_close)
+                self.assertEqual(len(opened), 1)
+                self.assert_errno(errno.EBADF, os.fstat, opened[0])
+
+    def test_read_denial_invalidation_keeps_a_replacement(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"old")
+        self.assertEqual(self.read_through(path), b"old")
+        cached = self.cache_dir / "live.log"
+        alias = self.cache_dir / "alias"
+        replacement = self.cache_dir / "replacement"
+        os.link(cached, alias)
+        old = cached.stat()
+        replacement.write_bytes(b"new")
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+        invalidate = self.fs._invalidate_file_cache
+
+        def replace_before_invalidation(*args, **kwargs):
+            os.replace(replacement, cached)
+            return invalidate(*args, **kwargs)
+
+        with self.fs._reserve_stale_witness(cached, old) as witness, \
+                patch.object(self.fs, "_invalidate_file_cache", side_effect=replace_before_invalidation):
+            self.fs._invalidate_read_denied(self.fs._resolve_path(path), witness)
+
+        self.assertEqual(cached.read_bytes(), b"new")
+        self.assertEqual(os.getxattr(alias, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+
     def test_write_denial_persistence_writes_the_witnessed_inode(self):
         from storage.cache_metadata import imported_mode_denies_write
 

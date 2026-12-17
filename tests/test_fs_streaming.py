@@ -3489,6 +3489,31 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertIsNone(self.fs.state_manager.get_file_metadata("/cut.bin"))
         self.assertFalse((self.cache_dir / "cut.bin").exists())
 
+    def test_reopen_does_not_join_a_complete_stream_with_failed_confirmation(self):
+        path = "/cut.bin"
+        payload = b"x" * (64 * 1024)
+        (self.backend_dir / path.lstrip("/")).write_bytes(payload)
+        initial = self.backend.stat(path)
+        timeout = BulkCapacityTimeout("no capacity to confirm publication")
+        denied = PermissionError(errno.EACCES, "fresh member probe denied")
+        with patch.object(self.backend, "stat", side_effect=[initial, timeout, denied]) as member_stat:
+            first = self.fs.open(path, os.O_RDONLY)
+            try:
+                session = self._session_for(first)
+                self.assertEqual(self.fs.read(path, len(payload), 0, first), payload)
+                self.assertTrue(session.background_finished.wait(timeout=5))
+                self.assertTrue(session.prefetch_complete)
+                self.assertEqual(session.error.errno, errno.EAGAIN)
+                with self.assertRaises(OSError) as failure:
+                    second = self.fs.open(path, os.O_RDONLY)
+                    self.fs.release(path, second)
+                self.assertEqual(failure.exception.errno, errno.EACCES)
+                self.assertEqual(member_stat.call_count, 3)
+                self.assertEqual(self.fs.read(path, len(payload), 0, first), payload)
+            finally:
+                self.fs.release(path, first)
+        self.assertFalse((self.cache_dir / path.lstrip("/")).exists())
+
     def test_streaming_open_uses_cached_file_without_prefetch_session(self):
         payload = os.urandom(128 * 1024)
         (self.backend_dir / "warm.bin").write_bytes(payload)
