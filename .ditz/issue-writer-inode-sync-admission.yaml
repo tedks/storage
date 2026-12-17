@@ -1,0 +1,20 @@
+id: writer-inode-sync-admission
+title: Port replacement writer sync admission to master
+desc: 'Port the writer identity contract from historical PR #171, commit 5454f1d0.
+  A real worker must defer on the current named inode while a writer owns it, then
+  upload the replacement while a displaced writer remains open. This is the independent
+  mainline port of storage171-stale-descriptor-sync-admission. Landing requires the
+  exact-head gates, council, independent lead, and CTO master slot.'
+type: bugfix
+component: fs
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-17T17:46:19-00:00
+references: []
+log_events:
+- time: 2026-12-17T17:46:19-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
