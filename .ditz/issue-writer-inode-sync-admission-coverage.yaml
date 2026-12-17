@@ -1,0 +1,23 @@
+id: writer-inode-sync-admission-coverage
+title: Cover conservative writer admission and writes through a displaced handle
+desc: 'Nonblocking coverage suggestions from the council on PR #217. Add direct or
+  real-worker coverage that conflict-view writers still defer and that a failed named
+  stat or descriptor fstat cannot admit an upload. Separately characterize a write
+  through a displaced writable descriptor after a replacement upload: the write targets
+  the old inode, and the named replacement bytes stay intact on the member. Check
+  dirty-generation churn under the then-current write path. The current PR verifies
+  ordinary replacement rename, current-writer exclusion, actual upload, and displaced
+  read/fsync/release.'
+type: task
+component: fs
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-17T20:45:47-00:00
+references: []
+log_events:
+- time: 2026-12-17T20:45:47-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
