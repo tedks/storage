@@ -29,3 +29,10 @@ log_events:
     Bazel gate targets and the CLI build. Seven failed targets from the initial run
     passed with lower test concurrency and short TMPDIR. Preparing the independent
     draft and reviews.
+- time: 2026-12-17T20:50:26-00:00
+  who: Ted Smith
+  what: commented
+  comment: 'Draft PR #217 is published. Formal council passed on adff49322a0319dcc1a719a5d8113d263d0f6fe6
+    against c17fdc8042fd98629c61f902fc0b92fec0f47db0. Follow-up writer-inode-sync-admission-coverage
+    tracks the nonblocking test suggestions. Independent lead review and CTO master
+    slot remain pending.'
