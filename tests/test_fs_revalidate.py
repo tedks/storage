@@ -3852,6 +3852,46 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(self.read_through(path), b"original")
         self.assert_errno(errno.ENODATA, os.getxattr, cached, STALE_LAST_GOOD_XATTR)
 
+    def test_nonzero_path_truncate_checks_replacement_permissions(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, copy_member_attributes
+
+        cases = (
+            ("denied-mode", 0o444, None, errno.EACCES, b"new"),
+            ("stale", 0o644, b"1", errno.EAGAIN, b"new"),
+            ("allowed", 0o644, None, None, b"n"),
+        )
+        for name, mode, mark, error, expected in cases:
+            with self.subTest(name=name):
+                path = "/" + name
+                self.rewrite_member(name, b"old")
+                self.assertEqual(self.read_through(path), b"old")
+                cached = self.cache_dir / name
+                replacement = self.cache_dir / (name + "-replacement")
+                replacement.write_bytes(b"new")
+                fd = os.open(replacement, os.O_RDWR)
+                try:
+                    copy_member_attributes(fd, SimpleNamespace(st_mode=stat.S_IFREG | mode))
+                finally:
+                    os.close(fd)
+                if mark is not None:
+                    os.setxattr(replacement, STALE_LAST_GOOD_XATTR, mark)
+
+                size_change = self.fs.cache_manager.cache_size_change
+
+                def publish_before_truncate(cache_path):
+                    # A completed stream publishes under the index guard,
+                    # after the pathname checks but before truncate takes it.
+                    os.replace(replacement, cached)
+                    return size_change(cache_path)
+
+                with patch.object(self.fs.cache_manager, "cache_size_change",
+                                  side_effect=publish_before_truncate):
+                    if error is None:
+                        self.fs.truncate(path, 1)
+                    else:
+                        self.assert_errno(error, self.fs.truncate, path, 1)
+                self.assertEqual(cached.read_bytes(), expected)
+
     def test_read_denial_invalidation_keeps_a_replacement(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
 
