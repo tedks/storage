@@ -1753,7 +1753,9 @@ class StreamingReadManager:
 
     def _promote_failed_session_cache_prefix(self, session: PrefetchSession) -> bool:
         with session.lock:
-            if session.detached or session.member_read_denied:
+            # A complete candidate with a failed publication has no
+            # confirmation that authorizes a shared cache name.
+            if session.detached or session.prefetch_complete or session.member_read_denied:
                 return False
             ranges = list(session.available_ranges)
             contiguous_bytes = self._contiguous_available_prefix(ranges, session.file_size)
