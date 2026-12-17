@@ -103,7 +103,8 @@ class TestFSCoreIntegration(unittest.TestCase):
         with patch.object(self.backends["backend1"], "copy_to_local", side_effect=half_then_fail):
             with self.assertRaises(FuseOSError) as ctx:
                 self.fs.open('/copy.txt.backend1', os.O_RDONLY)
-        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        # The transfer's own I/O error, not "absent" (CTO-208-LIVE-READ).
+        self.assertEqual(ctx.exception.errno, errno.EIO)
         self.assertEqual(sorted(p.name for p in self.cache_dir.rglob("*.storage.partial")), [])
         self.assertFalse((self.cache_dir / "copy.txt.backend1").exists())
 
@@ -179,6 +180,49 @@ class TestFSCoreIntegration(unittest.TestCase):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
         self.assertEqual([True], callback_results)
+
+    def test_create_failure_after_registration_closes_only_the_attempt(self):
+        live_path = "/live.txt"
+        failed_path = "/failed.txt"
+        live_fh = self.fs.create(live_path, 0o644)
+        live_entry = self.fs._fd_map[live_fh]
+        failure = RuntimeError("dirty record failed after create registration")
+        attempted = []
+        closed = []
+        real_close = self.fs._close_file_descriptor
+
+        def fail_after_registration(path, _cache_path):
+            self.assertEqual(path, failed_path)
+            [(fh, entry)] = [(fh, entry) for fh, entry in self.fs._fd_map.items()
+                             if entry.virtual_path == failed_path]
+            attempted.append((fh, entry.real_fd, os.fstat(entry.real_fd)))
+            raise failure
+
+        def record_close(fh, fd, **kwargs):
+            closed.append((fh, fd))
+            return real_close(fh, fd, **kwargs)
+
+        try:
+            with patch.object(self.fs, "_mark_cache_file_dirty", side_effect=fail_after_registration), \
+                    patch.object(self.fs, "_close_file_descriptor", side_effect=record_close), \
+                    self.assertRaises(RuntimeError) as raised:
+                self.fs.create(failed_path, 0o644)
+
+            self.assertIs(raised.exception, failure)
+            [(attempt_fh, attempt_fd, original)] = attempted
+            self.assertNotIn(attempt_fh, self.fs._fd_map)
+            self.assertEqual(closed, [(attempt_fh, attempt_fd)])
+            # The integer may already have been reused by another thread.
+            try:
+                current = os.fstat(attempt_fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                self.assertFalse(os.path.samestat(current, original))
+            self.assertIs(self.fs._fd_map[live_fh], live_entry)
+            self.assertEqual(self.fs.write(live_path, b"live", 0, live_fh), 4)
+        finally:
+            self.fs.release(live_path, live_fh)
 
     def test_create_write_and_truncate_each_bump_the_dirty_generation(self):
         # The row states asserted below are DIRTY; a live sync worker may
