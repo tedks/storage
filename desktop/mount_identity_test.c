@@ -2,6 +2,7 @@
 #include "nautilus_additions.c"
 
 #include <errno.h>
+#include <glib/gstdio.h>
 #include <stdarg.h>
 
 static const char live_generation[] = "11111111111111111111111111111111";
@@ -13,6 +14,8 @@ static guint baseline_opens;
 static guint root_opens;
 static guint64 replacement_on_root_open;
 static gboolean change_generation_on_root_open;
+static const char *replace_directory_on_root_open;
+static const char *move_destination;
 static gboolean legacy_mount_ids;
 static gboolean nested_directory_at_baseline;
 static gboolean offset_time_namespace;
@@ -63,6 +66,10 @@ long __wrap_syscall(long number, ...)
                 resolved_mount = replacement_on_root_open;
             if (change_generation_on_root_open)
                 resolved_generation = old_generation;
+            if (replace_directory_on_root_open != NULL) {
+                g_assert_cmpint(g_rename(replace_directory_on_root_open, move_destination), ==, 0);
+                g_assert_cmpint(mkdir(replace_directory_on_root_open, 0700), ==, 0);
+            }
         }
     } else if (how->resolve & RESOLVE_CACHED) {
         g_assert_cmpuint(how->resolve, ==, RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV |
@@ -81,6 +88,12 @@ int __wrap_statx(int fd, const char *path, int flags, unsigned int mask, struct 
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpstr(path, ==, "");
     g_assert_cmpint(flags, ==, AT_EMPTY_PATH | AT_STATX_DONT_SYNC);
+    if (mask == STATX_INO) {
+        struct stat status;
+        g_assert_cmpint(fstat(fd, &status), ==, 0);
+        *info = (struct statx){ .stx_ino = status.st_ino, .stx_mask = STATX_INO };
+        return 0;
+    }
     g_assert_cmpuint(mask, ==, STATX_MNT_ID_UNIQUE);
     *info = (struct statx) {
         .stx_mnt_id = resolved_mount,
@@ -179,24 +192,41 @@ int main(void)
     proc_status = NULL;
 
     legacy_mount_ids = TRUE;
-    g_assert_cmpuint(baseline_mount_id(mount, "."), ==, 0);
+    g_assert_cmpuint(baseline_identity(mount, ".").mount_id, ==, 0);
     legacy_mount_ids = FALSE;
 
     // The same relative path may look valid by the time the worker runs.
     g_autofree char *nested = g_build_filename(mount, "nested", NULL);
     g_assert_cmpint(mkdir(nested, 0700), ==, 0);
     nested_directory_at_baseline = TRUE;
-    g_assert_cmpuint(baseline_mount_id(mount, "nested"), ==, 0);
+    g_assert_cmpuint(baseline_identity(mount, "nested").inode, ==, 0);
     nested_directory_at_baseline = FALSE;
-    g_assert_cmpuint(baseline_mount_id(mount, "nested"), ==, 17);
+    Subscription directory_sub = {
+        .mount = mount, .relative = "nested", .mount_hex = mount_hex,
+        .directory_hex = "2f6e6573746564", .endpoint = endpoint, .attached = 42,
+        .identity = baseline_identity(mount, "nested"),
+    };
+    g_assert_cmpuint(directory_sub.identity.mount_id, ==, 17);
+    g_assert_cmpuint(directory_sub.identity.inode, !=, 0);
+    int current_root = open_current_root(&directory_sub);
+    g_assert_cmpint(current_root, >=, 0);
+    close(current_root);
+
+    // A replacement can have the same mount ID and relative path while
+    // the original monitored directory is still alive at its new path.
+    g_autofree char *moved = g_build_filename(mount, "moved", NULL);
+    g_assert_cmpint(g_rename(nested, moved), ==, 0);
+    g_assert_cmpint(mkdir(nested, 0700), ==, 0);
+    g_assert_cmpint(open_current_root(&directory_sub), ==, -1);
     g_assert_cmpint(rmdir(nested), ==, 0);
+    g_assert_cmpint(g_rename(moved, nested), ==, 0);
 
     Subscription sub = {
         .mount = mount, .mount_hex = mount_hex, .relative = ".", .directory_hex = "2f",
-        .endpoint = endpoint, .attached = 42, .mount_id = baseline_mount_id(mount, "."),
+        .endpoint = endpoint, .attached = 42, .identity = baseline_identity(mount, "."),
     };
     g_assert_cmpuint(baseline_opens, ==, 4);
-    g_assert_cmpuint(sub.mount_id, ==, 17);
+    g_assert_cmpuint(sub.identity.mount_id, ==, 17);
 
     // Replaced before the first worker got any mount or cursor from the socket.
     resolved_mount = 18;
@@ -229,6 +259,15 @@ int main(void)
     g_assert_cmpuint(valid->names->len, ==, 1);
     g_assert_cmpstr(g_ptr_array_index(valid->names, 0), ==, "row");
     additions_free(valid);
+
+    // A rename between the socket request and delivery must also fence
+    // the reply, even when the mount and daemon generation stay current.
+    root_opens = 0;
+    replace_directory_on_root_open = nested;
+    move_destination = moved;
+    g_assert_null(poll_with_reply(&directory_sub, live_generation));
+    g_assert_cmpint(rmdir(moved), ==, 0);
+    g_assert_cmpint(rmdir(nested), ==, 0);
     g_assert_cmpint(rmdir(mount), ==, 0);
     return 0;
 }

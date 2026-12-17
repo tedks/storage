@@ -39,10 +39,11 @@ journal of up to 128 additions. A monitor polls at roughly 500 ms
 intervals, with at most one query outstanding and a maximum of 16
 monitors in the process. The native tracer requires Linux 6.8 or newer
 for `STATX_MNT_ID_UNIQUE`. Path checks use `openat2` and exclude symlinks
-and nested mounts. The adapter captures the unique mount ID and checks
-the monitored directory with cached path resolution before constructing
-the GIO monitor. When either check is inconclusive, GIO monitoring
-continues without Storage additions.
+and nested mounts. The adapter captures the unique mount ID and directory
+inode with cached path resolution before constructing the GIO monitor.
+A subdirectory whose FUSE dentry needs revalidation uses ordinary GIO
+monitoring. The bridge also leaves GIO in charge whenever it cannot
+establish the baseline identity.
 The worker matches the socket's generation to a read-only virtual
 attribute of the current FUSE root and verifies the peer's mount and time
 namespaces. A socket left running after a remount cannot establish
@@ -52,16 +53,16 @@ The bridge needs a procfs mount that reports PIDs in the client's active PID
 namespace so it can resolve the socket peer.
 
 A delivery gap, invalidated or superseding snapshot, socket failure, or
-mount identity change stops the affected subscription and logs a
+mount or directory identity change stops the affected subscription and logs a
 warning. One later member adding more than 128 names can cause a gap.
 Nautilus keeps the rows already on screen. Use Reload to enumerate the
 current view, or navigate away and reopen it to attach a new monitor.
 The tracer covers additions by late members in the
 same progressive scan. Removal, replacement, metadata changes, refresh
 of an already complete listing, and automatic reconciliation are
-follow-up work. The worker checks the mount identity before handing off an
-event, so a concurrent remount between that check and the GIO callback is
-outside the tracer's qualification.
+follow-up work. The worker rechecks the mount and directory identities
+before handing off an event. Changes between that check and the GIO
+callback are outside the tracer's qualification.
 
 Run the synthetic native identity and clock probe with
 `nix develop --command bazel run //desktop:mount_identity_probe`.

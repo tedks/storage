@@ -27,6 +27,11 @@
 #endif
 
 typedef struct {
+    guint64 mount_id;
+    guint64 inode;
+} DirectoryIdentity;
+
+typedef struct {
     gatomicrefcount refs;
     GWeakRef monitor;
     GFile *directory;
@@ -38,7 +43,7 @@ typedef struct {
     gint64 attached;
     char *generation;
     gint64 through;
-    guint64 mount_id;
+    DirectoryIdentity identity;
     gboolean pending;
     gboolean stopped;
 } Subscription;
@@ -190,7 +195,7 @@ static guint64 root_mount_id(int root)
     return info.stx_mnt_id;
 }
 
-static gboolean directory_in_root(int root, const char *relative, gboolean cached_only)
+static guint64 directory_inode(int root, const char *relative, gboolean cached_only)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
@@ -199,31 +204,39 @@ static gboolean directory_in_root(int root, const char *relative, gboolean cache
     };
     int directory = syscall(SYS_openat2, root, relative, &how, sizeof(how));
     if (directory < 0)
-        return FALSE;
+        return 0;
+    // Read the inode from the contained descriptor without asking FUSE
+    // to refresh its attributes.
+    struct statx info;
+    gboolean known = statx(directory, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_INO, &info) == 0 &&
+                     (info.stx_mask & STATX_INO);
     close(directory);
-    return TRUE;
+    return known ? info.stx_ino : 0;
 }
 
-static guint64 baseline_mount_id(const char *mount, const char *relative)
+static DirectoryIdentity baseline_identity(const char *mount, const char *relative)
 {
-    // The owning context may use cached path components and a mount ID.
+    // The owning context may use cached path components and inode attributes.
     // No FUSE lookup, statfs or xattr belongs on this path.
     int root = open_root(mount, TRUE);
     if (root < 0)
-        return 0;
-    guint64 id = directory_in_root(root, relative, TRUE) ? root_mount_id(root) : 0;
+        return (DirectoryIdentity){0};
+    DirectoryIdentity identity = { .mount_id = root_mount_id(root) };
+    if (identity.mount_id != 0)
+        identity.inode = directory_inode(root, relative, TRUE);
     close(root);
-    return id;
+    return identity;
 }
 
-/* Worker-only: check the current root before resolving the directory. A
- * directory outside the selected instance must not acquire interest. */
+/* Worker-only: the original directory must still occupy the relative path
+ * on the original mount, including after the socket reply. */
 static int open_current_root(const Subscription *sub)
 {
     int root = open_root(sub->mount, FALSE);
     if (root < 0)
         return -1;
-    if (root_mount_id(root) == sub->mount_id && directory_in_root(root, sub->relative, FALSE))
+    if (root_mount_id(root) == sub->identity.mount_id &&
+        directory_inode(root, sub->relative, FALSE) == sub->identity.inode)
         return root;
     close(root);
     return -1;
@@ -515,7 +528,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
         base = strlen(mount);
     }
 
-    guint64 id = 0;
+    DirectoryIdentity identity = {0};
     gint64 attached = g_get_monotonic_time();
     const char *relative = NULL;
     const char *virtual_path = NULL;
@@ -527,14 +540,14 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
             socket[0] != '/' || strlen(socket) > 107) {
             g_warning("Storage desktop additions stopped: mount, directory or endpoint exceeds supported limits");
         } else {
-            id = baseline_mount_id(mount, relative);
-            if (id == 0)
-                g_warning("Storage desktop additions stopped: could not verify the directory and unique baseline mount ID");
+            identity = baseline_identity(mount, relative);
+            if (identity.mount_id == 0 || identity.inode == 0)
+                g_warning("Storage desktop additions stopped: could not verify the baseline directory identity");
         }
     }
 
     GFileMonitor *monitor = ((MonitorDirectory)symbol)(file, flags, cancellable, error);
-    if (monitor == NULL || id == 0)
+    if (monitor == NULL || identity.mount_id == 0 || identity.inode == 0)
         return monitor;
     if (g_atomic_int_add(&active_monitors, 1) >= MAX_MONITORS) {
         g_atomic_int_add(&active_monitors, -1);
@@ -552,7 +565,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     sub->directory_hex = hex_encode(virtual_path);
     sub->endpoint = g_strdup(socket);
     sub->attached = attached;
-    sub->mount_id = id;
+    sub->identity = identity;
     GSource *poll = g_timeout_source_new(POLL_MS);
     g_source_set_callback(poll, poll_subscription, sub, subscription_unref);
     g_autoptr(GMainContext) context = g_main_context_ref_thread_default();
