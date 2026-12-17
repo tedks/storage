@@ -1,0 +1,33 @@
+id: private-mount-expired-read-authority
+title: Decide whether private mounts may reuse expired read authority
+desc: 'Track the optional policy reserved in CTO-1217-AUTHORITY. Master uses the strict
+  default as #204 is forward-ported. Only still-current authenticated read evidence
+  for the same member and cached file permits a warm read while the content check
+  runs. Listing and stat establish ordinary content evidence. They can report fresh
+  metadata even when the member refuses an authenticated read. A new opener with expired
+  authority waits for strict confirmation. Preserve established offline last-good
+  behavior, held buffered generations and known or persisted denials.
+
+
+  Decide separately whether an explicitly configured private mount may return verified
+  cached bytes during an expired read grant''s asynchronous check. A choice to permit
+  it accepts possible delivery before a new denial is observed and must specify scope
+  and revocation behavior. The caller-observable blocked-stat and fresh-listing/expired-grant
+  tests describe the distinction. No option is part of source convergence.
+
+
+  Sources for the policy discussion are storage PRs #204 and #208 and the December
+  17 source convergence decision.'
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-17T17:40:45-00:00
+references: []
+log_events:
+- time: 2026-12-17T17:40:45-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
