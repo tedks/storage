@@ -2533,9 +2533,9 @@ class StorageFS(Operations):
             if discard is not None:
                 self._finish_stale_check(discard.witness)
 
-    def _check_cache_descriptor_access(self, cache_path: Path, fd: int, flags: int) -> None:
-        """Apply the admission rules to the inode this open actually acquired."""
-        local = os.fstat(fd)
+    def _check_cache_descriptor_access(self, cache_path: Path, fd: int,
+                                       local: os.stat_result, flags: int) -> None:
+        """Apply the admission rules to the acquired inode."""
         reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
         writes = flags & os.O_ACCMODE != os.O_RDONLY
         with self._member_checks_lock:
@@ -2560,7 +2560,7 @@ class StorageFS(Operations):
         if not flags & os.O_TRUNC:
             fd = os.open(str(cache_path), flags, mode)
             try:
-                self._check_cache_descriptor_access(cache_path, fd, flags)
+                self._check_cache_descriptor_access(cache_path, fd, os.fstat(fd), flags)
             except BaseException:
                 os.close(fd)
                 raise
@@ -3645,6 +3645,8 @@ class StorageFS(Operations):
                 with open(cache_path, 'r+b') as f:
                     fd = f.fileno()
                     truncated = os.fstat(fd)
+                    if length != 0:
+                        self._check_cache_descriptor_access(cache_path, fd, truncated, os.O_WRONLY)
                     resized = truncated.st_size != length
                     reservation = (self._reserve_stale_discard(cache_path, fd, truncated)
                                    if length == 0 else contextlib.nullcontext())
