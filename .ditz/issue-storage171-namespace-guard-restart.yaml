@@ -93,3 +93,11 @@ log_events:
     because direct callback/cache/worker mutators cannot be fenced by one local gate;
     see storage171-stage1-read-boundary. Namespace durable intent, existing-root migration
     and reconciliation remain open/unshippable.'
+- time: 2026-12-17T17:42:16-00:00
+  who: Ted Smith
+  what: commented
+  comment: 'Storage convergence, 2026-12-17. Keep the crash and namespace-manifest
+    requirements in contracts/durable-freshness-restart.md at 01a7edf12b6f58312327dd957ae2ea2f0e33648c.
+    The completed #182 carrier-recovery tests cover the shipped repair records. A
+    general namespace guard and proofs across ambiguous moves are separate design
+    work.'
