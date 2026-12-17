@@ -189,34 +189,36 @@ class TestFSCoreIntegration(unittest.TestCase):
         failure = RuntimeError("dirty record failed after create registration")
         attempted = []
         closed = []
-        real_close = os.close
+        real_close = self.fs._close_file_descriptor
 
         def fail_after_registration(path, _cache_path):
             self.assertEqual(path, failed_path)
             [(fh, entry)] = [(fh, entry) for fh, entry in self.fs._fd_map.items()
                              if entry.virtual_path == failed_path]
-            os.fstat(entry.real_fd)
-            attempted.append((fh, entry.real_fd))
+            attempted.append((fh, entry.real_fd, os.fstat(entry.real_fd)))
             raise failure
 
-        def record_close(fd):
-            closed.append(fd)
-            return real_close(fd)
+        def record_close(fh, fd, **kwargs):
+            closed.append((fh, fd))
+            return real_close(fh, fd, **kwargs)
 
         try:
             with patch.object(self.fs, "_mark_cache_file_dirty", side_effect=fail_after_registration), \
-                    patch.object(os, "close", side_effect=record_close), \
+                    patch.object(self.fs, "_close_file_descriptor", side_effect=record_close), \
                     self.assertRaises(RuntimeError) as raised:
                 self.fs.create(failed_path, 0o644)
 
             self.assertIs(raised.exception, failure)
-            [(attempt_fh, attempt_fd)] = attempted
+            [(attempt_fh, attempt_fd, original)] = attempted
             self.assertNotIn(attempt_fh, self.fs._fd_map)
-            self.assertEqual(closed.count(attempt_fd), 1)
-            with self.assertRaises(OSError) as closed_fd:
-                os.fstat(attempt_fd)
-            self.assertEqual(closed_fd.exception.errno, errno.EBADF)
-            self.assertNotIn(live_entry.real_fd, closed)
+            self.assertEqual(closed, [(attempt_fh, attempt_fd)])
+            # The integer may already have been reused by another thread.
+            try:
+                current = os.fstat(attempt_fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                self.assertFalse(os.path.samestat(current, original))
             self.assertIs(self.fs._fd_map[live_fh], live_entry)
             self.assertEqual(self.fs.write(live_path, b"live", 0, live_fh), 4)
         finally:
