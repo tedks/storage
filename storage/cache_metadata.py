@@ -348,14 +348,12 @@ def _record_for_inode(record: Optional[dict], local: os.stat_result) -> Optional
 
 
 def stale_record_mode(path: Path | int, local: os.stat_result) -> Optional[int]:
-    """The read-only mode a record for another inode still imposes, if any.
+    """The restrictive member mode a copied record still imposes.
 
-    A record whose inode no longer matches (its xattr was copied with the
-    file, as a cache migrated with cp -a) describes nothing else, but if
-    the mode it recorded withheld write, that mode is reported and
-    enforced: failing closed costs a chmod, failing open grants write to a
-    read-only member's file. A chmod through the mount rebinds the record
-    to this inode without it (forget_cached_member_fields).
+    A copied xattr whose inode no longer matches (for example, after a
+    cache migration with cp -a) still governs admission if it withheld
+    owner read or write. A chmod through the mount can replace that mode.
+    Other imported attributes require matching inode identity.
     """
     return _stale_record_mode(_read_record(path), local)
 
@@ -364,7 +362,9 @@ def _stale_record_mode(record: Optional[dict], local: os.stat_result) -> Optiona
     if record is None or _record_for_inode(record, local) is not None:
         return None
     mode = record["attrs"].get("st_mode")
-    if type(mode) is int and 0 <= mode < (1 << 32) and stat.S_ISREG(mode) and not mode & stat.S_IWUSR:
+    owner_access = stat.S_IRUSR | stat.S_IWUSR
+    if (type(mode) is int and 0 <= mode < (1 << 32) and stat.S_ISREG(mode)
+            and mode & owner_access != owner_access):
         return reported_mode(mode)
     return None
 
@@ -426,10 +426,12 @@ def restrict_cached_member_write(fd: int, local: os.stat_result) -> None:
     the inode in force. The physical mode remains usable by the daemon.
     An unreadable record may already hold restrictions, so leave it intact.
     """
-    record = _record_for_inode(_read_record(fd, strict=True), local)
+    existing = _read_record(fd, strict=True)
+    record = _record_for_inode(existing, local)
     if record is None:
+        mode = _stale_record_mode(existing, local)
         record = {"inode": _inode(local), "basis": _source_attrs_basis(local),
-                  "attrs": {"st_mode": reported_mode(local.st_mode)}}
+                  "attrs": {"st_mode": mode if mode is not None else reported_mode(local.st_mode)}}
     mode = record["attrs"].get("st_mode")
     if (type(mode) is int and mode & stat.S_IWUSR
             and record["basis"].get("st_mode") == local.st_mode):
@@ -445,8 +447,7 @@ def forget_cached_member_fields(path: Path, local: os.stat_result, *fields: str)
     record = _record_for_inode(existing, local)
     stale_mode = _stale_record_mode(existing, local) if record is None else None
     if stale_mode is not None:
-        # Rebind a copied record to this inode, keeping only what it still
-        # imposed (the read-only mode) unless this change retires that too.
+        # Rebinding for another field keeps the imported access limits.
         attrs = {} if "st_mode" in fields else {"st_mode": stale_mode}
         record = {"inode": _inode(local), "basis": _source_attrs_basis(local), "attrs": attrs}
     elif record is None:
