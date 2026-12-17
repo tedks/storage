@@ -113,6 +113,39 @@ class SyncRaceTestBase(ThreadingTestBase):
 
 
 class TestUploadRacingRename(SyncRaceTestBase):
+    def test_replaced_target_descriptor_does_not_block_current_inode_sync(self):
+        source, target = "/source.txt", "/target.txt"
+        self.cache("source.txt", b"before sync")
+        self.cache("target.txt", b"old target")
+        member_target = self.member_dir / "target.txt"
+
+        displaced = self.fs.open(target, os.O_RDWR)
+        try:
+            current = self.fs.open(source, os.O_RDWR)
+            try:
+                self.fs.write(source, b"new content", 0, current)
+                self.fs.rename(source, target)
+                self.assertEqual(b"old target", self.read_all(target, displaced))
+                self.assertEqual(b"new content", self.read_all(target, current))
+                self.assertEqual(0, self.fs.fsync(target, False, displaced))
+
+                self.start_sync()
+                self.fs.sync_manager.queue_sync(target, force=True)
+                self.wait_idle()
+                self.assertEqual(b"before sync", member_target.read_bytes())
+                self.assertEqual(SyncStatus.DIRTY,
+                                 self.fs.state_manager.get_file_metadata(target).sync_status)
+            finally:
+                self.fs.release(target, current)
+
+            self.fs.sync_manager.queue_sync(target, force=True)
+            self.wait_idle()
+            self.assertEqual(b"new content", member_target.read_bytes())
+            self.assertEqual(SyncStatus.CLEAN,
+                             self.fs.state_manager.get_file_metadata(target).sync_status)
+        finally:
+            self.fs.release(target, displaced)
+
     def test_rename_during_upload_leaves_no_old_name_on_the_member(self):
         gate = self.gate_upload("/a.txt")
         self.start_sync()
