@@ -32,3 +32,11 @@ log_events:
     means absent, plus scratch permission/error-injection behavioral test. No repair
     or runtime authorized in the responsiveness-separation source-only audit; Stage1
     remains disabled.'
+- time: 2026-12-17T17:42:23-00:00
+  who: Ted Smith
+  what: commented
+  comment: Storage convergence, 2026-12-17. Preserve TestStage1ConstructorGate in
+    tests/test_fs_revalidate.py and the permission-error versus true-absence boundary
+    at 01a7edf12b6f58312327dd957ae2ea2f0e33648c. The historical default refusal and
+    unfinished Stage1 mode are evidence for future design; the current baseline uses
+    its existing cache layout and master locking.
