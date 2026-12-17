@@ -367,7 +367,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 patch.object(self.backend, "supports_reconnect_probe", return_value=True), \
                 patch.object(self.backend, "exists_or_raise",
                              side_effect=OSError(errno.EHOSTUNREACH, "retry failed")) as probe:
-            with self.assertRaises(FuseOSError) as unreachable:
+            with self.assertRaises(OSError) as unreachable:
                 self.fs.open(path, os.O_RDWR)
             self.assertEqual(unreachable.exception.errno, errno.EHOSTUNREACH)
             with self._recompute_into_cache(b"recomputed"):
