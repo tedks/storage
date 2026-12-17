@@ -679,9 +679,12 @@ class TestImportedPermissions(RevalidateTestBase):
         self.assertTrue(cached.exists())
 
     def make_copied_record(self):
-        """A read-only fill whose cache file then moved to another inode
-        with its xattrs (a cache migrated with cp -a)."""
         cached = self.fill_read_only({"wraps": self.member.stat})
+        return self.copy_cached_inode(cached)
+
+    @staticmethod
+    def copy_cached_inode(cached):
+        """Move the cache file to another inode with its xattrs."""
         copy = cached.with_name("copy")
         shutil.copy2(cached, copy)
         for name in os.listxattr(cached):
@@ -696,6 +699,37 @@ class TestImportedPermissions(RevalidateTestBase):
         self.assertEqual(raised.exception.errno, errno.EACCES)
         # stat agrees with what is enforced.
         self.assertEqual(stat.S_IMODE(self.fs.getattr("/f.txt")["st_mode"]), 0o444)
+
+    def test_copied_write_only_record_still_refuses_read(self):
+        from storage.cache_metadata import copy_member_attributes
+
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "f.txt"
+        fd = os.open(cached, os.O_RDWR)
+        try:
+            copy_member_attributes(fd, SimpleNamespace(st_mode=stat.S_IFREG | 0o200))
+        finally:
+            os.close(fd)
+        self.member.set_available(False)
+        with self.assertRaises(FuseOSError) as denied_before_copy:
+            self.read_through(path)
+        self.assertEqual(denied_before_copy.exception.errno, errno.EACCES)
+
+        self.copy_cached_inode(cached)
+        for rebind in (False, True):
+            with self.subTest(rebind=rebind):
+                if rebind:
+                    self.fs.chown(path, -1, os.getegid())
+                with self.assertRaises(FuseOSError) as denied:
+                    self.read_through(path)
+                self.assertEqual(denied.exception.errno, errno.EACCES)
+                self.assertEqual(stat.S_IMODE(self.fs.getattr(path)["st_mode"]), 0o200)
+        writer = self.fs.open(path, os.O_WRONLY)
+        self.fs.release(path, writer)
+        self.fs.chmod(path, 0o644)
+        self.assertEqual(self.read_through(path), b"original")
 
     def test_chmod_clears_a_copied_records_refusal(self):
         for mode, chown_first in ((0o644, False), (0o666, False), (0o644, True)):
