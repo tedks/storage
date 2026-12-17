@@ -7209,30 +7209,32 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertTrue(session_b.background_finished.wait(timeout=5.0))
         self.assertEqual((self.cache_dir / "failed.bin").read_bytes(), payload)
 
-    def test_streaming_open_attaches_to_an_errored_session_with_every_byte(self):
-        # Only its finalize failed: the session lacks no range, so an attach
-        # reads from it and the opener does not refetch the file.
-        self.backend.copy_delay = 0
-        manager = self.fs._streaming_manager
-        payload = os.urandom(64 * 1024)
-        (self.backend_dir / "whole.bin").write_bytes(payload)
-        vfd_a = self.fs.open('/whole.bin', os.O_RDONLY)
-        session = self._session_for(vfd_a)
-        hold, at_finalize, go = self._hold_finalize()
-        with hold:
-            self.assertEqual(self.fs.read('/whole.bin', len(payload), 0, vfd_a), payload)
-            self.assertTrue(at_finalize.wait(timeout=5.0))
-            with session.lock:
-                session.error = OSError(errno.EIO, "simulated finalize failure")
-                manager._schedule_background(session)
+    def test_streaming_open_refetches_after_a_complete_sessions_finalize_failure(self):
+        path = "/whole.bin"
+        member_file = self.backend_dir / "whole.bin"
+        payload = b"a" * (64 * 1024)
+        replacement = b"b" * len(payload)
+        member_file.write_bytes(payload)
+        failed = OSError(errno.EIO, "simulated finalize failure")
+        first = self.fs.open(path, os.O_RDONLY)
+        try:
+            session = self._session_for(first)
+            with patch("storage.streaming.copy_member_attributes", side_effect=failed):
+                self.assertEqual(self.fs.read(path, len(payload), 0, first), payload)
+                self.assertTrue(session.background_finished.wait(timeout=5))
+            self.assertIs(session.error, failed)
+            self.assertTrue(session.prefetch_complete)
 
-            vfd_b = self.fs.open('/whole.bin', os.O_RDONLY)
-
-            self.assertIs(self._session_for(vfd_b), session)
-            self.assertEqual(self.fs.read('/whole.bin', len(payload), 0, vfd_b), payload)
-            go.set()
-        self.fs.release('/whole.bin', vfd_b)
-        self.fs.release('/whole.bin', vfd_a)
+            member_file.write_bytes(replacement)
+            second = self.fs.open(path, os.O_RDONLY)
+            try:
+                self.assertIsNot(self._session_for(second), session)
+                self.assertEqual(self.fs.read(path, len(payload), 0, second), replacement)
+                self.assertEqual(self.fs.read(path, len(payload), 0, first), payload)
+            finally:
+                self.fs.release(path, second)
+        finally:
+            self.fs.release(path, first)
 
     def test_streaming_claimed_chunk_uses_no_worker_until_read_finishes(self):
         manager = self.fs._streaming_manager

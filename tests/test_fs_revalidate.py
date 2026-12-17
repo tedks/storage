@@ -3185,7 +3185,7 @@ class TestRefreshRound5(RevalidateTestBase):
         self.member.set_available(False)
 
         def unreadable(target, name, *args, **kwargs):
-            if target == cached and name == MEMBER_ATTRS_XATTR:
+            if name == MEMBER_ATTRS_XATTR and xattr_targets(target, cached):
                 raise OSError(errno.EIO, "cannot examine the persisted member mode")
             return getxattr(target, name, *args, **kwargs)
 
@@ -3844,7 +3844,10 @@ class TestRefreshRound5(RevalidateTestBase):
         finally:
             os.close(fd)
         self.assert_errno(errno.EACCES, self.fs.open, path, os.O_WRONLY)
-        self.fs.chmod(path, 0o644)
+        self.assert_errno(errno.EACCES, os.getxattr, cached, STALE_LAST_GOOD_XATTR)
+        # The prefix fence also requires readable xattrs. Restore the mode
+        # directly on this synthetic backing file to test marker recovery.
+        cached.chmod(0o644)
         self.age_checks()
         self.assertEqual(self.read_through(path), b"original")
         self.assert_errno(errno.ENODATA, os.getxattr, cached, STALE_LAST_GOOD_XATTR)
@@ -4673,15 +4676,16 @@ class TestRefreshRound5(RevalidateTestBase):
     def test_fallback_stays_pinned_until_its_descriptor_is_registered(self):
         self.changed_v1()
         cached = self.cache_dir / "live.log"
-        require = self.fs._require_imported_permission
+        ensure = self.fs._ensure_file_in_cache
         attempts = []
 
-        def try_evict(path, mode):
+        def try_evict(*args, **kwargs):
+            installed = ensure(*args, **kwargs)
             attempts.append(self.fs.cache_manager._evict_if_still_clean("/live.log", cached))
-            return require(path, mode)
+            return installed
 
         with self.growing_copy(), patch.object(
-                self.fs, "_require_imported_permission", side_effect=try_evict):
+                self.fs, "_ensure_file_in_cache", side_effect=try_evict):
             self.assertEqual(self.read_through("/live.log"), b"version 1")
         self.assertEqual(attempts, [0])
         self.assertEqual(self.fs._refreshing, set())
