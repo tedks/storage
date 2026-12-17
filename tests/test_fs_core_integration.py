@@ -181,6 +181,47 @@ class TestFSCoreIntegration(unittest.TestCase):
 
         self.assertEqual([True], callback_results)
 
+    def test_create_failure_after_registration_closes_only_the_attempt(self):
+        live_path = "/live.txt"
+        failed_path = "/failed.txt"
+        live_fh = self.fs.create(live_path, 0o644)
+        live_entry = self.fs._fd_map[live_fh]
+        failure = RuntimeError("dirty record failed after create registration")
+        attempted = []
+        closed = []
+        real_close = os.close
+
+        def fail_after_registration(path, _cache_path):
+            self.assertEqual(path, failed_path)
+            [(fh, entry)] = [(fh, entry) for fh, entry in self.fs._fd_map.items()
+                             if entry.virtual_path == failed_path]
+            os.fstat(entry.real_fd)
+            attempted.append((fh, entry.real_fd))
+            raise failure
+
+        def record_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        try:
+            with patch.object(self.fs, "_mark_cache_file_dirty", side_effect=fail_after_registration), \
+                    patch.object(os, "close", side_effect=record_close), \
+                    self.assertRaises(RuntimeError) as raised:
+                self.fs.create(failed_path, 0o644)
+
+            self.assertIs(raised.exception, failure)
+            [(attempt_fh, attempt_fd)] = attempted
+            self.assertNotIn(attempt_fh, self.fs._fd_map)
+            self.assertEqual(closed.count(attempt_fd), 1)
+            with self.assertRaises(OSError) as closed_fd:
+                os.fstat(attempt_fd)
+            self.assertEqual(closed_fd.exception.errno, errno.EBADF)
+            self.assertNotIn(live_entry.real_fd, closed)
+            self.assertIs(self.fs._fd_map[live_fh], live_entry)
+            self.assertEqual(self.fs.write(live_path, b"live", 0, live_fh), 4)
+        finally:
+            self.fs.release(live_path, live_fh)
+
     def test_create_write_and_truncate_each_bump_the_dirty_generation(self):
         # The row states asserted below are DIRTY; a live sync worker may
         # legitimately move them to SYNCING when the monitor's scan lands mid-test.
