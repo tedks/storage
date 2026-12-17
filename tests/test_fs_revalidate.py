@@ -3817,6 +3817,38 @@ class TestRefreshRound5(RevalidateTestBase):
                 self.assertEqual(len(opened), 1)
                 self.assert_errno(errno.EBADF, os.fstat, opened[0])
 
+    def test_aged_open_with_no_marker_needs_no_metadata_descriptor(self):
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        self.age_checks()
+        with patch.object(self.fs, "_verified_cache_metadata",
+                          side_effect=OSError(errno.EMFILE, "no extra metadata descriptor")) as metadata:
+            self.assertEqual(self.read_through(path), b"original")
+        metadata.assert_not_called()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read the backing inode's user xattrs")
+    def test_chmod_that_makes_access_marker_unreadable_fails_closed(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, b"1")
+        self.fs.chmod(path, 0o200)
+        self.age_checks()
+        fd = os.open(cached, os.O_WRONLY)
+        try:
+            self.assert_errno(errno.EACCES, os.getxattr, fd, STALE_LAST_GOOD_XATTR)
+        finally:
+            os.close(fd)
+        self.assert_errno(errno.EACCES, self.fs.open, path, os.O_WRONLY)
+        self.fs.chmod(path, 0o644)
+        self.age_checks()
+        self.assertEqual(self.read_through(path), b"original")
+        self.assert_errno(errno.ENODATA, os.getxattr, cached, STALE_LAST_GOOD_XATTR)
+
     def test_read_denial_invalidation_keeps_a_replacement(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
 
