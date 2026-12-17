@@ -618,14 +618,32 @@ class StorageFS(Operations):
             return is_open
 
     def _should_sync_path(self, virtual_path: str) -> bool:
-        """Only sync paths that do not currently have an open writer."""
+        """Defer sync while a writer still owns the named inode or a conflict view."""
+        named = None
         with self._fd_lock:
             for entry in self._fd_map.values():
                 if entry.canonical_path != virtual_path:
                     continue
                 if entry.prefetch_session is not None:
                     continue
-                if (entry.flags & os.O_ACCMODE) != os.O_RDONLY:
+                if (entry.flags & os.O_ACCMODE) == os.O_RDONLY:
+                    continue
+                if entry.backend_name is not None:
+                    return False
+
+                # A replaced target still has its old writer entries. The
+                # upload guard orders the worker's check with rename and
+                # unlink, and _fd_lock keeps each real fd from being closed
+                # or reused while we check it. The monitor's check is advisory.
+                if named is None:
+                    named = regular_file_stat(self.cache_manager.get_cache_path(virtual_path))
+                    if named is None:
+                        return False
+                try:
+                    opened = os.fstat(entry.real_fd)
+                except OSError:
+                    return False
+                if (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino):
                     return False
         return True
 
