@@ -2431,16 +2431,11 @@ class StreamingReadManager:
     def _attach(self, session: PrefetchSession) -> Optional[PrefetchSession]:
         """Add a reader to the registered session; None if it was failed and is now replaced.
 
-        Caller holds prefetch_sessions_lock. A failed session lacks bytes it
-        will never fetch, so a new open does not join it: it leaves the
-        registry here (claimed, its partial unlinked, as a stop does) and
-        the caller starts a fresh session. Readers still attached keep
-        their descriptors on its inode and its error; the last release, or
-        the worker's tail, closes its descriptor (see _stop_and_detach_session).
-        Without this, one transient member failure seen by a reader that
-        stays open would fail every later open of the file until it closed.
-        A failed session that has every byte can still be joined if only
-        its finalize failed. A member read denial rules out joining.
+        Caller holds prefetch_sessions_lock. A new open probes again if
+        the preceding session failed, even if all bytes arrived before a
+        publication error. The failed session leaves the registry and its
+        partial is unlinked. Attached readers keep their descriptors and
+        the last release, or the worker's tail, closes the session's descriptor.
 
         Raises _CleanupPending once the failed cleanup is claimed: the
         claimer is promoting the prefix by the partial's path, so the
@@ -2450,7 +2445,7 @@ class StreamingReadManager:
         with session.lock:
             if session.failed_cleanup_claimed:
                 raise _CleanupPending(session)
-            if session.error is not None and (session.member_read_denied or not session.prefetch_complete):
+            if session.error is not None:
                 if self._claim_detach(session):
                     # Its readers keep the partial's blocks once it is
                     # unlinked. They stay charged through the session's

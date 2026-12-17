@@ -727,7 +727,8 @@ class StorageFS(Operations):
         """Remove a directory entry from the cached listing."""
         self.namespace.invalidate_dir_cache_entry(path)
 
-    def _invalidate_file_cache(self, virtual_path: str) -> Optional[OSError]:
+    def _invalidate_file_cache(self, virtual_path: str, *,
+                               expected_inode: Optional[Tuple[int, int]] = None) -> Optional[OSError]:
         """
         Invalidate a cached file, forcing the next access to re-fetch
         from the backend.  Used by the remote watcher on push events.
@@ -751,7 +752,8 @@ class StorageFS(Operations):
         The checksum records for the path go whether or not it is cached, is
         dirty or has a writer open: they describe the members, which changed.
         Return repair or removal errors so revalidation can refuse stale
-        write admission while the inode is still recoverable.
+        write admission while the inode is still recoverable. When a check
+        targeted a particular inode, retire only that inode.
         """
         # Resolve canonical path for metadata lookup.  Suffixed conflict
         # paths (e.g. /foo.remote0) store metadata under the canonical
@@ -788,6 +790,8 @@ class StorageFS(Operations):
                         return
                 try:
                     st = os.lstat(str(cache_path))
+                    if expected_inode is not None and (st.st_dev, st.st_ino) != expected_inode:
+                        return
                     if resolved.backend_name and (str(cache_path), st.st_ino) in self._view_pending:
                         # Content not yet sent to its member: kept, as for a writer.
                         return
@@ -2285,9 +2289,7 @@ class StorageFS(Operations):
         # denial before trying to unlink them.
         try:
             self._mark_last_good_stale(resolved.cache_path, witness, read_denied=True)
-            if self._stale_inode_key(resolved.cache_path) != witness.key:
-                return
-            error = self._invalidate_file_cache(resolved.requested_path)
+            error = self._invalidate_file_cache(resolved.requested_path, expected_inode=witness.key)
             if error is not None:
                 raise error
         except Exception as exc:
@@ -2449,16 +2451,22 @@ class StorageFS(Operations):
             if witness is None or (witness.mark is None and not witness.discarded_marks):
                 return self._read_stale_mark(cache_path)
             with self._verified_cache_metadata(cache_path, key) as (fd, _):
-                if witness.discarded_marks:
-                    return self._retry_discarded_marks(fd, witness)
-                durable = self._read_stale_mark(fd)
-                mark = witness.mark
-                if durable == STALE_READ_DENIED or durable == mark:
-                    self._forget_stale_witness(witness)
-                    return durable
-                # Retry even offline or when a DIRTY row prevents revalidation.
-                self._persist_stale_witness(fd, cache_path, witness)
-                return mark
+                return self._bound_stale_mark(cache_path, fd, witness)
+
+    def _bound_stale_mark(self, cache_path: Path, fd: int, witness: Optional[StaleWitness]) -> Optional[bytes]:
+        """Read and, if needed, repair admission evidence for the pinned inode."""
+        if witness is not None and witness.discarded_marks:
+            return self._retry_discarded_marks(fd, witness)
+        durable = self._read_stale_mark(fd)
+        if witness is None or witness.mark is None:
+            return durable
+        mark = witness.mark
+        if durable == STALE_READ_DENIED or durable == mark:
+            self._forget_stale_witness(witness)
+            return durable
+        # Retry even offline or when a DIRTY row prevents revalidation.
+        self._persist_stale_witness(fd, cache_path, witness)
+        return mark
 
     @staticmethod
     def _read_stale_mark(target: Path | int) -> Optional[bytes]:
@@ -2507,9 +2515,38 @@ class StorageFS(Operations):
             if discard is not None:
                 self._finish_stale_check(discard.witness)
 
+    def _check_cache_descriptor_access(self, cache_path: Path, fd: int, flags: int) -> None:
+        """Apply the admission rules to the inode this open actually acquired."""
+        local = os.fstat(fd)
+        reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
+        writes = flags & os.O_ACCMODE != os.O_RDONLY
+        with self._member_checks_lock:
+            witness = self._stale_witnesses.get((local.st_dev, local.st_ino))
+            mark = self._bound_stale_mark(cache_path, fd, witness)
+            if reads_bytes and mark == STALE_READ_DENIED:
+                raise FuseOSError(errno.EACCES)
+            if writes and mark is not None:
+                raise FuseOSError(errno.EAGAIN)
+            if os.geteuid() != 0 and local.st_uid == os.geteuid():
+                if writes and witness is not None and witness.write_denied:
+                    try:
+                        self._persist_bound_write_denial(fd, local, witness)
+                    except OSError:
+                        pass  # the pinned witness retains the denial
+                    raise FuseOSError(errno.EACCES)
+                if (writes and imported_mode_denies(fd, local, stat.S_IWUSR)
+                        or reads_bytes and imported_mode_denies(fd, local, stat.S_IRUSR)):
+                    raise FuseOSError(errno.EACCES)
+
     def _open_cache_descriptor(self, cache_path: Path, flags: int, mode: int = 0o777) -> int:
         if not flags & os.O_TRUNC:
-            return os.open(str(cache_path), flags, mode)
+            fd = os.open(str(cache_path), flags, mode)
+            try:
+                self._check_cache_descriptor_access(cache_path, fd, flags)
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
         # Bind the discard to the ordinary descriptor before truncation.
         # Linux also permits O_RDONLY | O_TRUNC on a writable file. Its
         # descriptor needs write access internally for ftruncate.
@@ -3496,14 +3533,16 @@ class StorageFS(Operations):
             raise FuseOSError(errno.EAGAIN)
         try:
             with self._verified_cache_metadata(cache_path, witness.key) as (fd, local):
-                restrict_cached_member_write(fd, local)
+                self._persist_bound_write_denial(fd, local, witness)
         except FuseOSError:
             raise
         except OSError as exc:
             if newly_denied:
                 self.logger.warning("kept member write denial in memory for %s: %s",
                                     cache_path, exc)
-            return
+
+    def _persist_bound_write_denial(self, fd: int, local: os.stat_result, witness: StaleWitness) -> None:
+        restrict_cached_member_write(fd, local)
         witness.write_denied = False
         self._release_stale_witness(witness)
 
@@ -3796,20 +3835,6 @@ class StorageFS(Operations):
                     cache_path = resolved.cache_path
                 else:
                     raise FuseOSError(code)
-            if refresh is not None:
-                # A failed fill can leave the original inode named. Recheck
-                # the restriction on the actual result, including a denial
-                # that could not be lifted by the member's absence.
-                mark = self._last_good_mark(cache_path)
-                if reads_bytes and mark == STALE_READ_DENIED:
-                    raise FuseOSError(errno.EACCES)
-                if not read_only and mark is not None:
-                    raise FuseOSError(errno.EAGAIN)
-            if not read_only:
-                self._require_imported_write_permission(cache_path)
-            if reads_bytes:
-                self._require_imported_permission(cache_path, stat.S_IRUSR)
-
         real_fd = -1
         vfd = None
         registered = False
