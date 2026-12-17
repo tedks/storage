@@ -2594,21 +2594,26 @@ class StorageFS(Operations):
         return durable
 
     def _clear_stale_last_good(self, cache_path: Path, key: Tuple[int, int]) -> None:
-        with self._member_checks_lock, self._verified_cache_metadata(cache_path, key) as (fd, _):
-            durable = self._read_stale_mark(fd)
+        with self._member_checks_lock:
             witness = self._stale_witnesses.get(key)
             remembered = witness.mark if witness is not None else None
-            if STALE_READ_DENIED in (durable, remembered):
+            # No mutation is needed in the common case. If the name now
+            # belongs to a marked inode, the final descriptor gate sees it.
+            if remembered is None and self._read_stale_mark(cache_path) is None:
                 return
-            if durable is not None:
-                try:
-                    os.removexattr(fd, STALE_LAST_GOOD_XATTR)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
-                        self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
-                        return
-            if witness is not None:
-                self._forget_stale_witness(witness)
+            with self._verified_cache_metadata(cache_path, key) as (fd, _):
+                durable = self._read_stale_mark(fd)
+                if STALE_READ_DENIED in (durable, remembered):
+                    return
+                if durable is not None:
+                    try:
+                        os.removexattr(fd, STALE_LAST_GOOD_XATTR)
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENODATA, getattr(errno, "ENOATTR", errno.ENODATA)):
+                            self.logger.warning("could not clear the stale mark of %s: %s", cache_path, exc)
+                            return
+                if witness is not None:
+                    self._forget_stale_witness(witness)
 
     @staticmethod
     def _is_range_available(ranges: List[Tuple[int, int]], start: int, end: int) -> bool:
