@@ -60,9 +60,11 @@ current view, or navigate away and reopen it to attach a new monitor.
 The tracer covers additions by late members in the
 same progressive scan. Removal, replacement, metadata changes, refresh
 of an already complete listing, and automatic reconciliation are
-follow-up work. The worker rechecks the mount and directory identities
-before handing off an event. Changes between that check and the GIO
-callback are outside the tracer's qualification.
+follow-up work. After a socket reply, the worker rechecks the mount and
+directory identities before handing off the batch. The owning context
+checks the cached identities again before each GIO notification. If it
+cannot confirm them, the subscription stops and ordinary GIO monitoring
+continues.
 
 Run the synthetic native identity and clock probe with
 `nix develop --command bazel run //desktop:mount_identity_probe`.

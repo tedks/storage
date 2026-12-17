@@ -171,6 +171,50 @@ static Additions *poll_with_reply(const Subscription *sub, const char *generatio
     return result;
 }
 
+static void count_created_row(GFileMonitor *monitor, GFile *file, GFile *other,
+                              GFileMonitorEvent event, gpointer data)
+{
+    (void)monitor;
+    (void)other;
+    g_autofree char *name = g_file_get_basename(file);
+    if (event == G_FILE_MONITOR_EVENT_CREATED && g_strcmp0(name, "row") == 0)
+        ++*(guint *)data;
+}
+
+static void dispatch_after_replacement(Subscription *sub, const char *watched, const char *moved)
+{
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GFile) directory = g_file_new_for_path(watched);
+    g_main_context_push_thread_default(context);
+    g_autoptr(GFileMonitor) monitor = g_file_monitor_directory(directory, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(monitor);
+    guint arrivals = 0;
+    g_signal_connect(monitor, "changed", G_CALLBACK(count_created_row), &arrivals);
+    sub->directory = directory;
+    g_weak_ref_init(&sub->monitor, monitor);
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, delivered, sub);
+    g_main_context_pop_thread_default(context);
+
+    // Complete a real worker exchange but do not yet dispatch its GTask callback.
+    Additions *ready = poll_with_reply(sub, live_generation);
+    g_assert_nonnull(ready);
+    sub->pending = TRUE;
+    g_task_return_pointer(task, ready, additions_free);
+    g_assert_true(sub->pending);
+    g_assert_cmpint(g_rename(watched, moved), ==, 0);
+    g_assert_cmpint(mkdir(watched, 0700), ==, 0);
+    while (sub->pending)
+        g_main_context_iteration(context, TRUE);
+    g_assert_false(g_file_monitor_is_cancelled(monitor));
+    g_assert_cmpuint(arrivals, ==, 0);
+    g_assert_true(sub->stopped);
+    g_file_monitor_cancel(monitor);
+    g_weak_ref_clear(&sub->monitor);
+    g_free(sub->generation);
+}
+
 int main(void)
 {
     alarm(10);
@@ -192,19 +236,19 @@ int main(void)
     proc_status = NULL;
 
     legacy_mount_ids = TRUE;
-    g_assert_cmpuint(baseline_identity(mount, ".").mount_id, ==, 0);
+    g_assert_cmpuint(cached_directory_identity(mount, ".").mount_id, ==, 0);
     legacy_mount_ids = FALSE;
 
     // The same relative path may look valid by the time the worker runs.
     g_autofree char *nested = g_build_filename(mount, "nested", NULL);
     g_assert_cmpint(mkdir(nested, 0700), ==, 0);
     nested_directory_at_baseline = TRUE;
-    g_assert_cmpuint(baseline_identity(mount, "nested").inode, ==, 0);
+    g_assert_cmpuint(cached_directory_identity(mount, "nested").inode, ==, 0);
     nested_directory_at_baseline = FALSE;
     Subscription directory_sub = {
         .mount = mount, .relative = "nested", .mount_hex = mount_hex,
         .directory_hex = "2f6e6573746564", .endpoint = endpoint, .attached = 42,
-        .identity = baseline_identity(mount, "nested"),
+        .identity = cached_directory_identity(mount, "nested"),
     };
     g_assert_cmpuint(directory_sub.identity.mount_id, ==, 17);
     g_assert_cmpuint(directory_sub.identity.inode, !=, 0);
@@ -223,7 +267,7 @@ int main(void)
 
     Subscription sub = {
         .mount = mount, .mount_hex = mount_hex, .relative = ".", .directory_hex = "2f",
-        .endpoint = endpoint, .attached = 42, .identity = baseline_identity(mount, "."),
+        .endpoint = endpoint, .attached = 42, .identity = cached_directory_identity(mount, "."),
     };
     g_assert_cmpuint(baseline_opens, ==, 4);
     g_assert_cmpuint(sub.identity.mount_id, ==, 17);
@@ -266,6 +310,11 @@ int main(void)
     replace_directory_on_root_open = nested;
     move_destination = moved;
     g_assert_null(poll_with_reply(&directory_sub, live_generation));
+    replace_directory_on_root_open = NULL;
+    g_assert_cmpint(rmdir(nested), ==, 0);
+    g_assert_cmpint(g_rename(moved, nested), ==, 0);
+
+    dispatch_after_replacement(&directory_sub, nested, moved);
     g_assert_cmpint(rmdir(moved), ==, 0);
     g_assert_cmpint(rmdir(nested), ==, 0);
     g_assert_cmpint(rmdir(mount), ==, 0);

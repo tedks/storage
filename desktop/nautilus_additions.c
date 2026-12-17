@@ -214,7 +214,7 @@ static guint64 directory_inode(int root, const char *relative, gboolean cached_o
     return known ? info.stx_ino : 0;
 }
 
-static DirectoryIdentity baseline_identity(const char *mount, const char *relative)
+static DirectoryIdentity cached_directory_identity(const char *mount, const char *relative)
 {
     // The owning context may use cached path components and inode attributes.
     // No FUSE lookup, statfs or xattr belongs on this path.
@@ -398,6 +398,15 @@ static void delivered(GObject *source, GAsyncResult *result, gpointer data)
                     break;
                 const char *name = g_ptr_array_index(additions->names, index);
                 g_autoptr(GFile) child = g_file_get_child(sub->directory, name);
+                // The path can change while the reply is queued or inside
+                // a handler for an earlier row. Never block this context
+                // on FUSE to establish the identity for a notification.
+                DirectoryIdentity current = cached_directory_identity(sub->mount, sub->relative);
+                if (current.mount_id != sub->identity.mount_id || current.inode != sub->identity.inode) {
+                    sub->stopped = TRUE;
+                    g_warning("Storage desktop additions stopped: directory identity changed or is no longer cached");
+                    break;
+                }
                 g_file_monitor_emit_event(monitor, child, NULL, G_FILE_MONITOR_EVENT_CREATED);
             }
         }
@@ -540,7 +549,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
             socket[0] != '/' || strlen(socket) > 107) {
             g_warning("Storage desktop additions stopped: mount, directory or endpoint exceeds supported limits");
         } else {
-            identity = baseline_identity(mount, relative);
+            identity = cached_directory_identity(mount, relative);
             if (identity.mount_id == 0 || identity.inode == 0)
                 g_warning("Storage desktop additions stopped: could not verify the baseline directory identity");
         }
