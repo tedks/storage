@@ -701,7 +701,7 @@ class TestImportedPermissions(RevalidateTestBase):
         self.assertEqual(stat.S_IMODE(self.fs.getattr("/f.txt")["st_mode"]), 0o444)
 
     def test_copied_write_only_record_still_refuses_read(self):
-        from storage.cache_metadata import copy_member_attributes
+        from storage.cache_metadata import copy_member_attributes, restrict_cached_member_write
 
         path = "/f.txt"
         self.rewrite_member("f.txt", b"original")
@@ -728,6 +728,18 @@ class TestImportedPermissions(RevalidateTestBase):
                 self.assertEqual(stat.S_IMODE(self.fs.getattr(path)["st_mode"]), 0o200)
         writer = self.fs.open(path, os.O_WRONLY)
         self.fs.release(path, writer)
+
+        self.copy_cached_inode(cached)
+        fd = os.open(cached, os.O_RDWR)
+        try:
+            restrict_cached_member_write(fd, os.fstat(fd))
+        finally:
+            os.close(fd)
+        for flags in (os.O_RDONLY, os.O_WRONLY):
+            with self.subTest(flags=flags):
+                with self.assertRaises(FuseOSError) as denied:
+                    self.fs.open(path, flags)
+                self.assertEqual(denied.exception.errno, errno.EACCES)
         self.fs.chmod(path, 0o644)
         self.assertEqual(self.read_through(path), b"original")
 
