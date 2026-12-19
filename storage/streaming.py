@@ -1730,12 +1730,8 @@ class StreamingReadManager:
         keep their descriptors on the complete partial inode. Their last
         release closes the session's descriptor because finalized is set.
         """
-        self.logger.info(
-            "streaming not installed path=%s backend=%s reason=%s; partial discarded",
-            session.canonical_path,
-            session.backend.name,
-            self._not_installed_reason(outcome),
-        )
+        # Stop new attachments at the discard decision. The registry lock
+        # also keeps a successor's partial out of the path until unlink.
         with self.prefetch_sessions_lock:
             with session.lock:
                 claimed = self._claim_detach(session)
@@ -1746,6 +1742,12 @@ class StreamingReadManager:
             session.finalized = True
             should_close = session.refcount == 0
             session.condition.notify_all()
+        self.logger.info(
+            "streaming not installed path=%s backend=%s reason=%s; partial discarded",
+            session.canonical_path,
+            session.backend.name,
+            self._not_installed_reason(outcome),
+        )
         self._log_streaming_state_change(session, self._snapshot_streaming_state(
             session, "superseded" if outcome == "taken" else outcome))
         if should_close:
