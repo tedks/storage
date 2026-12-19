@@ -86,10 +86,8 @@ class MemberVersion:
     # that differ): never installed. A full fill fetches once more only
     # against a newer stat that carries a token; a stream is discarded.
     CHANGED = "changed"
-    # Some stat carried a token but no compatible pair confirmed it (the
-    # confirming stat failed or lost its mtime, or only the stat after the
-    # transfer had one): not a verified generation, never installed; any
-    # cached copy stays.
+    # Confirmation failed, or some stat carried a token but no compatible
+    # pair confirmed it. The candidate is never installed.
     UNCONFIRMED = "unconfirmed"
     # No stat seen carried a token (no stat, size-only, no mtime): the
     # complete bytes are installed with conservative attributes and no
@@ -141,7 +139,7 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
     """(stat to record, MemberVersion) for a transfer probed before it began.
 
     The member is stat'ed again after the transfer (retried once if the
-    stat raises; not after NotImplementedError). CHANGED needs positive
+    stat raises a retryable error). CHANGED needs positive
     evidence: a known size other than the transfer's, or two stats that
     both report an mtime, or a mode, and disagree; the newest stat is
     returned. AGREED needs a probe and a confirming stat that both carry a
@@ -149,9 +147,10 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
     returned with the probe's atime (the confirming stat's may be the
     transfer's own read). If only one of them carries a token it is
     UNCONFIRMED (sticky versioning: a token seen anywhere in a fill makes
-    AGREED the only verdict that publishes). If neither does it is
-    NEVER_VERSIONED: the attributes some stat reported, newest first, the
-    probe's atime, and no mtime (none was compared).
+    AGREED the only verdict that publishes). With no token, a successful
+    confirmation or explicitly unsupported stat permits NEVER_VERSIONED:
+    the attributes some stat reported, newest first, the probe's atime,
+    and no mtime (none was compared).
 
     A mode only the probe reported (the confirming stat lacked one) is
     marked mode_unconfirmed, and copy_member_attributes records it without
@@ -161,9 +160,9 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
     A shared budget bounds the stats across calls for one transfer (the
     retry here and a caller's second confirmation together); by default
     each call may make two. Permission denials propagate for every transfer.
-    A full fill also preserves other definitive member errors.
-    Two transient I/O failures leave the version unconfirmed, even without
-    a pathname token. Explicitly unsupported stat is missing evidence.
+    A full fill also preserves other definitive member errors. An absent
+    pathname or exhausted I/O retries leave a stream unconfirmed even
+    without a pathname token.
     """
     from .backends.ssh_pool import BulkCapacityCancelled, BulkCapacityTimeout
 
@@ -180,11 +179,13 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
         except NotImplementedError:
             break  # no stat at all: nothing to retry
         except OSError as exc:
-            if full_fill and exc.errno in (errno.ENOSYS, errno.ENOTSUP):
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP):
                 break
             if exc.errno in (errno.EACCES, errno.EPERM) or (full_fill and exc.errno != errno.EIO):
                 raise
             failed = True
+            if exc.errno == errno.ENOENT:
+                break  # the pathname disappeared
         except Exception:  # noqa: BLE001 - streaming confirmation is best effort
             if full_fill:
                 raise
@@ -203,7 +204,7 @@ def confirm_member_stat(backend, virtual_path: str, probe, transferred_size: int
         return after, MemberVersion.CHANGED
     if _has_token(probe) and _has_token(after):
         verdict = MemberVersion.AGREED
-    elif _has_token(probe) or _has_token(after) or (full_fill and failed and after is None):
+    elif _has_token(probe) or _has_token(after) or (failed and after is None):
         verdict = MemberVersion.UNCONFIRMED
     else:
         verdict = MemberVersion.NEVER_VERSIONED

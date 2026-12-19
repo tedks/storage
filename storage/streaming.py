@@ -1684,8 +1684,8 @@ class StreamingReadManager:
         contention and is bounded across yields
         (_publication_wait_probe).
         A deadline failure is retried once; a stat that still fails is
-        UNCONFIRMED when the probe carried a version token, never the
-        probe standing in (CTO-VERSION-EVIDENCE: MemberVersion).
+        UNCONFIRMED even when the probe had no version token
+        (CTO-VERSION-EVIDENCE: MemberVersion).
         """
         try:
             with interactive_request():
@@ -1713,9 +1713,9 @@ class StreamingReadManager:
 
     def _discard_unverified(self, session: PrefetchSession, version: str):
         """Discard a finished stream that fill_action does not install:
-        CHANGED as member-changed, UNCONFIRMED (no stat could confirm the
-        probe's token, an inline or destroy publication that makes no stat,
-        or a confirmation whose wait budget ran out) as member-unconfirmed.
+        CHANGED as member-changed, UNCONFIRMED (failed confirmation, a lost
+        token, inline or destroy publication, or an exhausted wait budget)
+        as member-unconfirmed.
         Counted once, after the partial is gone and the session finished."""
         changed = version == MemberVersion.CHANGED
         self._discard_superseded_session(session, "member-changed" if changed else "member-unconfirmed")
@@ -1904,12 +1904,9 @@ class StreamingReadManager:
                 return
             if version is None:
                 return
-            # Positive evidence of another version, or a token the stream
-            # started with that could not be confirmed, discards it: bytes
-            # assembled over many reads are not a verified generation. (The
-            # simplest correct choice: the next open fetches again.) A
-            # member that never supplied a token keeps its stream, with
-            # only the attributes it reported.
+            # A version change or failed confirmation discards the stream;
+            # the next open fetches again. A successful stat with no token
+            # or explicit lack of stat support allows conservative import.
             # (fill_action: a stream's readers already have their bytes, so a
             # copy that may not be installed is simply not kept.)
             if fill_action(version) != FillAction.INSTALL:
