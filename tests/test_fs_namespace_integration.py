@@ -3388,6 +3388,7 @@ class TestFSNamespaceIntegration(unittest.TestCase):
 
         self.fs.readdir("/other", None)
         self.assertNotIn("/observed", namespace.desktop_additions.revisions)
+        self.assertEqual("too-large", namespace.poll_desktop_additions(request)["status"])
         self.fs.readdir("/observed", None)
         self.assertEqual("too-large", namespace.poll_desktop_additions(request)["status"])
         later = {**request, "since_us": time.monotonic_ns() // 1000}
@@ -3421,6 +3422,40 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         })
         self.assertEqual("ok", reply["status"])
         self.assertEqual(aliases, {os.fsdecode(bytes.fromhex(name)) for name in reply["removed"]})
+
+    def test_initial_desktop_snapshot_retires_names_from_a_restored_readdir(self):
+        remote = self.backend1_dir / "old.txt"
+        remote.write_text("remembered member-only entry")
+        self.assertIn(remote.name, self.fs.readdir("/", None))
+        self.fs.destroy("/")
+        remote.unlink()
+        mount = self.temp_dir / "mount"
+        self.fs = StorageFS(self.cache_dir, self.db_path, self.backends,
+                            cache_size=10 * 1024 * 1024, start_sync=False, readdir_ttl=60.0,
+                            desktop_mountpoint=mount)
+        namespace = self.fs.namespace
+        self.assertNotIn("/", namespace.desktop_additions.revisions)
+        attached = time.monotonic_ns() // 1000
+        with patch.object(namespace, "_schedule_refresh"):
+            self.assertIn(remote.name, self.fs.readdir("/", None))
+        namespace.readdir_snapshot_ttl = 0
+        self.assertNotIn(remote.name, self.fs.readdir("/", None))
+        reply = namespace.poll_desktop_additions({
+            "mount_hex": os.fsencode(mount).hex(), "directory_hex": b"/".hex(),
+            "revision": 0, "since_us": attached,
+        })
+        self.assertEqual("ok", reply["status"])
+        self.assertEqual([os.fsencode(remote.name).hex()], reply["removed"])
+
+    def test_initial_desktop_snapshot_bounds_combined_removals(self):
+        desktop = DesktopAdditions(self.temp_dir / "mount")
+        with patch("storage.desktop_additions.DESKTOP_VIEW_NAME_LIMIT", 3):
+            desktop.published("/", 4, ["a", "b", "c"])
+            desktop.published("/", 4, ["keep"])
+            desktop.served("/", 4, ["now-hidden-alias", "keep"])
+            reply = desktop.snapshot("/", 0, None, ["keep"], {})
+        self.assertEqual("too-large", reply["status"])
+        self.assertNotIn("removed", reply)
 
     def test_restart_after_local_rename_keeps_only_unchanged_member_names(self):
         (self.backend1_dir / "before.txt").write_bytes(b"original")

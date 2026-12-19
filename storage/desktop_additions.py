@@ -92,8 +92,13 @@ class DesktopAdditions:
                 oldest = next(iter(self._evicted_views))
                 self._eviction_floor = max(self._eviction_floor, self._evicted_views.pop(oldest))
 
-    def served(self, path, entries):
-        """Include conflict aliases and other names actually returned by readdir."""
+    def served(self, path, limit, entries):
+        """Keep names returned by readdir, including restored views and aliases."""
+        if path not in self.revisions:
+            # Restored observations can go straight to a reader while
+            # the first member refresh is still pending.
+            self.published(path, limit, entries)
+            return
         previous = self._previous_views.get(path)
         if previous is None:
             return
@@ -125,15 +130,29 @@ class DesktopAdditions:
         reply = {"generation": self.generation, "revision": revision}
         if generation is not None and generation != self.generation:
             return {**reply, "status": "generation-changed"}
+        gap = max(self._removed_gap.get(path, -1), self._evicted_views.get(path, -1),
+                  self._eviction_floor)
+        if since is not None and since <= gap:
+            return {**reply, "status": "too-large"}
         if entries is None or not revision:
             return {**reply, "status": "pending"}
         if after == revision:
             return {**reply, "status": "unchanged"}
-        gap = max(self._removed_gap.get(path, -1), self._evicted_views.get(path, -1),
-                  self._eviction_floor)
-        if len(entries) > DESKTOP_VIEW_NAME_LIMIT + 2 or (since is not None and since <= gap):
+        if len(entries) > DESKTOP_VIEW_NAME_LIMIT + 2:
             return {**reply, "status": "too-large"}
 
+        if after == 0:
+            retired = self._removed.get(path, {})
+            previously_exposed = self._previous_views.get(path, ())
+            removed = (retired.keys() | previously_exposed) - set(entries)
+            if len(removed) > DESKTOP_VIEW_NAME_LIMIT:
+                return {**reply, "status": "too-large"}
+            # Nautilus may have enumerated an older view before its first
+            # control reply. Include removed names that did not reappear.
+            reply["removed"] = [
+                encoded for name in sorted(removed)
+                if (encoded := _encoded_name(name)) is not None
+            ]
         rows = []
         for name in entries:
             if name in (".", ".."):
@@ -149,18 +168,7 @@ class DesktopAdditions:
                                    ("st_mode", "st_size", "st_mtime", "st_ctime", "st_uid",
                                     "st_gid", "st_nlink"))
             rows.append((encoded, fingerprint))
-        reply.update(status="ok", entries=rows)
-        if after == 0:
-            # Nautilus may have enumerated an older view before its first
-            # control reply. Include removed names that did not reappear.
-            retired = self._removed.get(path, {})
-            previously_exposed = self._previous_views.get(path, ())
-            removed = (retired.keys() | previously_exposed) - set(entries)
-            reply["removed"] = [
-                encoded for name in sorted(removed)
-                if (encoded := _encoded_name(name)) is not None
-            ]
-        return reply
+        return {**reply, "status": "ok", "entries": rows}
 
     def record(self, directory, revision, additions):
         if not additions:

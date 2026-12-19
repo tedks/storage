@@ -1382,7 +1382,7 @@ class NamespaceService:
             entries = self._readdir(path, prefer_local=True)
         if self.desktop_additions is not None:
             with self.listing_lock:
-                self.desktop_additions.served(path, entries)
+                self.desktop_additions.served(path, self.listing_limit, entries)
         return entries
 
     def _readdir(self, path: str, *, prefer_local=False):
