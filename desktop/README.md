@@ -70,19 +70,23 @@ original order. Scope the variables to the dedicated launch command.
 The mount and virtual directory paths each support up to 768 native
 bytes. The native tracer requires Linux 6.8 or newer for
 `STATX_MNT_ID_UNIQUE`. Path checks use `openat2` and exclude symlinks and
-nested mounts. The adapter captures the unique mount ID and checks the
-monitored directory with cached path resolution before constructing
-the GIO monitor. When either check is inconclusive, GIO monitoring
-continues without Storage additions.
+nested mounts. The adapter captures the unique mount ID and directory
+inode with cached path resolution before constructing the GIO monitor.
+A subdirectory needing FUSE dentry revalidation uses ordinary GIO
+monitoring. Explicit server refresh captures the same identity at its
+gesture and verifies it before replaying Reload.
 
 The worker verifies the peer's mount and time namespaces and matches the
 socket's generation to a read-only virtual attribute of the current FUSE
 root. Procfs must report PIDs from the client's active PID namespace.
 A socket left running after a remount cannot establish interest for a
-different mounted instance. The worker checks the generation again
-before delivering an answer. The UID-checked socket reports snapshot
-revisions, and the bridge compares a new committed view with the last
-one it received. Skipped revisions coalesce into the latest view. Under
+different mounted instance. The worker checks the directory and mount
+generation after the reply. The owning context checks cached mount and
+directory identity before each notification, including when an earlier
+notification handler changes the directory. If it loses that evidence
+the native GIO monitor continues on its own. The UID-checked socket
+reports snapshot revisions, and the bridge compares a new committed
+view with the last one it received. Skipped revisions coalesce into the latest view. Under
 temporary socket failure the monitor keeps its last view and continues
 polling. A different mount instance requires a new monitor.
 

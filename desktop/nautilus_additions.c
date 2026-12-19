@@ -37,7 +37,7 @@ typedef struct {
     char *endpoint;
     char *generation;
     gint64 revision;
-    guint64 mount_id;
+    StorageDirectoryIdentity identity;
     gboolean pending;
     gboolean stopped;
     gboolean degraded;
@@ -211,7 +211,7 @@ static guint64 root_mount_id(int root)
     return info.stx_mnt_id;
 }
 
-static gboolean directory_in_root(int root, const char *relative, gboolean cached_only)
+static guint64 directory_inode(int root, const char *relative, gboolean cached_only)
 {
     struct open_how how = {
         .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
@@ -220,31 +220,45 @@ static gboolean directory_in_root(int root, const char *relative, gboolean cache
     };
     int directory = syscall(SYS_openat2, root, relative, &how, sizeof(how));
     if (directory < 0)
-        return FALSE;
+        return 0;
+    // The descriptor is contained in the root mount. Use cached attributes.
+    struct statx info;
+    gboolean known = statx(directory, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_INO, &info) == 0 &&
+                     (info.stx_mask & STATX_INO);
     close(directory);
-    return TRUE;
+    return known ? info.stx_ino : 0;
 }
 
-guint64 storage_cached_mount_id(const char *mount, const char *relative)
+StorageDirectoryIdentity storage_cached_directory(const char *mount, const char *relative)
 {
-    // The owning context may use cached path components and a mount ID.
+    // The owning context may use cached path components and attributes.
     // No FUSE lookup, statfs or xattr belongs on this path.
     int root = open_root(mount, TRUE);
     if (root < 0)
-        return 0;
-    guint64 id = directory_in_root(root, relative, TRUE) ? root_mount_id(root) : 0;
+        return (StorageDirectoryIdentity){0};
+    StorageDirectoryIdentity identity = { .mount_id = root_mount_id(root) };
+    if (identity.mount_id != 0)
+        identity.inode = directory_inode(root, relative, TRUE);
     close(root);
-    return id;
+    return identity;
 }
 
-/* Worker-only: check the current root before resolving the directory. A
- * directory outside the selected instance must not acquire interest. */
-static int open_current_root(const char *mount, const char *relative, guint64 mount_id)
+gboolean storage_cached_directory_matches(const char *mount, const char *relative,
+                                          StorageDirectoryIdentity expected)
+{
+    StorageDirectoryIdentity current = storage_cached_directory(mount, relative);
+    return current.mount_id == expected.mount_id && current.inode == expected.inode;
+}
+
+/* Worker-only: resolve the original directory only on the original mount. */
+static int open_current_root(const char *mount, const char *relative,
+                             StorageDirectoryIdentity expected)
 {
     int root = open_root(mount, FALSE);
     if (root < 0)
         return -1;
-    if (root_mount_id(root) == mount_id && directory_in_root(root, relative, FALSE))
+    if (root_mount_id(root) == expected.mount_id &&
+        directory_inode(root, relative, FALSE) == expected.inode)
         return root;
     close(root);
     return -1;
@@ -306,10 +320,11 @@ static gboolean peer_in_namespaces(GCredentials *peer)
     return same_namespace(pid, "mnt") && same_namespace(pid, "time");
 }
 
-gboolean storage_mount_generation(const char *mount, const char *relative, guint64 mount_id,
+gboolean storage_mount_generation(const char *mount, const char *relative,
+                                  StorageDirectoryIdentity expected,
                                   char generation[GENERATION_BYTES + 1])
 {
-    int root = open_current_root(mount, relative, mount_id);
+    int root = open_current_root(mount, relative, expected);
     if (root < 0)
         return FALSE;
     gboolean identified = mounted_generation(root, generation);
@@ -383,13 +398,13 @@ static void worker(GTask *task, gpointer source, gpointer data, GCancellable *ca
     Additions *additions = NULL;
     char generation[GENERATION_BYTES + 1];
     gboolean identified = storage_mount_generation(
-        sub->mount, sub->relative, sub->mount_id, generation);
+        sub->mount, sub->relative, sub->identity, generation);
     if (identified && (sub->generation == NULL || !strcmp(generation, sub->generation))) {
         additions = request_additions(sub, generation);
         if (additions != NULL) {
             char current_generation[GENERATION_BYTES + 1];
             gboolean same_mount = storage_mount_generation(
-                sub->mount, sub->relative, sub->mount_id, current_generation);
+                sub->mount, sub->relative, sub->identity, current_generation);
             if (!same_mount || strcmp(current_generation, generation) != 0)
                 g_clear_pointer(&additions, additions_free);
         }
@@ -397,45 +412,58 @@ static void worker(GTask *task, gpointer source, gpointer data, GCancellable *ca
     g_task_return_pointer(task, additions, additions_free);
 }
 
-static void emit_child(Subscription *sub, GFileMonitor *monitor, const char *name,
-                       GFileMonitorEvent event)
+static gboolean emit_child(Subscription *sub, GFileMonitor *monitor, const char *name,
+                           GFileMonitorEvent event)
 {
-    if (!g_file_monitor_is_cancelled(monitor)) {
-        g_autoptr(GFile) child = g_file_get_child(sub->directory, name);
-        g_file_monitor_emit_event(monitor, child, NULL, event);
+    if (g_file_monitor_is_cancelled(monitor))
+        return FALSE;
+    g_autoptr(GFile) child = g_file_get_child(sub->directory, name);
+    // The path can change while the reply is queued or while an earlier
+    // notification is handled. Keep the owning-context check cache-only.
+    if (!storage_cached_directory_matches(sub->mount, sub->relative, sub->identity)) {
+        sub->stopped = TRUE;
+        g_warning("Storage desktop view stopped: directory identity changed or is no longer cached");
+        return FALSE;
     }
+    g_file_monitor_emit_event(monitor, child, NULL, event);
+    return TRUE;
 }
 
-static void reconcile(Subscription *sub, GFileMonitor *monitor, GHashTable *entries)
+static gboolean reconcile(Subscription *sub, GFileMonitor *monitor, GHashTable *entries)
 {
     GHashTableIter iter;
     gpointer name, marker;
     if (sub->known != NULL) {
         g_hash_table_iter_init(&iter, sub->known);
         while (g_hash_table_iter_next(&iter, &name, NULL)) {
-            if (!g_hash_table_contains(entries, name))
-                emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_DELETED);
+            if (!g_hash_table_contains(entries, name) &&
+                !emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_DELETED))
+                return FALSE;
         }
     }
     g_hash_table_iter_init(&iter, entries);
     while (g_hash_table_iter_next(&iter, &name, &marker)) {
         const char *previous = sub->known != NULL ? g_hash_table_lookup(sub->known, name) : NULL;
         if (previous == NULL) {
-            emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_CREATED);
+            if (!emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_CREATED))
+                return FALSE;
         } else if (strcmp(previous, marker)) {
             glong before = g_ascii_strtoll(previous, NULL, 10) & S_IFMT;
             glong after = g_ascii_strtoll(marker, NULL, 10) & S_IFMT;
             if (before && after && before != after) {
-                emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_DELETED);
-                emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_CREATED);
+                if (!emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_DELETED) ||
+                    !emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_CREATED))
+                    return FALSE;
             } else {
-                emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED);
-                emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT);
+                if (!emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED) ||
+                    !emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT))
+                    return FALSE;
             }
         }
     }
     g_clear_pointer(&sub->known, g_hash_table_unref);
     sub->known = g_hash_table_ref(entries);
+    return TRUE;
 }
 
 static void delivered(GObject *source, GAsyncResult *result, gpointer data)
@@ -455,10 +483,8 @@ static void delivered(GObject *source, GAsyncResult *result, gpointer data)
             sub->degraded = FALSE;
             if (sub->generation == NULL)
                 sub->generation = g_strdup(additions->generation);
-            if (additions->entries != NULL) {
-                reconcile(sub, monitor, additions->entries);
+            if (additions->entries != NULL && reconcile(sub, monitor, additions->entries))
                 sub->revision = additions->revision;
-            }
         }
     }
     additions_free(additions);
@@ -588,7 +614,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
         base = strlen(mount);
     }
 
-    guint64 id = 0;
+    StorageDirectoryIdentity identity = {0};
     const char *relative = NULL;
     const char *virtual_path = NULL;
     if (path != NULL && mount[0] == '/' && base >= 2 && g_str_has_prefix(path, mount) &&
@@ -599,14 +625,14 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
             socket[0] != '/' || strlen(socket) > 107) {
             g_warning("Storage desktop additions stopped: mount, directory or endpoint exceeds supported limits");
         } else {
-            id = storage_cached_mount_id(mount, relative);
-            if (id == 0)
-                g_warning("Storage desktop additions stopped: could not verify the directory and unique baseline mount ID");
+            identity = storage_cached_directory(mount, relative);
+            if (identity.inode == 0)
+                g_warning("Storage desktop view stopped: could not verify the baseline directory identity");
         }
     }
 
     GFileMonitor *monitor = ((MonitorDirectory)symbol)(file, flags, cancellable, error);
-    if (monitor == NULL || id == 0)
+    if (monitor == NULL || identity.inode == 0)
         return monitor;
     if (g_atomic_int_add(&active_monitors, 1) >= MAX_MONITORS) {
         g_atomic_int_add(&active_monitors, -1);
@@ -623,7 +649,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     sub->mount_hex = storage_hex_encode(mount);
     sub->directory_hex = storage_hex_encode(virtual_path);
     sub->endpoint = g_strdup(socket);
-    sub->mount_id = id;
+    sub->identity = identity;
     GSource *poll = g_timeout_source_new(POLL_MS);
     g_source_set_callback(poll, poll_subscription, sub, subscription_unref);
     g_autoptr(GMainContext) context = g_main_context_ref_thread_default();

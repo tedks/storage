@@ -25,7 +25,7 @@ typedef struct {
 typedef struct {
     GWeakRef window;
     guint64 view;
-    guint64 mount_id;
+    StorageDirectoryIdentity identity;
     char *relative;
     gint64 gesture_at;
 } Refresh;
@@ -193,7 +193,7 @@ static gboolean request_refresh(const Refresh *refresh)
     gint64 deadline = g_get_monotonic_time() + REFRESH_DEADLINE;
     do {
         char current[GENERATION_BYTES + 1];
-        if (!storage_mount_generation(refresh_mount, directory, refresh->mount_id, current))
+        if (!storage_mount_generation(refresh_mount, directory, refresh->identity, current))
             return FALSE;
         if (generation[0] == '\0')
             g_strlcpy(generation, current, sizeof(generation));
@@ -223,7 +223,7 @@ static gboolean request_refresh(const Refresh *refresh)
             if (!valid_id(received_id) || (id != NULL && strcmp(id, received_id) != 0))
                 return FALSE;
             if (g_strcmp0(status, "ok") == 0 || g_strcmp0(status, "partial") == 0)
-                return storage_mount_generation(refresh_mount, directory, refresh->mount_id, current)
+                return storage_mount_generation(refresh_mount, directory, refresh->identity, current)
                        && strcmp(generation, current) == 0;
             if (g_strcmp0(status, "queued") != 0)
                 return FALSE;
@@ -261,6 +261,9 @@ static void refresh_finished(GObject *source, GAsyncResult *result, gpointer unu
         g_warning("Storage server refresh did not publish a directory listing");
         return;
     }
+    const char *directory = refresh->relative[1] ? refresh->relative + 1 : ".";
+    if (!storage_cached_directory_matches(refresh_mount, directory, refresh->identity))
+        return;
     state->replaying = TRUE;
     g_action_activate(G_ACTION(state->action), NULL);
     state->replaying = FALSE;
@@ -293,8 +296,9 @@ static void reload_activated(GSimpleAction *action, GVariant *parameter, GObject
         g_warning("Storage server refresh is busy");
         return;
     }
-    guint64 mount_id = storage_cached_mount_id(refresh_mount, relative[1] ? relative + 1 : ".");
-    if (mount_id == 0) {
+    StorageDirectoryIdentity identity = storage_cached_directory(
+        refresh_mount, relative[1] ? relative + 1 : ".");
+    if (identity.inode == 0) {
         g_warning("Storage server refresh could not identify the current mounted directory");
         return;
     }
@@ -303,7 +307,7 @@ static void reload_activated(GSimpleAction *action, GVariant *parameter, GObject
     Refresh *refresh = g_new0(Refresh, 1);
     g_weak_ref_init(&refresh->window, window);
     refresh->view = state->view;
-    refresh->mount_id = mount_id;
+    refresh->identity = identity;
     refresh->relative = g_strdup(relative);
     refresh->gesture_at = now;
     g_autoptr(GTask) task = g_task_new(NULL, NULL, refresh_finished, NULL);
