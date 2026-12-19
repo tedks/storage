@@ -17,7 +17,7 @@
 
 #define MAX_NAME_BYTES 255
 #define MAX_VIEW_NAMES 8192
-#define MAX_RESPONSE_BYTES (5 * 1024 * 1024)
+#define MAX_RESPONSE_BYTES (10 * 1024 * 1024)
 #define MAX_MONITORS 16
 #define POLL_MS 500
 #define GENERATION_XATTR "user.storage.desktop_generation"
@@ -37,6 +37,7 @@ typedef struct {
     char *endpoint;
     char *generation;
     gint64 revision;
+    gint64 attached;
     StorageDirectoryIdentity identity;
     gboolean pending;
     gboolean stopped;
@@ -49,6 +50,7 @@ typedef struct {
     gint64 revision;
     char *status;
     GHashTable *entries;
+    GPtrArray *removed;
 } Additions;
 
 static gint active_monitors;
@@ -79,6 +81,7 @@ static void additions_free(gpointer data)
     g_free(additions->generation);
     g_free(additions->status);
     g_clear_pointer(&additions->entries, g_hash_table_unref);
+    g_clear_pointer(&additions->removed, g_ptr_array_unref);
     g_free(additions);
 }
 
@@ -149,6 +152,7 @@ static Additions *parse_additions(const char *frame, gsize length, const Subscri
     if (revision < 0)
         return NULL;
     g_autoptr(GHashTable) entries = NULL;
+    g_autoptr(GPtrArray) removed = NULL;
     if (!strcmp(status, "ok")) {
         JsonNode *items = json_object_get_member(object, "entries");
         if (revision <= sub->revision || items == NULL || !JSON_NODE_HOLDS_ARRAY(items))
@@ -172,6 +176,22 @@ static Additions *parse_additions(const char *frame, gsize length, const Subscri
                 return NULL;
             g_hash_table_insert(entries, g_steal_pointer(&name), g_strdup(marker));
         }
+        JsonNode *retired = json_object_get_member(object, "removed");
+        if (retired != NULL && sub->revision == 0) {
+            if (!JSON_NODE_HOLDS_ARRAY(retired))
+                return NULL;
+            JsonArray *names = json_node_get_array(retired);
+            guint retired_count = json_array_get_length(names);
+            if (retired_count > MAX_VIEW_NAMES)
+                return NULL;
+            removed = g_ptr_array_new_with_free_func(g_free);
+            for (guint index = 0; index < retired_count; index++) {
+                g_autofree char *name = decode_name(json_string(json_array_get_element(names, index)));
+                if (name == NULL || g_hash_table_contains(entries, name))
+                    return NULL;
+                g_ptr_array_add(removed, g_steal_pointer(&name));
+            }
+        }
     } else if (strcmp(status, "pending") && strcmp(status, "unchanged") &&
                strcmp(status, "too-large") && strcmp(status, "generation-changed")) {
         return NULL;
@@ -182,6 +202,7 @@ static Additions *parse_additions(const char *frame, gsize length, const Subscri
     additions->status = g_strdup(status);
     additions->revision = revision;
     additions->entries = g_steal_pointer(&entries);
+    additions->removed = g_steal_pointer(&removed);
     return additions;
 }
 
@@ -380,11 +401,14 @@ char *storage_control_frame(const char *endpoint, const char *request, gsize lim
 
 static Additions *request_additions(const Subscription *sub, const char *generation)
 {
+    g_autofree char *attachment = sub->revision == 0
+        ? g_strdup_printf(",\"since_us\":%" G_GINT64_FORMAT, sub->attached)
+        : g_strdup("");
     g_autofree char *request =
         g_strdup_printf("{\"command\":\"desktop.changes.v2\",\"mount_hex\":\"%s\","
                         "\"directory_hex\":\"%s\",\"generation\":\"%s\","
-                        "\"revision\":%" G_GINT64_FORMAT "}\n",
-                        sub->mount_hex, sub->directory_hex, generation, sub->revision);
+                        "\"revision\":%" G_GINT64_FORMAT "%s}\n",
+                        sub->mount_hex, sub->directory_hex, generation, sub->revision, attachment);
     gsize length;
     g_autofree char *frame = storage_control_frame(sub->endpoint, request, MAX_RESPONSE_BYTES, &length);
     return frame != NULL ? parse_additions(frame, length, sub, generation) : NULL;
@@ -429,8 +453,9 @@ static gboolean emit_child(Subscription *sub, GFileMonitor *monitor, const char 
     return TRUE;
 }
 
-static gboolean reconcile(Subscription *sub, GFileMonitor *monitor, GHashTable *entries)
+static gboolean reconcile(Subscription *sub, GFileMonitor *monitor, const Additions *snapshot)
 {
+    GHashTable *entries = snapshot->entries;
     GHashTableIter iter;
     gpointer name, marker;
     if (sub->known != NULL) {
@@ -438,6 +463,12 @@ static gboolean reconcile(Subscription *sub, GFileMonitor *monitor, GHashTable *
         while (g_hash_table_iter_next(&iter, &name, NULL)) {
             if (!g_hash_table_contains(entries, name) &&
                 !emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_DELETED))
+                return FALSE;
+        }
+    } else if (snapshot->removed != NULL) {
+        for (guint index = 0; index < snapshot->removed->len; index++) {
+            name = g_ptr_array_index(snapshot->removed, index);
+            if (!emit_child(sub, monitor, name, G_FILE_MONITOR_EVENT_DELETED))
                 return FALSE;
         }
     }
@@ -483,7 +514,7 @@ static void delivered(GObject *source, GAsyncResult *result, gpointer data)
             sub->degraded = FALSE;
             if (sub->generation == NULL)
                 sub->generation = g_strdup(additions->generation);
-            if (additions->entries != NULL && reconcile(sub, monitor, additions->entries))
+            if (additions->entries != NULL && reconcile(sub, monitor, additions))
                 sub->revision = additions->revision;
         }
     }
@@ -615,6 +646,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     }
 
     StorageDirectoryIdentity identity = {0};
+    gint64 attached = g_get_monotonic_time();
     const char *relative = NULL;
     const char *virtual_path = NULL;
     if (path != NULL && mount[0] == '/' && base >= 2 && g_str_has_prefix(path, mount) &&
@@ -650,6 +682,7 @@ GFileMonitor *g_file_monitor_directory(GFile *file, GFileMonitorFlags flags,
     sub->directory_hex = storage_hex_encode(virtual_path);
     sub->endpoint = g_strdup(socket);
     sub->identity = identity;
+    sub->attached = attached;
     GSource *poll = g_timeout_source_new(POLL_MS);
     g_source_set_callback(poll, poll_subscription, sub, subscription_unref);
     g_autoptr(GMainContext) context = g_main_context_ref_thread_default();

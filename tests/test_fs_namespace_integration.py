@@ -3333,6 +3333,38 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         finally:
             self.fs.release("/local-child", writer)
 
+    def test_initial_desktop_snapshot_reports_already_enumerated_removals(self):
+        namespace = self.fs.namespace
+        mount = self.temp_dir / "mount"
+        namespace.desktop_additions = DesktopAdditions(mount)
+        namespace.readdir_snapshot_ttl = 0
+        attached = time.monotonic_ns() // 1000
+        first = self.backend1_dir / "first.txt"
+        second = self.backend1_dir / "second.txt"
+        restored = self.backend1_dir / "restored.txt"
+        for child in (first, second, restored):
+            child.write_text("member only")
+        self.assertTrue({child.name for child in (first, second, restored)}.issubset(
+            self.fs.readdir("/", None)))
+        first.unlink()
+        restored.unlink()
+        self.assertNotIn(first.name, self.fs.readdir("/", None))
+        second.unlink()
+        restored.write_text("back")
+        self.assertNotIn(second.name, self.fs.readdir("/", None))
+        request = {
+            "mount_hex": os.fsencode(mount).hex(), "directory_hex": b"/".hex(),
+            "revision": 0, "since_us": attached,
+        }
+        reply = namespace.poll_desktop_additions(request)
+        self.assertEqual("ok", reply["status"])
+        self.assertEqual({first.name, second.name},
+                         {os.fsdecode(bytes.fromhex(name)) for name in reply["removed"]})
+        self.assertEqual({os.fsencode(restored.name)}, {bytes.fromhex(name) for name, _ in reply["entries"]})
+        followup = {key: value for key, value in request.items() if key != "since_us"}
+        followup["revision"] = reply["revision"]
+        self.assertEqual("unchanged", namespace.poll_desktop_additions(followup)["status"])
+
     def test_restart_after_local_rename_keeps_only_unchanged_member_names(self):
         (self.backend1_dir / "before.txt").write_bytes(b"original")
         (self.backend2_dir / "uncached-sibling.txt").write_bytes(b"sibling")

@@ -32,6 +32,13 @@ def _native_path(value):
     return path
 
 
+def _encoded_name(name):
+    raw = os.fsencode(name)
+    if 0 < len(raw) <= _MAX_NAME and b"/" not in raw and b"\x00" not in raw:
+        return raw.hex()
+    return None
+
+
 class DesktopAdditions:
     """Both publication and query run with the namespace listing lock held."""
 
@@ -46,16 +53,40 @@ class DesktopAdditions:
         self.dropped_us = -1
         self.view_revision = 0
         self.revisions = {}
+        self._previous_views = {}
+        self._removed = {}
+        self._removed_gap = {}
 
-    def published(self, path, limit):
+    def published(self, path, limit, entries):
         self.view_revision += 1
         self.revisions.pop(path, None)
         self.revisions[path] = self.view_revision
+        if len(entries) <= DESKTOP_VIEW_NAME_LIMIT + 2:
+            names = set(entries) - {".", ".."}
+            previous = self._previous_views.get(path, ())
+            removed = set(previous) - names
+            self._previous_views[path] = names
+            if removed:
+                retired = self._removed.setdefault(path, {})
+                retired_at = time.monotonic_ns() // 1000
+                for name in removed:
+                    retired.pop(name, None)
+                    retired[name] = retired_at
+                while len(retired) > DESKTOP_VIEW_NAME_LIMIT:
+                    oldest = next(iter(retired))
+                    self._removed_gap[path] = max(self._removed_gap.get(path, -1), retired.pop(oldest))
+        else:
+            self._previous_views.pop(path, None)
+            self._removed_gap[path] = time.monotonic_ns() // 1000
         if len(self.revisions) > limit:
-            self.revisions.pop(next(iter(self.revisions)))
+            evicted = next(iter(self.revisions))
+            del self.revisions[evicted]
+            self._previous_views.pop(evicted, None)
+            self._removed.pop(evicted, None)
+            self._removed_gap.pop(evicted, None)
 
     def snapshot_request(self, arguments):
-        fields = set(arguments) - {"mount_hex", "directory_hex"}
+        fields = set(arguments) - {"mount_hex", "directory_hex", "since_us"}
         if fields not in ({"revision"}, {"revision", "generation"}):
             raise ControlError("Invalid desktop snapshot request")
         if _native_path(arguments.get("mount_hex")) != self.mount:
@@ -64,9 +95,14 @@ class DesktopAdditions:
         revision = arguments["revision"]
         if type(revision) is not int or revision < 0:
             raise ControlError("Invalid desktop snapshot revision")
-        return path, revision
+        since = arguments.get("since_us")
+        if "since_us" in arguments and (
+            revision != 0 or type(since) is not int or not 0 <= since <= time.monotonic_ns() // 1000
+        ):
+            raise ControlError("Invalid desktop snapshot attachment time")
+        return path, revision, since
 
-    def snapshot(self, path, after, generation, entries, attrs):
+    def snapshot(self, path, after, generation, entries, attrs, *, since=None):
         revision = self.revisions.get(path, 0)
         reply = {"generation": self.generation, "revision": revision}
         if generation is not None and generation != self.generation:
@@ -75,15 +111,16 @@ class DesktopAdditions:
             return {**reply, "status": "pending"}
         if after == revision:
             return {**reply, "status": "unchanged"}
-        if len(entries) > DESKTOP_VIEW_NAME_LIMIT + 2:
+        if (len(entries) > DESKTOP_VIEW_NAME_LIMIT + 2
+                or (after == 0 and since is not None and since <= self._removed_gap.get(path, -1))):
             return {**reply, "status": "too-large"}
 
         rows = []
         for name in entries:
             if name in (".", ".."):
                 continue
-            raw = os.fsencode(name)
-            if not 0 < len(raw) <= _MAX_NAME or b"/" in raw or b"\x00" in raw:
+            encoded = _encoded_name(name)
+            if encoded is None:
                 return {**reply, "status": "too-large"}
             entry = next((member[name] for member in attrs.values() if name in member), None)
             if entry is None:
@@ -92,8 +129,17 @@ class DesktopAdditions:
             fingerprint = ",".join(str(entry.get(key, "")) for key in
                                    ("st_mode", "st_size", "st_mtime", "st_ctime", "st_uid",
                                     "st_gid", "st_nlink"))
-            rows.append((raw.hex(), fingerprint))
-        return {**reply, "status": "ok", "entries": rows}
+            rows.append((encoded, fingerprint))
+        reply.update(status="ok", entries=rows)
+        if after == 0:
+            # Nautilus may have enumerated an older view before its first
+            # control reply. Include removed names that did not reappear.
+            retired = self._removed.get(path, {})
+            reply["removed"] = [
+                encoded for name in sorted(retired.keys() - set(entries))
+                if (encoded := _encoded_name(name)) is not None
+            ]
+        return reply
 
     def record(self, directory, revision, additions):
         if not additions:

@@ -548,7 +548,7 @@ class NamespaceService:
             )
         self._fresh_members[parent] = set()
         if self.desktop_additions is not None:
-            self.desktop_additions.published(parent, self.listing_limit)
+            self.desktop_additions.published(parent, self.listing_limit, snapshot[1])
 
     def invalidate_listing_subtree(self, path: str):
         """Drop every listing at or below a directory (rename, rmdir).
@@ -739,7 +739,7 @@ class NamespaceService:
             self.entry_attrs[parent] = listing._replace(started_at=float("-inf"))
             self._fresh_members[parent] = set()
             if self.desktop_additions is not None:
-                self.desktop_additions.published(parent, self.listing_limit)
+                self.desktop_additions.published(parent, self.listing_limit, visible)
         if bump:
             self._note_child_race_locked(parent, names_to_drop)
         # The path's own attributes live in its parent's listing, under the
@@ -1551,7 +1551,7 @@ class NamespaceService:
                 return self.desktop_additions.poll(arguments, self._current_desktop_addition)
 
         desktop = self.desktop_additions
-        path, after = desktop.snapshot_request(arguments)
+        path, after, since = desktop.snapshot_request(arguments)
         generation = arguments.get("generation")
         with self.checksum_lock, self.listing_lock:
             snapshot = self.readdir_snapshot.get(path)
@@ -1572,6 +1572,7 @@ class NamespaceService:
                 ))
             response = desktop.snapshot(
                 path, after, generation, names, listing.by_member if listing else {},
+                since=since,
             )
             if snapshot is not None:
                 due = self._refresh_due_locked(path, snapshot[0])
@@ -2311,7 +2312,7 @@ class NamespaceService:
                     )
                     self._fresh_members[path] = fresh_members
                     if self.desktop_additions is not None:
-                        self.desktop_additions.published(path, self.listing_limit)
+                        self.desktop_additions.published(path, self.listing_limit, ordered_entries)
                     if explicit_result is not None:
                         # Any verifier already in flight keeps its hash work
                         # but cannot publish a listing over this refresh.

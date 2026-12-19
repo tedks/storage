@@ -123,6 +123,7 @@ typedef struct {
     GSocketListener *listener;
     const char *generation;
     const char *directory_hex;
+    gint64 revision;
 } FakeServer;
 
 static gpointer reply(gpointer data)
@@ -145,10 +146,14 @@ static gpointer reply(gpointer data)
     g_autofree char *requested_generation = g_strdup_printf(
         "\"generation\":\"%s\"", live_generation);
     g_assert_nonnull(strstr(request, requested_generation));
-    g_assert_nonnull(strstr(request, "\"revision\":2"));
+    g_autofree char *revision = g_strdup_printf("\"revision\":%" G_GINT64_FORMAT,
+                                               server->revision);
+    g_assert_nonnull(strstr(request, revision));
+    if (server->revision == 0)
+        g_assert_nonnull(strstr(request, "\"since_us\":42"));
     g_autofree char *frame = g_strdup_printf(
         "{\"status\":\"ok\",\"generation\":\"%s\",\"revision\":3,"
-        "\"entries\":[[\"726f77\",\"regular\"]]}\n",
+        "\"entries\":[[\"726f77\",\"regular\"]],\"removed\":[\"676f6e65\"]}\n",
         server->generation);
     g_assert_true(g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(conn)),
                                              frame, strlen(frame), NULL, NULL, &error));
@@ -173,6 +178,7 @@ static Additions *poll_with_reply(const Subscription *sub, const char *generatio
     g_assert_no_error(error);
     FakeServer server = {
         .listener = listener, .generation = generation, .directory_hex = sub->directory_hex,
+        .revision = sub->revision,
     };
     GThread *thread = g_thread_new("desktop-generation-test", reply, &server);
     Additions *result = poll_once(sub);
@@ -181,17 +187,25 @@ static Additions *poll_with_reply(const Subscription *sub, const char *generatio
     return result;
 }
 
-static void count_created_row(GFileMonitor *monitor, GFile *file, GFile *other,
-                              GFileMonitorEvent event, gpointer data)
+typedef struct {
+    guint creations;
+    guint removals;
+} RowEvents;
+
+static void count_rows(GFileMonitor *monitor, GFile *file, GFile *other,
+                       GFileMonitorEvent event, gpointer data)
 {
     (void)monitor;
     (void)other;
+    RowEvents *events = data;
     g_autofree char *name = g_file_get_basename(file);
     if (event == G_FILE_MONITOR_EVENT_CREATED && g_strcmp0(name, "row") == 0)
-        ++*(guint *)data;
+        events->creations++;
+    if (event == G_FILE_MONITOR_EVENT_DELETED && g_strcmp0(name, "gone") == 0)
+        events->removals++;
 }
 
-static void dispatch_after_replacement(Subscription *sub, const char *watched, const char *moved)
+static void dispatch_snapshot(Subscription *sub, const char *watched, const char *moved)
 {
     g_autoptr(GMainContext) context = g_main_context_new();
     g_autoptr(GError) error = NULL;
@@ -200,8 +214,8 @@ static void dispatch_after_replacement(Subscription *sub, const char *watched, c
     g_autoptr(GFileMonitor) monitor = g_file_monitor_directory(directory, 0, NULL, &error);
     g_assert_no_error(error);
     g_assert_nonnull(monitor);
-    guint arrivals = 0;
-    g_signal_connect(monitor, "changed", G_CALLBACK(count_created_row), &arrivals);
+    RowEvents events = {0};
+    g_signal_connect(monitor, "changed", G_CALLBACK(count_rows), &events);
     sub->directory = directory;
     g_weak_ref_init(&sub->monitor, monitor);
     g_autoptr(GTask) task = g_task_new(NULL, NULL, delivered, sub);
@@ -213,14 +227,17 @@ static void dispatch_after_replacement(Subscription *sub, const char *watched, c
     sub->pending = TRUE;
     g_task_return_pointer(task, ready, additions_free);
     g_assert_true(sub->pending);
-    g_assert_cmpint(g_rename(watched, moved), ==, 0);
-    g_assert_cmpint(mkdir(watched, 0700), ==, 0);
+    if (moved != NULL) {
+        g_assert_cmpint(g_rename(watched, moved), ==, 0);
+        g_assert_cmpint(mkdir(watched, 0700), ==, 0);
+    }
     while (sub->pending)
         g_main_context_iteration(context, TRUE);
     g_assert_false(g_file_monitor_is_cancelled(monitor));
-    g_assert_cmpuint(arrivals, ==, 0);
-    g_assert_true(sub->stopped);
-    g_assert_cmpint(sub->revision, ==, 2);
+    g_assert_cmpuint(events.creations, ==, moved == NULL);
+    g_assert_cmpuint(events.removals, ==, moved == NULL);
+    g_assert_cmpint(sub->stopped, ==, moved != NULL);
+    g_assert_cmpint(sub->revision, ==, moved != NULL ? 2 : 3);
     g_file_monitor_cancel(monitor);
     g_weak_ref_clear(&sub->monitor);
     g_clear_pointer(&sub->generation, g_free);
@@ -324,7 +341,11 @@ int main(void)
     g_assert_cmpint(rmdir(nested), ==, 0);
     g_assert_cmpint(g_rename(moved, nested), ==, 0);
 
-    dispatch_after_replacement(&directory_sub, nested, moved);
+    Subscription initial = directory_sub;
+    initial.revision = 0;
+    initial.attached = 42;
+    dispatch_snapshot(&initial, nested, NULL);
+    dispatch_snapshot(&directory_sub, nested, moved);
     g_assert_cmpint(rmdir(moved), ==, 0);
     g_assert_cmpint(rmdir(nested), ==, 0);
     g_assert_cmpint(rmdir(mount), ==, 0);
