@@ -90,8 +90,8 @@ view with the last one it received. Skipped revisions coalesce into the latest v
 temporary socket failure the monitor keeps its last view and continues
 polling. A different mount instance requires a new monitor.
 The first snapshot includes recent removals so a row enumerated before
-the bridge attached can disappear. If the removal history overflows
-after attachment, ordinary Reload can establish a new view.
+the bridge attached can disappear. If the removal history is evicted
+or overflows after attachment, ordinary Reload can establish a new view.
 
 The bridge polls about every 500 ms with one request per monitor and up to
 16 monitors per process. Reconciliation accepts up to 8,192 entries

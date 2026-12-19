@@ -3365,6 +3365,63 @@ class TestFSNamespaceIntegration(unittest.TestCase):
         followup["revision"] = reply["revision"]
         self.assertEqual("unchanged", namespace.poll_desktop_additions(followup)["status"])
 
+    def test_initial_desktop_snapshot_reports_a_gap_after_view_eviction(self):
+        namespace = self.fs.namespace
+        mount = self.temp_dir / "mount"
+        namespace.desktop_additions = DesktopAdditions(mount)
+        namespace.readdir_snapshot_ttl = 0
+        namespace.listing_limit = 1
+        for member_root in (self.backend1_dir, self.backend2_dir):
+            (member_root / "observed").mkdir()
+            (member_root / "other").mkdir()
+        removed = self.backend1_dir / "observed" / "gone.txt"
+        removed.write_text("member only")
+        request = {
+            "mount_hex": os.fsencode(mount).hex(), "directory_hex": b"/observed".hex(),
+            "revision": 0, "since_us": time.monotonic_ns() // 1000,
+        }
+        self.assertIn(removed.name, self.fs.readdir("/observed", None))
+        removed.unlink()
+        self.assertNotIn(removed.name, self.fs.readdir("/observed", None))
+        self.assertEqual([os.fsencode(removed.name).hex()],
+                         namespace.poll_desktop_additions(request)["removed"])
+
+        self.fs.readdir("/other", None)
+        self.assertNotIn("/observed", namespace.desktop_additions.revisions)
+        self.fs.readdir("/observed", None)
+        self.assertEqual("too-large", namespace.poll_desktop_additions(request)["status"])
+        later = {**request, "since_us": time.monotonic_ns() // 1000}
+        self.assertEqual("ok", namespace.poll_desktop_additions(later)["status"])
+
+    def test_initial_desktop_snapshot_removes_conflict_aliases_served_after_publication(self):
+        from storage.checksums import ChecksumRecord
+
+        namespace = self.fs.namespace
+        mount = self.temp_dir / "mount"
+        namespace.desktop_additions = DesktopAdditions(mount)
+        (self.backend1_dir / "dup.txt").write_text("one")
+        replica = self.backend2_dir / "dup.txt"
+        replica.write_text("two")
+        namespace.readdir_snapshot_ttl = 60.0
+        attached = time.monotonic_ns() // 1000
+        with patch.object(self.fs, "_schedule_checksum_task"):
+            self.assertIn("dup.txt", self.fs.readdir("/", None))
+        with self.fs._checksum_lock:
+            for member, digest in (("backend1", "aa"), ("backend2", "bb")):
+                self.fs._checksum_records[("/dup.txt", member)] = ChecksumRecord(
+                    checksum=digest, timestamp=time.time())
+        aliases = {"dup.txt.backend1", "dup.txt.backend2"}
+        self.assertTrue(aliases.issubset(self.fs.readdir("/", None)))
+        replica.unlink()
+        namespace.readdir_snapshot_ttl = 0
+        self.assertIn("dup.txt", self.fs.readdir("/", None))
+        reply = namespace.poll_desktop_additions({
+            "mount_hex": os.fsencode(mount).hex(), "directory_hex": b"/".hex(),
+            "revision": 0, "since_us": attached,
+        })
+        self.assertEqual("ok", reply["status"])
+        self.assertEqual(aliases, {os.fsdecode(bytes.fromhex(name)) for name in reply["removed"]})
+
     def test_restart_after_local_rename_keeps_only_unchanged_member_names(self):
         (self.backend1_dir / "before.txt").write_bytes(b"original")
         (self.backend2_dir / "uncached-sibling.txt").write_bytes(b"sibling")

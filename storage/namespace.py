@@ -1375,11 +1375,15 @@ class NamespaceService:
     def readdir(self, path: str):
         """Serve a committed view or retry one superseded cold scan."""
         try:
-            return self._readdir(path)
+            entries = self._readdir(path)
         except _SupersededListing:
             # A concurrent local producer may have created the first useful
             # cache view. Serve it before asking the same members again.
-            return self._readdir(path, prefer_local=True)
+            entries = self._readdir(path, prefer_local=True)
+        if self.desktop_additions is not None:
+            with self.listing_lock:
+                self.desktop_additions.served(path, entries)
+        return entries
 
     def _readdir(self, path: str, *, prefer_local=False):
         progressive = self.progressive_listings and len(self.backends) > 1

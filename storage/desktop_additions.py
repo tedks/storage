@@ -56,6 +56,8 @@ class DesktopAdditions:
         self._previous_views = {}
         self._removed = {}
         self._removed_gap = {}
+        self._evicted_views = {}
+        self._eviction_floor = -1
 
     def published(self, path, limit, entries):
         self.view_revision += 1
@@ -84,6 +86,22 @@ class DesktopAdditions:
             self._previous_views.pop(evicted, None)
             self._removed.pop(evicted, None)
             self._removed_gap.pop(evicted, None)
+            self._evicted_views.pop(evicted, None)
+            self._evicted_views[evicted] = time.monotonic_ns() // 1000
+            if len(self._evicted_views) > limit:
+                oldest = next(iter(self._evicted_views))
+                self._eviction_floor = max(self._eviction_floor, self._evicted_views.pop(oldest))
+
+    def served(self, path, entries):
+        """Include conflict aliases and other names actually returned by readdir."""
+        previous = self._previous_views.get(path)
+        if previous is None:
+            return
+        exposed = previous | (set(entries) - {".", ".."})
+        if len(exposed) > DESKTOP_VIEW_NAME_LIMIT:
+            self._removed_gap[path] = time.monotonic_ns() // 1000
+            return
+        self._previous_views[path] = exposed
 
     def snapshot_request(self, arguments):
         fields = set(arguments) - {"mount_hex", "directory_hex", "since_us"}
@@ -111,8 +129,9 @@ class DesktopAdditions:
             return {**reply, "status": "pending"}
         if after == revision:
             return {**reply, "status": "unchanged"}
-        if (len(entries) > DESKTOP_VIEW_NAME_LIMIT + 2
-                or (after == 0 and since is not None and since <= self._removed_gap.get(path, -1))):
+        gap = max(self._removed_gap.get(path, -1), self._evicted_views.get(path, -1),
+                  self._eviction_floor)
+        if len(entries) > DESKTOP_VIEW_NAME_LIMIT + 2 or (since is not None and since <= gap):
             return {**reply, "status": "too-large"}
 
         rows = []
@@ -135,8 +154,10 @@ class DesktopAdditions:
             # Nautilus may have enumerated an older view before its first
             # control reply. Include removed names that did not reappear.
             retired = self._removed.get(path, {})
+            previously_exposed = self._previous_views.get(path, ())
+            removed = (retired.keys() | previously_exposed) - set(entries)
             reply["removed"] = [
-                encoded for name in sorted(retired.keys() - set(entries))
+                encoded for name in sorted(removed)
                 if (encoded := _encoded_name(name)) is not None
             ]
         return reply
