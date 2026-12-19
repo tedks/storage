@@ -501,8 +501,11 @@ class TestImportedPermissions(RevalidateTestBase):
         self.assertEqual(cached.read_bytes(), b"original")
 
     def fill_with_reported_mode(self, mode):
-        """A full fill whose member reports mode (synthetic; the file stays
-        readable to the transfer, as one readable through a group would)."""
+        """A fill with a synthetic pathname mode and no handle stat.
+
+        The file stays readable to the transfer, as one readable through
+        a group would.
+        """
         src = self.rewrite_member("g.txt", b"guarded", mtime=1_000_000_000)
         real = self.member.stat
 
@@ -512,7 +515,8 @@ class TestImportedPermissions(RevalidateTestBase):
                                    st_mtime_ns=st.st_mtime_ns, st_mode=stat.S_IFREG | mode,
                                    st_uid=54321, st_gid=54322)
 
-        with patch.object(self.member, "stat", side_effect=reported):
+        with self.without_descriptor_evidence(), \
+                patch.object(self.member, "stat", side_effect=reported):
             self.assertTrue(self.fs._ensure_file_in_cache(self.fs._resolve_path("/g.txt")))
         cached = self.cache_dir / "g.txt"
         # Storage's own owner read and write on the backing file.
@@ -606,7 +610,8 @@ class TestImportedPermissions(RevalidateTestBase):
             return SimpleNamespace(st_size=st.st_size, st_mtime=st.st_mtime,
                                    st_mtime_ns=st.st_mtime_ns, st_mode=mode)
 
-        with patch.object(self.member, "stat", side_effect=probe_with_mode_then_without):
+        with self.without_descriptor_evidence(), \
+                patch.object(self.member, "stat", side_effect=probe_with_mode_then_without):
             self.assertTrue(self.fs._ensure_file_in_cache(self.fs._resolve_path("/f.txt")))
         self.assertEqual(self.fs.getattr("/f.txt")["st_mode"] & 0o400, 0)
         with self.assertRaises(FuseOSError) as raised:
@@ -4673,7 +4678,8 @@ class TestRefreshRound5(RevalidateTestBase):
         denies_read = SimpleNamespace(st_size=6, st_mode=stat.S_IFREG | 0o200)
         denies_write = SimpleNamespace(st_size=6, st_mtime=1_000_000_000,
                                       st_mode=stat.S_IFREG | 0o400)
-        with patch.object(self.member, "stat", side_effect=[probe, denies_read, denies_write]):
+        with self.without_descriptor_evidence(), \
+                patch.object(self.member, "stat", side_effect=[probe, denies_read, denies_write]):
             self.assert_errno(errno.EACCES, self.fs.open, "/f.txt", os.O_WRONLY)
         self.assert_errno(errno.EACCES, self.fs.open, "/f.txt", os.O_RDONLY)
 
