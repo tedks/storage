@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -16,7 +17,7 @@ from fuse import FuseOSError
 
 from .backends.base import (
     Backend, capacity_wait_cancellation, current_interactive_cancel_probe, interactive_request,
-    interactive_wait_cancellation,
+    interactive_wait_cancellation, member_generation, member_range_generation,
 )
 from .backends.local import NOREPLACE_UNSUPPORTED
 from .backends.local import rename_noreplace as _rename_noreplace
@@ -240,6 +241,7 @@ class PrefetchSession:
     # The member's stat at session start (None when the member has no
     # stat).
     member_stat: Optional[object] = None
+    member_observed_at: float = field(default_factory=time.monotonic)
     # The member's stat after the stream, when it agreed with member_stat
     # (cache_metadata.confirm_member_stat): on_finalized's baseline.
     confirmed_stat: Optional[object] = None
@@ -260,6 +262,7 @@ class PrefetchSession:
     def __post_init__(self):
         self.lock = threading.RLock()
         self.io_lock = threading.Lock()
+        self.publication_lock = threading.Lock()
         self.condition = threading.Condition(self.lock)
         self.background_finished = threading.Event()
 
@@ -625,6 +628,8 @@ class StreamingReadManager:
         mountpoint: Optional[str] = None,
         read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
         is_unindexed_prefix: Optional[Callable[[str, Path], bool]] = None,
+        poll_desktop_additions: Optional[Callable[[dict], dict]] = None,
+        refresh_desktop_directory: Optional[Callable[[dict], dict]] = None,
     ):
         self.cache_manager = cache_manager
         # Reported to control clients, which refuse a socket that answers
@@ -695,6 +700,8 @@ class StreamingReadManager:
             "foreground_fetches": 0,
             "background_fetches": 0,
         }
+        self._poll_desktop_additions = poll_desktop_additions
+        self._refresh_desktop_directory = refresh_desktop_directory
         self._control_server = ControlServer(
             self.cache_manager.cache_root, self._handle_control_request, self.logger,
         )
@@ -1159,6 +1166,14 @@ class StreamingReadManager:
                 )
         if command in ("status", "streaming.get", "downloads.list") and arguments:
             raise ControlError("Unexpected arguments for control command")
+        if command in ("desktop.additions.v1", "desktop.changes.v2"):
+            if self._poll_desktop_additions is None:
+                raise ControlError("Desktop listing delivery is disabled on this mount")
+            return self._poll_desktop_additions(arguments)
+        if command == "desktop.refresh.v1":
+            if self._refresh_desktop_directory is None:
+                raise ControlError("Desktop refresh is disabled on this mount")
+            return self._refresh_desktop_directory(arguments)
         if command == "status":
             identity = self._control_server.cache_identity
             published = list(identity) if identity is not None else None
@@ -1195,8 +1210,23 @@ class StreamingReadManager:
         with self._streaming_stats_lock:
             self._streaming_stats[key] = self._streaming_stats.get(key, 0) + value
 
+    def mark_generation_stale(self, path):
+        """A watcher hint can invalidate a range source with identical SFTP attrs."""
+        with self.prefetch_sessions_lock:
+            session = self.prefetch_sessions.get(path)
+        if session is None:
+            return
+        with session.publication_lock, session.io_lock, session.lock:
+            if not session.finalized and not session.detached:
+                if getattr(session.error, "errno", None) not in (errno.EACCES, errno.EPERM):
+                    session.error = OSError(errno.ESTALE, "member reported a generation change")
+                session.condition.notify_all()
+                self._schedule_background(session)
+
     def _write_session_bytes(self, session: PrefetchSession, offset: int, data: bytes) -> bool:
         with session.io_lock:
+            if getattr(session.error, "errno", None) == errno.ESTALE:
+                raise session.error
             if session.stop_requested or session.io_fd < 0:
                 return False
             try:
@@ -1225,30 +1255,33 @@ class StreamingReadManager:
         if start >= target_end:
             return [], start
 
+        generation = member_generation(session.member_stat)
+        guard = member_range_generation(generation) if generation is not None else nullcontext()
         cursor = start
         chunks: List[Tuple[int, bytes]] = []
-        while cursor < target_end:
-            if session.stop_requested:
-                return None
-            remaining = target_end - cursor
-            try:
-                chunk = session.backend.read_file(session.canonical_path, cursor, remaining)
-            except OSError as exc:
-                if exc.errno in (errno.EACCES, errno.EPERM):
-                    # Record this before the claim is released. A local
-                    # staging error may use the same errno but never comes
-                    # through this member-read boundary.
-                    with session.lock:
-                        session.member_read_denied = True
-                        if session.error is None:
-                            session.error = exc
-                        session.condition.notify_all()
-                raise
-            if not chunk:
-                break
-            chunk = chunk[:remaining]
-            chunks.append((cursor, chunk))
-            cursor += len(chunk)
+        with guard:
+            while cursor < target_end:
+                if session.stop_requested:
+                    return None
+                remaining = target_end - cursor
+                try:
+                    chunk = session.backend.read_file(session.canonical_path, cursor, remaining)
+                except FileNotFoundError as exc:
+                    raise OSError(errno.ESTALE, "member generation no longer exists") from exc
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        # Capture the source's denial before releasing the range claim.
+                        with session.lock:
+                            session.member_read_denied = True
+                            if session.error is None:
+                                session.error = exc
+                            session.condition.notify_all()
+                    raise
+                if not chunk:
+                    break
+                chunk = chunk[:remaining]
+                chunks.append((cursor, chunk))
+                cursor += len(chunk)
 
         if session.stop_requested:
             return None
@@ -1753,9 +1786,10 @@ class StreamingReadManager:
 
     def _promote_failed_session_cache_prefix(self, session: PrefetchSession) -> bool:
         with session.lock:
-            # A complete candidate with a failed publication has no
-            # confirmation that authorizes a shared cache name.
-            if session.detached or session.prefetch_complete or session.member_read_denied:
+            # A complete stream with no publication verdict stays private to
+            # its attached readers. Only an incomplete stream can leave a prefix.
+            if (session.detached or session.prefetch_complete or session.member_read_denied
+                    or getattr(session.error, "errno", None) == errno.ESTALE):
                 return False
             ranges = list(session.available_ranges)
             contiguous_bytes = self._contiguous_available_prefix(ranges, session.file_size)
@@ -1792,11 +1826,14 @@ class StreamingReadManager:
             # install refuses; a full fetch that loses the race to this
             # install finds the marker and fetches again instead of indexing
             # the prefix.
-            with self.state_manager.metadata_lock:
-                if self.state_manager.get_file_metadata(session.canonical_path) is not None:
-                    outcome = "indexed"
-                else:
-                    outcome = self._install_partial(session)
+            with session.io_lock:
+                if session.member_read_denied or getattr(session.error, "errno", None) == errno.ESTALE:
+                    return False
+                with self.state_manager.metadata_lock:
+                    if self.state_manager.get_file_metadata(session.canonical_path) is not None:
+                        outcome = "indexed"
+                    else:
+                        outcome = self._install_partial(session)
             if outcome != "installed":
                 self.logger.info(
                     "streaming partial-cache skipped path=%s backend=%s reason=%s",
@@ -1920,15 +1957,39 @@ class StreamingReadManager:
             copy_member_attributes(io_fd, confirmed)
             os.fsync(io_fd)
             session.final_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.state_manager.metadata_lock:
-                outcome = "destroyed" if self._destroying else self._install_partial(session)
+            # Order a watcher with the install and its source baseline while
+            # allowing a reader to acquire the installed descriptor during
+            # baseline bookkeeping.
+            with session.publication_lock:
+                with session.io_lock:
+                    with session.lock:
+                        if session.error is not None or session.detached:
+                            return
+                    with self.state_manager.metadata_lock:
+                        outcome = "destroyed" if self._destroying else self._install_partial(session)
+                        if outcome == "installed":
+                            metadata = self._store_finalized_row(session)
+                            if metadata is not None:
+                                self._add_finalized_locations(session, metadata)
                 if outcome == "installed":
-                    metadata = self._store_finalized_row(session)
-                    if metadata is not None:
-                        self._add_finalized_locations(session, metadata)
+                    # The installed inode stays charged through io_fd until
+                    # _close_streaming_session_resources closes it.
+                    with session.lock:
+                        session.prefetch_complete = True
+                        session.finalized = True
+                        session.condition.notify_all()
+                    # This callback records only local source baselines.
+                    # It must not take a path lock: watcher hints take the
+                    # path lock before acquiring the publication lock.
+                    if self.on_finalized is not None:
+                        try:
+                            self.on_finalized(session)
+                        except Exception:
+                            self.logger.exception("on_finalized failed for %s", session.canonical_path)
         except OSError as exc:
             with session.lock:
-                session.error = exc
+                if session.error is None:
+                    session.error = exc
                 session.condition.notify_all()
             return
 
@@ -1941,22 +2002,6 @@ class StreamingReadManager:
 
         if metadata is not None:
             self._replay_session_access(session)
-        # The installed inode stays charged through io_fd, and pinned
-        # against eviction, until _close_streaming_session_resources closes
-        # it (CacheManager.close_streaming_fd): until then unlinking the
-        # name would free nothing.
-
-        with session.lock:
-            session.prefetch_complete = True
-            session.finalized = True
-            session.condition.notify_all()
-
-        if self.on_finalized is not None:
-            try:
-                self.on_finalized(session)
-            except Exception:
-                self.logger.exception("on_finalized failed for %s", session.canonical_path)
-
         self._update_streaming_state_xattr(session, "complete")
         # A cold open can attach during the callback. End attachment before
         # checking readers, so a live reader keeps the session's inode charge.
@@ -2567,6 +2612,10 @@ class StreamingReadManager:
                 and not prepare_prefix_probe()):
             return cached
 
+        # The source stat below is the evidence for the completed cache
+        # file. Its freshness starts before that probe, even if a refresh
+        # publishes during the transfer.
+        member_observed_at = time.monotonic()
         try:
             source = self.select_stream_source(canonical_path)
         except Exception as exc:
@@ -2641,6 +2690,7 @@ class StreamingReadManager:
                 io_fd=io_fd,
                 refcount=1,
                 member_stat=member_stat,
+                member_observed_at=member_observed_at,
             )
             self.cache_manager.register_ungranted_streaming_fd(io_fd)
         except BaseException as exc:
@@ -2802,7 +2852,7 @@ class StreamingReadManager:
                         and self._claim_failed_cleanup(session)):
                     return "cleanup-failed"
                 if session.detached:
-                    return ""
+                    return "close" if session.worker_done else ""
 
                 if self._should_stop_on_last_close(session):
                     idle, _ = self._stop_background_locked(session)

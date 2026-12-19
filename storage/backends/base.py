@@ -162,6 +162,72 @@ def current_interactive_cancel_probe():
     return getattr(_CAPACITY_CANCEL_PROBE, "interactive_probe", None)
 
 
+def member_generation(st):
+    """Best identity observable through the member's stat protocol.
+
+    Remember the observed fields and their resolution. A range handle may
+    report fields that the initial stat omitted.
+    """
+    def timestamp_field(name):
+        precise = f"{name}_ns"
+        return precise if getattr(st, precise, None) is not None else name
+
+    mtime = timestamp_field("st_mtime")
+    if getattr(st, "st_size", None) is None or getattr(st, mtime, None) is None:
+        return None
+    fields = ("st_size", mtime, timestamp_field("st_ctime"), "st_mode", "st_dev", "st_ino")
+    return tuple((field, value) for field in fields if (value := getattr(st, field, None)) is not None)
+
+
+_EXPECTED_RANGE_GENERATION = contextvars.ContextVar("storage_range_generation", default=None)
+_READ_HANDLE_STATS = contextvars.ContextVar("storage_read_handle_stats", default=None)
+
+
+@contextmanager
+def member_read_handle_stats():
+    """Collect the attributes of the handle used for this authenticated read."""
+    stats = []
+    token = _READ_HANDLE_STATS.set(stats)
+    try:
+        yield stats
+    finally:
+        _READ_HANDLE_STATS.reset(token)
+
+
+@contextmanager
+def member_range_generation(generation):
+    """Pin a range read to the generation observed when its stream opened."""
+    if generation is None:
+        raise OSError(errno.ESTALE, "member does not report a range generation")
+    token = _EXPECTED_RANGE_GENERATION.set(generation)
+    try:
+        yield
+    finally:
+        _EXPECTED_RANGE_GENERATION.reset(token)
+
+
+def read_member_range(handle, offset, size, fstat):
+    """Check the actual open file around the read, including reconnect retries."""
+    expected = _EXPECTED_RANGE_GENERATION.get()
+    samples = _READ_HANDLE_STATS.get()
+
+    def observe(message):
+        if expected is None and samples is None:
+            return
+        observed = fstat()
+        if expected is not None and any(getattr(observed, field, None) != value
+                                        for field, value in expected):
+            raise OSError(errno.ESTALE, message)
+        if samples is not None:
+            samples.append(observed)
+
+    observe("member generation changed")
+    handle.seek(offset)
+    data = handle.read(size)
+    observe("member generation changed during read")
+    return data
+
+
 class MemberSourceMissing(FileNotFoundError):
     """A member rename found nothing at the old name on the member: nothing
     moved. Raised only on positive evidence (the member's own check of the

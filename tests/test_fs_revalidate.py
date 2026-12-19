@@ -9,6 +9,7 @@ checks instead of sleeping.
 
 import dataclasses
 import errno
+import concurrent.futures
 import json
 import logging
 import stat
@@ -210,6 +211,8 @@ class TestLocalRsyncSyncSettlement(unittest.TestCase):
 class RevalidateTestBase(unittest.TestCase):
     revalidate_after = 60.0
     backend_class = LocalBackend
+    read_open_flags = os.O_RDONLY
+    desktop_refresh = False
 
     def setUp(self):
         self.temp_dir = Path(tempfile.mkdtemp())
@@ -230,6 +233,7 @@ class RevalidateTestBase(unittest.TestCase):
             num_sync_workers=1,
             start_sync=start_sync,
             revalidate_after=self.revalidate_after,
+            desktop_mountpoint=self.temp_dir / "mount" if self.desktop_refresh else None,
         )
 
     def tearDown(self):
@@ -238,20 +242,23 @@ class RevalidateTestBase(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     # helpers ----------------------------------------------------------
-    def read_through(self, path, flags=os.O_RDONLY):
-        fd = self.fs.open(path, flags)
+    def read_through(self, path, flags=None):
+        fd = self.fs.open(path, self.read_open_flags if flags is None else flags)
         try:
             return self.fs.read(path, 1 << 20, 0, fd)
         finally:
             self.fs.release(path, fd)
 
-    def age_checks(self, seconds=None):
-        """Make every recorded check look `seconds` older (default: past the age)."""
+    def age_checks(self, seconds=None, *, expire_authority=True):
+        """Age content and, unless testing the warm path, read authority."""
         seconds = self.revalidate_after + 1 if seconds is None else seconds
         with self.fs._member_checks_lock:
             for path, check in list(self.fs._member_checks.items()):
+                authority = check.read_authority
+                if expire_authority and authority is not None:
+                    authority = dataclasses.replace(authority, observed_at=authority.observed_at - seconds)
                 self.fs._member_checks[path] = dataclasses.replace(
-                    check, verified_at=check.verified_at - seconds,
+                    check, verified_at=check.verified_at - seconds, read_authority=authority,
                 )
 
     def rewrite_member(self, name, content, mtime=None):
@@ -287,6 +294,372 @@ class RevalidateTestBase(unittest.TestCase):
         self.fs = self._make_fs(start_sync=start_sync)
         self.assertEqual({}, self.fs._member_checks)
 
+
+class TestCacheFirstReadOnly(RevalidateTestBase):
+    desktop_refresh = True
+
+    def tearDown(self):
+        self.fs.destroy("/")
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def wait_validation(self, path):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.fs._member_checks_lock:
+                if path not in self.fs._pending_validations:
+                    return
+            time.sleep(0.01)
+        self.fail("validation never completed")
+
+    def test_open_after_refresh_retries_an_older_in_flight_validation(self):
+        path = "/f.txt"
+        old, new = b"first generation", b"later generation is longer"
+        self.rewrite_member("f.txt", old, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), old)
+        self.age_checks(expire_authority=False)
+        entered, release = threading.Event(), threading.Event()
+        stat_member = self.member.stat
+        copy_to_local = self.member.copy_to_local
+        copied_at = []
+
+        def hold_old_stat(requested):
+            observation = stat_member(requested)
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release the old stat")
+            return observation
+
+        def record_copy(source, staged):
+            copied_at.append(time.monotonic())
+            return copy_to_local(source, staged)
+
+        namespace = self.fs.namespace
+        scope = {"mount_hex": os.fsencode(self.temp_dir / "mount").hex(),
+                 "directory_hex": os.fsencode("/").hex()}
+        cached = self.cache_dir / "f.txt"
+        with patch.object(self.member, "stat", side_effect=hold_old_stat), \
+             patch.object(self.member, "copy_to_local", side_effect=record_copy):
+            try:
+                self.assertEqual(self.read_through(path), old)
+                self.assertTrue(entered.wait(5), "ordinary validation did not reach the member")
+                reader = self.fs.open(path, os.O_RDONLY)
+                try:
+                    self.rewrite_member("f.txt", new, mtime=1_700_000_100)
+                    request = namespace.refresh_desktop_directory(
+                        {**scope, "since_us": time.monotonic_ns() // 1000},
+                    )
+                    self.assertEqual("queued", request["status"])
+                    deadline = time.monotonic() + 5
+                    status = "queued"
+                    while status == "queued" and time.monotonic() < deadline:
+                        receipt = namespace.refresh_desktop_directory({**scope, "id": request["id"]})
+                        status = receipt["status"]
+                        if status == "queued":
+                            time.sleep(0.01)
+                    self.assertEqual("ok", status)
+
+                    # The post-publication open serves local bytes even while
+                    # the old stat is blocked. It also owes newer validation.
+                    with concurrent.futures.ThreadPoolExecutor() as pool:
+                        opener = pool.submit(self.read_through, path)
+                        try:
+                            self.assertEqual(opener.result(timeout=1), old)
+                        finally:
+                            release.set()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        with self.fs._member_checks_lock:
+                            if path in self.fs._deferred_validations:
+                                break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("validation did not defer to the open generation")
+                    self.assertEqual(self.fs.read(path, 1024, 0, reader), old)
+                    self.assertEqual(cached.read_bytes(), old)
+                finally:
+                    self.fs.release(path, reader)
+
+                deadline = time.monotonic() + 5
+                while cached.read_bytes() != new and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.wait_validation(path)
+                self.assertEqual(self.read_through(path), new)
+                self.assertEqual(len(copied_at), 1)
+                checked_at = self.fs._member_checks[path].verified_at
+                self.assertGreaterEqual(checked_at, namespace.last_explicit_refresh("/").published_at)
+                self.assertLessEqual(checked_at, copied_at[0])
+            finally:
+                release.set()
+
+    def test_restart_and_overlapping_hits_preserve_reader_generations(self):
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"first version", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"first version")
+        self.restart()
+        self.assertEqual(self.read_through(path), b"first version")
+        self.fs._experimental_reader_direct_io = True
+        self.rewrite_member("f.txt", b"second version is longer", mtime=1_700_000_100)
+        self.rewrite_member("other.txt", b"unrelated")
+        real_stat = self.member.stat
+        started, unblock = threading.Event(), threading.Event()
+
+        def stat_member(requested):
+            if requested == path:
+                started.set()
+                if not unblock.wait(10):
+                    raise TimeoutError("member stayed blocked")
+            return real_stat(requested)
+
+        self.assertEqual(self.read_through("/other.txt"), b"unrelated")
+        self.age_checks(expire_authority=False)
+        with patch.object(self.member, "stat", side_effect=stat_member):
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                first = pool.submit(self.fs.open, path, os.O_RDONLY)
+                try:
+                    self.assertTrue(started.wait(5))
+                    reader = first.result(timeout=1)
+                    overlaps = [pool.submit(self.read_through, path) for _ in range(6)]
+                    other = pool.submit(self.read_through, "/other.txt")
+                    self.assertEqual(other.result(timeout=1), b"unrelated")
+                    self.wait_validation("/other.txt")
+                    for overlap in overlaps:
+                        self.assertEqual(overlap.result(timeout=1), b"first version")
+                    with self.fs._member_checks_lock:
+                        self.assertEqual(set(self.fs._pending_validations), {path})
+                finally:
+                    unblock.set()
+            try:
+                self.wait_validation(path)
+                self.assertEqual(self.read_through(path), b"second version is longer")
+                self.assertEqual(self.fs.read(path, 100, 0, reader), b"first version")
+            finally:
+                self.fs.release(path, reader)
+
+    def test_failed_copy_keeps_old_bytes_and_local_write_wins_a_later_copy(self):
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"cached", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"cached")
+        self.rewrite_member("f.txt", b"remote replacement")
+        self.age_checks(expire_authority=False)
+        with patch.object(self.member, "copy_to_local", side_effect=ConnectionError("test outage")):
+            self.assertEqual(self.read_through(path), b"cached")
+            self.wait_validation(path)
+            self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"cached")
+
+        copying, release = threading.Event(), threading.Event()
+        original = self.member.copy_to_local
+
+        def blocked_copy(source, staged):
+            original(source, staged)
+            copying.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release download")
+
+        with patch.object(self.member, "copy_to_local", side_effect=blocked_copy):
+            self.assertEqual(self.read_through(path), b"cached")
+            try:
+                self.assertTrue(copying.wait(5))
+                writer = self.fs.open(path, os.O_WRONLY | os.O_TRUNC)
+                try:
+                    self.fs.write(path, b"local data", 0, writer)
+                    release.set()
+                    self.wait_validation(path)
+                    self.assertEqual(self.read_through(path), b"local data")
+                    self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"local data")
+                finally:
+                    self.fs.release(path, writer)
+            finally:
+                release.set()
+
+
+    def test_trusted_removal_keeps_bytes_until_every_member_can_answer(self):
+        path = "/gone.txt"
+        remote = self.rewrite_member("gone.txt", b"keep during outage")
+        self.assertEqual(self.read_through(path), b"keep during outage")
+        other_dir = self.temp_dir / "other"
+        other_dir.mkdir()
+        other = LocalBackend("other", str(other_dir))
+        self.fs.backends["other"] = other
+        other.set_available(False)
+        remote.unlink()
+
+        self.fs._on_remote_change(path)
+        self.wait_validation(path)
+        self.assertEqual((self.cache_dir / "gone.txt").read_bytes(), b"keep during outage")
+
+        other.set_available(True)
+        reader = self.fs.open(path, os.O_RDONLY)
+        try:
+            self.fs._on_remote_change(path)
+            self.wait_validation(path)
+            self.assertEqual(self.fs.read(path, 1024, 0, reader), b"keep during outage")
+        finally:
+            self.fs.release(path, reader)
+        deadline = time.monotonic() + 5
+        while (self.cache_dir / "gone.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse((self.cache_dir / "gone.txt").exists())
+
+    def test_deferred_removal_does_not_fetch_a_recreated_file(self):
+        self._check_deferred_removal(demand_at=None)
+
+    def test_content_demand_upgrades_removal_only_work(self):
+        for phase in ("pending", "deferred"):
+            with self.subTest(phase=phase):
+                self._check_deferred_removal(demand_at=phase)
+
+    def _check_deferred_removal(self, *, demand_at):
+        name = f"{demand_at or 'no-demand'}.txt"
+        path = f"/{name}"
+        old, new = b"held generation", b"recreated member file"
+        remote = self.rewrite_member(name, old)
+        reader = self.fs.open(path, os.O_RDONLY)
+        checking_absence, release = threading.Event(), threading.Event()
+        real_lstat = self.member.lstat
+
+        def hold_absence_check(requested):
+            checking_absence.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release the absence check")
+            return real_lstat(requested)
+
+        with self.count_fetches() as copies, \
+             patch.object(self.member, "lstat", side_effect=hold_absence_check):
+            try:
+                remote.unlink()
+                self.fs._on_remote_change(path)
+                self.assertTrue(checking_absence.wait(5))
+                if demand_at == "pending":
+                    self.assertEqual(self.read_through(path), old)
+                release.set()
+                self.wait_validation(path)
+                self.assertIn(path, self.fs._deferred_validations)
+                if demand_at == "deferred":
+                    self.assertEqual(self.read_through(path), old)
+                remote.write_bytes(new)
+                self.assertEqual(self.fs.read(path, 1024, 0, reader), old)
+            finally:
+                release.set()
+                self.fs.release(path, reader)
+            self.wait_validation(path)
+            cached = (self.cache_dir / name).read_bytes()
+            if demand_at is None:
+                self.assertEqual(cached, old)
+                copies.assert_not_called()
+            else:
+                self.assertEqual(cached, new)
+                copies.assert_called_once()
+
+    def test_open_racing_a_staged_copy_keeps_it_unpublished_until_release(self):
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"old bytes", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"old bytes")
+        self.rewrite_member("f.txt", b"replacement bytes")
+        self.age_checks(expire_authority=False)
+        staged, unblock = threading.Event(), threading.Event()
+        original = self.member.copy_to_local
+
+        def held_copy(source, destination):
+            original(source, destination)
+            staged.set()
+            if not unblock.wait(10):
+                raise TimeoutError("test did not release copy")
+
+        with patch.object(self.member, "copy_to_local", side_effect=held_copy):
+            self.assertEqual(self.read_through(path), b"old bytes")
+            try:
+                self.assertTrue(staged.wait(5))
+                reader = self.fs.open(path, os.O_RDONLY)
+                try:
+                    unblock.set()
+                    self.wait_validation(path)
+                    self.assertIn(path, self.fs._deferred_validations)
+                    self.assertEqual(self.fs.read(path, 100, 0, reader), b"old bytes")
+                    self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"old bytes")
+                finally:
+                    self.fs.release(path, reader)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if (self.cache_dir / "f.txt").read_bytes() == b"replacement bytes":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(self.read_through(path), b"replacement bytes")
+            finally:
+                unblock.set()
+
+    def test_replacement_orders_checksum_and_index_without_clearing_on_deferral(self):
+        from storage.cache_metadata import cache_identity
+        from storage.checksums import ChecksumRecord
+
+        self.fs.destroy("/")
+        self.db_path = ":memory:"
+        self.fs = self._make_fs()
+        state, cache = self.fs.state_manager, self.fs.cache_manager
+        cache_path = self.cache_dir / "f.txt"
+        path = "/f.txt"
+        self.rewrite_member("f.txt", b"old bytes", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"old bytes")
+        old = ChecksumRecord(checksum="old-digest", timestamp=time.time(),
+                             basis=(9, 1_700_000_000, None))
+        state.put_member_checksum(path, self.member.name, old)
+
+        self.rewrite_member("f.txt", b"replacement bytes")
+        member_stat = self.member.stat(path)
+        identity = cache_identity(cache_path.stat())
+        original_guard = cache.replace_checksum_guard
+
+        def can_take_metadata_lock():
+            if not state.metadata_lock.acquire(blocking=False):
+                return False
+            state.metadata_lock.release()
+            return True
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            def check_lock_order(guarded_path):
+                self.assertTrue(worker.submit(can_take_metadata_lock).result(timeout=5))
+                return original_guard(guarded_path)
+
+            with patch.object(cache, "replace_checksum_guard", side_effect=check_lock_order):
+                for publish in (False, True):
+                    with cache.stage_cache_copy(
+                            self.member, path, cache_path, member_stat,
+                            expected_size=member_stat.st_size, replace_identity=identity,
+                            evict=False) as copy:
+                        self.assertEqual(cache.publish_staged_cache_copy(
+                            copy, before_replace=lambda held: publish), publish)
+                    if not publish:
+                        self.assertEqual(cache_path.read_bytes(), b"old bytes")
+                        self.assertEqual(state.get_member_checksum(path, self.member.name), old)
+        self.assertEqual(cache_path.read_bytes(), b"replacement bytes")
+        self.assertIsNone(state.get_member_checksum(path, self.member.name))
+
+    def test_rename_supersedes_pending_copy_without_reviving_the_old_path(self):
+        old, new = "/before.txt", "/after.txt"
+        self.rewrite_member("before.txt", b"cached version", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(old), b"cached version")
+        self.rewrite_member("before.txt", b"new remote generation")
+        self.age_checks(expire_authority=False)
+        staged, unblock = threading.Event(), threading.Event()
+        original = self.member.copy_to_local
+
+        def held_copy(source, destination):
+            original(source, destination)
+            staged.set()
+            if not unblock.wait(10):
+                raise TimeoutError("test did not release copy")
+
+        with patch.object(self.member, "copy_to_local", side_effect=held_copy):
+            self.assertEqual(self.read_through(old), b"cached version")
+            try:
+                self.assertTrue(staged.wait(5))
+                self.fs.rename(old, new)
+            finally:
+                unblock.set()
+            self.wait_validation(old)
+        self.assertFalse((self.cache_dir / "before.txt").exists())
+        self.assertEqual((self.cache_dir / "after.txt").read_bytes(), b"cached version")
+        self.assertIsNone(self.fs.state_manager.get_file_metadata(old))
 
 class TestMemberAttributes(RevalidateTestBase):
     backend_class = NoMtimeBackend
@@ -1629,7 +2002,566 @@ class TestLiveRead(RevalidateTestBase):
         self.fs.release("/live.log", self.fs.open("/live.log", os.O_RDWR))
 
 
+class TestWarmReadAuthority(RevalidateTestBase):
+    desktop_refresh = True
+
+    def _open_after_blocked_stat(self, denied):
+        name = "authority.txt"
+        path = "/" + name
+        payload = b"verified cached bytes"
+        self.rewrite_member(name, payload, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), payload)
+        monotonic = time.monotonic
+        entered, release = threading.Event(), threading.Event()
+        authorized, admitted = threading.Event(), threading.Event()
+        real_stat = self.member.stat
+
+        def member_stat(requested):
+            if requested == path:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release the member stat")
+                if denied:
+                    raise PermissionError(errno.EACCES, "synthetic current read denial")
+                stat = real_stat(requested)
+                authorized.set()
+                return stat
+            return real_stat(requested)
+
+        def read_from_mount():
+            handle = self.fs.open(path, os.O_RDONLY)
+            admitted.set()
+            try:
+                self.assertTrue(authorized.is_set(), "open returned before current authority")
+                return self.fs.read(path, len(payload), 0, handle)
+            finally:
+                self.fs.release(path, handle)
+
+        with patch("storage.fs.time", wraps=time) as clock, \
+                patch.object(self.member, "stat", side_effect=member_stat), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            clock.monotonic.side_effect = lambda: monotonic() + self.revalidate_after + 1
+            result = pool.submit(read_from_mount)
+            try:
+                self.assertTrue(entered.wait(5), "expired read did not reach the member")
+                self.assertFalse(admitted.wait(0.25), "open returned while authority was blocked")
+                self.assertFalse(result.done(), "open completed while authority was blocked")
+            finally:
+                release.set()
+            if denied:
+                with self.assertRaises(OSError) as caught:
+                    result.result(timeout=5)
+                self.assertEqual(caught.exception.errno, errno.EACCES)
+                self.assertFalse(admitted.is_set(), "denied open returned a handle")
+            else:
+                self.assertEqual(result.result(timeout=5), payload)
+                self.assertTrue(admitted.is_set())
+
+    def test_expired_warm_read_waits_for_positive_member_evidence(self):
+        self._open_after_blocked_stat(denied=False)
+
+    def test_expired_warm_read_surfaces_blocked_member_denial(self):
+        self._open_after_blocked_stat(denied=True)
+
+
+    def test_current_read_authority_allows_the_warm_content_fast_path(self):
+        name = "fresh-authority.txt"
+        path = "/" + name
+        old, new = b"cached bytes", b"a newer member generation"
+        self.rewrite_member(name, old, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), old)
+        self.rewrite_member(name, new, mtime=1_700_000_100)
+        # The prior successful fill is recent. Age only the content check.
+        self.age_checks(expire_authority=False)
+        entered, release = threading.Event(), threading.Event()
+        real_stat = self.member.stat
+
+        def held_content_stat(requested):
+            if requested == path:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release content validation")
+            return real_stat(requested)
+
+        with patch.object(self.member, "stat", side_effect=held_content_stat), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.read_through, path)
+            try:
+                self.assertTrue(entered.wait(5), "content validation never reached the member")
+                self.assertEqual(result.result(timeout=3), old)
+            finally:
+                release.set()
+            target = self.cache_dir / name
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if target.exists() and target.read_bytes() == new:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(target.read_bytes(), new)
+        self.assertEqual(self.read_through(path), new)
+
+    def _open_with_recent_listing_and_expired_authority(self, denied):
+        from builtins import open as open_file
+
+        name = "listed-authority.txt"
+        path = "/" + name
+        payload = b"unchanged member data"
+        source = self.rewrite_member(name, payload, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), payload)
+        monotonic = time.monotonic
+        open_fd = os.open
+        read_attempts = []
+
+        def authorize(file):
+            if not isinstance(file, int) and os.fsdecode(file) == str(source):
+                read_attempts.append(file)
+                if denied:
+                    raise PermissionError(errno.EACCES, "synthetic source ACL denial", str(source))
+
+        def source_fd(file, flags, *args, **kwargs):
+            if flags & os.O_ACCMODE != os.O_WRONLY and not flags & getattr(os, "O_PATH", 0):
+                authorize(file)
+            return open_fd(file, flags, *args, **kwargs)
+
+        def source_file(file, mode="r", *args, **kwargs):
+            if "r" in mode or "+" in mode:
+                authorize(file)
+            return open_file(file, mode, *args, **kwargs)
+
+        with patch("storage.fs.time", wraps=time) as clock, \
+                patch("storage.namespace.time", clock), \
+                patch("os.open", side_effect=source_fd), \
+                patch("builtins.open", side_effect=source_file):
+            clock.monotonic.side_effect = lambda: monotonic() + self.revalidate_after + 1
+            started = clock.monotonic()
+            self.assertIn(name, list(self.fs.readdir("/", None)))
+            listed = self.fs.namespace.listed_member_attrs(
+                self.fs._resolve_path(path), "member", started - 1,
+            )
+            self.assertIsNotNone(listed)
+            observed_at, attrs = listed
+            self.assertGreaterEqual(observed_at, started)
+            self.assertEqual(attrs["st_size"], len(payload))
+            self.assertEqual(read_attempts, [], "listing opened the source for reading")
+
+            if denied:
+                try:
+                    handle = self.fs.open(path, os.O_RDONLY)
+                except OSError as exc:
+                    self.assertEqual(exc.errno, errno.EACCES)
+                else:
+                    self.fs.release(path, handle)
+                    self.fail("a fresh content listing admitted a denied open")
+            else:
+                self.assertEqual(self.read_through(path), payload)
+
+    def test_recent_content_listing_does_not_override_expired_read_denial(self):
+        self._open_with_recent_listing_and_expired_authority(denied=True)
+
+    def test_recent_content_listing_can_reuse_bytes_after_allowed_read(self):
+        self._open_with_recent_listing_and_expired_authority(denied=False)
+
+
+    def test_fresh_listing_cannot_renew_authority_from_a_replacement_inode(self):
+        path = "/replaced-authority.txt"
+        old, new = b"version one", b"version two"
+        member_file = self.rewrite_member(path[1:], old, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), old)
+        before = member_file.stat()
+        self.age_checks()
+        replacement = self.rewrite_member("another-inode.txt", new, mtime=1_700_000_000)
+        replacement.replace(member_file)
+        after = member_file.stat()
+        self.assertNotEqual(before.st_ino, after.st_ino)
+        self.assertEqual((before.st_size, before.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+        self.assertIn(path[1:], self.fs.readdir("/", None))
+
+        try:
+            result = self.read_through(path)
+        except OSError as exc:
+            self.assertEqual(exc.errno, errno.EAGAIN)
+            result = self.read_through(path)
+        self.assertEqual(result, new)
+
+    def test_an_unrelated_replica_cannot_renew_a_denied_source_grant(self):
+        path = "/replica-authority.txt"
+        old, other = b"version one", b"version two"
+        source = self.rewrite_member(path[1:], old, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), old)
+
+        peer_dir = self.temp_dir / "peer"
+        peer_dir.mkdir()
+        peer = LocalBackend("faster", str(peer_dir), speed_priority=0)
+        self.member.speed_priority = 10
+        self.fs.backends[peer.name] = peer
+        alternate = peer_dir / path[1:]
+        alternate.write_bytes(other)
+        os.utime(alternate, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+        self.fs.state_manager.add_file_location(FileLocation(
+            virtual_path=path, backend_name=peer.name, checksum="", last_synced=time.time(),
+            is_cached=False,
+        ))
+        self.assertIs(self.fs._member_for_revalidation(path)[0], peer)
+        self.age_checks()
+        with patch.object(self.member, "read_file",
+                          side_effect=PermissionError(errno.EACCES, "source read denied")) as probe:
+            with self.assertRaises(OSError) as denied:
+                self.read_through(path)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+            probe.assert_called_once()
+
+    def _probe_observed_background_denial(self, flags):
+        from storage.cache_metadata import STALE_READ_DENIED
+
+        path = "/authority-race.txt"
+        payload = b"a cached generation"
+        self.rewrite_member(path[1:], payload, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), payload)
+        self.age_checks(expire_authority=False)
+        checking, deny = threading.Event(), threading.Event()
+        opening, admit = threading.Event(), threading.Event()
+        persisted = threading.Event()
+        mark = self.fs._persist_stale_witness
+        real_stat, open_fd = self.member.stat, os.open
+        cached = self.cache_dir / path[1:]
+        st = cached.stat()
+        key = (st.st_dev, st.st_ino)
+
+        def member_stat(requested):
+            if requested == path:
+                checking.set()
+                if not deny.wait(10):
+                    raise TimeoutError("test did not release the member denial")
+                raise PermissionError(errno.EACCES, "source access revoked")
+            return real_stat(requested)
+
+        def held_open(file, flags, *args, **kwargs):
+            fd = open_fd(file, flags, *args, **kwargs)
+            if os.fsdecode(file) == str(cached) and not flags & getattr(os, "O_PATH", 0):
+                opening.set()
+                if not admit.wait(10):
+                    os.close(fd)
+                    raise TimeoutError("test did not release cache admission")
+            return fd
+
+        def persist_denial(fd, cache_path, witness):
+            self.assertEqual(cache_path, cached)
+            result = mark(fd, cache_path, witness)
+            persisted.set()
+            return result
+
+        with cached.open("rb") as original, patch.object(
+                self.member, "stat", side_effect=member_stat), patch.object(
+                self.fs, "_persist_stale_witness", side_effect=persist_denial):
+            self.assertEqual(self.read_through(path), payload)
+            try:
+                self.assertTrue(checking.wait(5), "background check did not reach the member")
+                with patch("os.open", side_effect=held_open), ThreadPoolExecutor(max_workers=1) as pool:
+                    call = pool.submit(self.fs.open, path, flags)
+                    try:
+                        self.assertTrue(opening.wait(5), "second open did not reach cache admission")
+                        deny.set()
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            with self.fs._member_checks_lock:
+                                witness = self.fs._stale_witnesses.get(key)
+                                if witness is not None and witness.mark == STALE_READ_DENIED:
+                                    break
+                            time.sleep(0.01)
+                        else:
+                            self.fail("fresh denial was not visible while open held the path lock")
+                    finally:
+                        admit.set()
+                    try:
+                        handle = call.result(timeout=5)
+                    except OSError as denied:
+                        self.assertEqual(denied.errno, errno.EACCES)
+                    else:
+                        self.fs.release(path, handle)
+                        self.fail("an open in progress escaped a newly observed read denial")
+                    self.assertTrue(persisted.wait(5), "denial did not reach the inode")
+                    self.assertEqual(cached.stat().st_ino, st.st_ino)
+                    after = os.fstat(original.fileno())
+                    self.assertEqual((after.st_dev, after.st_ino), key)
+                    self.assertEqual(after.st_size, st.st_size)
+                    self.assertEqual(after.st_mtime_ns, st.st_mtime_ns)
+                    self.assertEqual(original.read(), payload, "a denied open changed the cached inode")
+                    row = self.fs.state_manager.get_file_metadata(path)
+                    self.assertEqual(row.sync_status, SyncStatus.CLEAN)
+                    self.assertEqual((row.size, row.last_modified), (st.st_size, st.st_mtime))
+            finally:
+                deny.set()
+                admit.set()
+
+    def test_observed_background_denial_cannot_escape_through_an_open_in_progress(self):
+        self._probe_observed_background_denial(os.O_RDONLY)
+
+    def test_observed_background_denial_cannot_truncate_the_cached_generation(self):
+        self._probe_observed_background_denial(os.O_RDWR | os.O_TRUNC)
+
+    def test_background_denial_marks_the_witnessed_inode_after_path_replacement(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        name = "replacement-after-denial.txt"
+        path = "/" + name
+        original, newer = b"cached generation", b"replacement generation"
+        self.rewrite_member(name, original)
+        self.assertEqual(self.read_through(path), original)
+        self.age_checks(expire_authority=False)
+        cached = self.cache_dir / name
+        alias = self.cache_dir / "denied-generation-alias"
+        replacement = self.cache_dir / "replacement-generation"
+        replacement.write_bytes(newer)
+        release_denial, persisted = threading.Event(), threading.Event()
+        real_stat, real_setxattr = self.member.stat, os.setxattr
+
+        def denied_stat(requested):
+            if requested == path:
+                if not release_denial.wait(10):
+                    raise TimeoutError("test did not release the member denial")
+                raise PermissionError(errno.EACCES, "source access revoked")
+            return real_stat(requested)
+
+        def replace_then_mark(target, attr, value, *args, **kwargs):
+            if attr == STALE_LAST_GOOD_XATTR and value == STALE_READ_DENIED:
+                # A preexisting hard link skips asynchronous validation.
+                os.link(cached, alias)
+                os.replace(replacement, cached)
+                real_setxattr(target, attr, value, *args, **kwargs)
+                persisted.set()
+                return
+            real_setxattr(target, attr, value, *args, **kwargs)
+
+        with patch.object(self.member, "stat", side_effect=denied_stat), \
+                patch.object(os, "setxattr", side_effect=replace_then_mark):
+            try:
+                self.assertEqual(self.read_through(path), original)
+            finally:
+                release_denial.set()
+            self.assertTrue(persisted.wait(5), "background denial did not reach the inode")
+        self.assertEqual(cached.read_bytes(), newer)
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+        self.assertEqual(alias.read_bytes(), original)
+        self.assertEqual(os.getxattr(alias, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+
+
+    @unittest.skipIf(os.geteuid() == 0, "root can ignore member mode")
+    def test_observed_background_write_denial_fences_open_registration(self):
+        for flags in (os.O_WRONLY, os.O_RDWR):
+            with self.subTest(flags=flags):
+                self._probe_observed_background_write_denial(flags)
+
+    def _probe_observed_background_write_denial(self, flags):
+        name = f"write-denial-{flags}.txt"
+        path = "/" + name
+        payload = b"previously writable"
+        source = self.rewrite_member(name, payload, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), payload)
+        self.age_checks(expire_authority=False)
+        probing, check, acquired, admit = (threading.Event() for _ in range(4))
+        cached = self.cache_dir / name
+        st = cached.stat()
+        key = st.st_dev, st.st_ino
+        member_stat, open_fd = self.member.stat, os.open
+
+        def revoke_write(requested):
+            if requested == path:
+                probing.set()
+                if not check.wait(10):
+                    raise TimeoutError("test did not release member stat")
+                source.chmod(0o444)
+            return member_stat(requested)
+
+        def hold_descriptor(file, descriptor_flags, *args, **kwargs):
+            fd = open_fd(file, descriptor_flags, *args, **kwargs)
+            if os.fsdecode(file) == str(cached) and descriptor_flags & os.O_ACCMODE == flags:
+                acquired.set()
+                if not admit.wait(10):
+                    os.close(fd)
+                    raise TimeoutError("test did not release descriptor admission")
+            return fd
+
+        with patch.object(self.member, "stat", side_effect=revoke_write):
+            self.assertEqual(self.read_through(path), payload)
+            try:
+                self.assertTrue(probing.wait(5), "background stat did not start")
+                self.fs.namespace.invalidate_dir_cache_entry("/")
+                self.assertIn(name, self.fs.readdir("/", None))
+                with patch("os.open", side_effect=hold_descriptor), ThreadPoolExecutor(max_workers=1) as pool:
+                    result = pool.submit(self.fs.open, path, flags)
+                    try:
+                        self.assertTrue(acquired.wait(5), "open did not acquire the cache descriptor")
+                        check.set()
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            with self.fs._member_checks_lock:
+                                witness = self.fs._stale_witnesses.get(key)
+                                if witness is not None and witness.write_denied:
+                                    break
+                            time.sleep(0.01)
+                        else:
+                            self.fail("write denial was not visible before registration")
+                    finally:
+                        admit.set()
+                    try:
+                        handle = result.result(timeout=5)
+                    except OSError as denied:
+                        self.assertEqual(denied.errno, errno.EACCES)
+                    else:
+                        self.fs.release(path, handle)
+                        self.fail("open returned a writable descriptor after observed denial")
+            finally:
+                check.set()
+                admit.set()
+        self.assertEqual(cached.read_bytes(), payload)
+        self.assertEqual(self.fs.state_manager.get_file_metadata(path).sync_status, SyncStatus.CLEAN)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can ignore member mode")
+    def test_a_background_mode_denial_preserves_the_write_restriction_after_read_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/neither-readable-nor-writable.txt"
+        payload = b"cached bytes"
+        source = self.rewrite_member(path[1:], payload, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), payload)
+        self.age_checks(expire_authority=False)
+        source.chmod(0o000)
+        cached = self.cache_dir / path[1:]
+        persisted = threading.Event()
+        mark = self.fs._persist_stale_witness
+
+        def signal_read_denial(fd, cache_path, witness):
+            result = mark(fd, cache_path, witness)
+            persisted.set()
+            return result
+
+        with patch.object(self.fs, "_persist_stale_witness", side_effect=signal_read_denial):
+            self.assertEqual(self.read_through(path), payload)
+            self.assertTrue(persisted.wait(5), "read restriction was not recorded")
+            self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        try:
+            handle = self.fs.open(path, os.O_WRONLY | os.O_TRUNC)
+        except OSError as denied:
+            self.assertEqual(denied.errno, errno.EACCES)
+        else:
+            self.fs.release(path, handle)
+            self.fail("write-only discard escaped the member write denial")
+        self.assertEqual(cached.read_bytes(), payload)
+
+    def test_admitted_truncate_succeeds_and_a_later_background_denial_stays_effective(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/authority-wins-truncate.txt"
+        payload = b"the original cached generation"
+        self.rewrite_member(path[1:], payload, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), payload)
+        self.age_checks(expire_authority=False)
+        cached = self.cache_dir / path[1:]
+        st = cached.stat()
+        key = (st.st_dev, st.st_ino)
+        checking, deny, source_denied, persisted = (threading.Event() for _ in range(4))
+        real_stat, truncate = self.member.stat, os.ftruncate
+        mutations = []
+
+        def member_stat(requested):
+            if requested != path:
+                return real_stat(requested)
+            checking.set()
+            if not deny.wait(10):
+                raise TimeoutError("test did not release the member denial")
+            source_denied.set()
+            raise PermissionError(errno.EACCES, "source access revoked after admission")
+
+        def truncate_then_signal(fd, size):
+            actual = os.fstat(fd)
+            if (actual.st_dev, actual.st_ino) == key:
+                mutations.append(size)
+                truncate(fd, size)
+                deny.set()
+                self.assertTrue(source_denied.wait(5), "member denial did not follow truncation")
+                return
+            truncate(fd, size)
+
+        mark = self.fs._persist_stale_witness
+
+        def persist_denial(fd, cache_path, witness):
+            self.assertEqual(cache_path, cached)
+            result = mark(fd, cache_path, witness)
+            persisted.set()
+            return result
+
+        with cached.open("rb") as original, patch.object(
+                self.member, "stat", side_effect=member_stat), patch.object(
+                self.fs, "_persist_stale_witness", side_effect=persist_denial):
+            self.assertEqual(self.read_through(path), payload)
+            try:
+                self.assertTrue(checking.wait(5), "background check did not reach the member")
+                # The truncate may retire this older content marker. The later
+                # source denial must remain in force for this inode.
+                os.setxattr(cached, STALE_LAST_GOOD_XATTR, b"1")
+                with patch("os.ftruncate", side_effect=truncate_then_signal):
+                    handle = self.fs.open(path, os.O_RDWR | os.O_TRUNC)
+                try:
+                    self.assertEqual(mutations, [0], "truncate did not use the bound descriptor")
+                    with self.fs._fd_lock:
+                        opened = os.fstat(self.fs._fd_map[handle].real_fd)
+                    self.assertEqual((opened.st_dev, opened.st_ino, opened.st_size), (*key, 0))
+                    self.assertEqual(self.fs.read(path, len(payload), 0, handle), b"")
+                    self.assertTrue(persisted.wait(5), "later denial did not reach the inode")
+                    self.assertEqual(os.getxattr(original.fileno(), STALE_LAST_GOOD_XATTR),
+                                     STALE_READ_DENIED)
+                    self.member.set_available(False)
+                    try:
+                        with self.assertRaises(OSError) as denied:
+                            self.fs.open(path, os.O_RDONLY)
+                        self.assertEqual(denied.exception.errno, errno.EACCES)
+                    finally:
+                        self.member.set_available(True)
+                finally:
+                    self.fs.release(path, handle)
+            finally:
+                deny.set()
+
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read despite the file mode")
+    def test_current_grant_does_not_override_a_new_explicit_listing_denial(self):
+        path = "/subsequent-denial.txt"
+        source = self.rewrite_member(path[1:], b"previously readable", mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), b"previously readable")
+        source.chmod(0o200)
+        namespace = self.fs.namespace
+        scope = {"mount_hex": os.fsencode(self.temp_dir / "mount").hex(),
+                 "directory_hex": os.fsencode("/").hex()}
+        accepted = namespace.refresh_desktop_directory(
+            {**scope, "since_us": time.monotonic_ns() // 1000},
+        )
+        self.assertEqual(accepted["status"], "queued")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = namespace.refresh_desktop_directory({**scope, "id": accepted["id"]})["status"]
+            if status != "queued":
+                break
+            time.sleep(0.01)
+        self.assertEqual(status, "ok")
+        listed = namespace.listed_member_attrs(self.fs._resolve_path(path), "member", 0)
+        self.assertIsNotNone(listed)
+        self.assertFalse(listed[1]["st_mode"] & stat.S_IRUSR)
+        self.member.set_available(False)
+        try:
+            try:
+                handle = self.fs.open(path, os.O_RDONLY)
+            except OSError as denied:
+                self.assertEqual(denied.errno, errno.EACCES)
+            else:
+                self.fs.release(path, handle)
+                self.fail("a warm open used an older grant after a newer listed denial")
+        finally:
+            self.member.set_available(True)
+
+
 class TestRevalidateOnOpen(RevalidateTestBase):
+    read_open_flags = os.O_RDWR
+
     def setUp(self):
         super().setUp()
         self.member_file = self.rewrite_member("f.txt", b"original", mtime=1_700_000_000)
@@ -1767,7 +2699,7 @@ class TestRevalidateOnOpen(RevalidateTestBase):
 
         self.age_checks()
         with patch.object(self.member, "stat", side_effect=stat):
-            fd = self.fs("open", "/f.txt", os.O_RDONLY)
+            fd = self.fs("open", "/f.txt", os.O_RDWR)
             self.fs("release", "/f.txt", fd)
         self.assertEqual([True], seen)
 
@@ -1822,7 +2754,8 @@ class TestRevalidateOnOpen(RevalidateTestBase):
         finally:
             self.fs.release("/f.txt", writer)
 
-    def test_open_reader_keeps_reading_old_copy_after_refetch(self):
+    def test_direct_open_reader_keeps_reading_old_copy_after_refetch(self):
+        self.fs._experimental_reader_direct_io = True
         reader = self.fs.open("/f.txt", os.O_RDONLY)
         try:
             self.rewrite_member("f.txt", b"changed-and-longer")
@@ -2060,6 +2993,8 @@ class TestRevalidateSftpLikeMember(RevalidateTestBase):
 
     backend_class = NoMtimeBackend
 
+    read_open_flags = os.O_RDWR
+
     def test_future_member_mtime_refetches_at_most_once(self):
         # A member clock ahead of ours (or touch -d tomorrow): the baseline
         # taken at the fetch means no check ever refetches.
@@ -2089,6 +3024,8 @@ class TestRevalidateSftpLikeMember(RevalidateTestBase):
 
 
 class TestRevalidateTwoMembers(RevalidateTestBase):
+    read_open_flags = os.O_RDWR
+
     def test_checks_the_member_a_refetch_reads(self):
         fast_dir = self.temp_dir / "fast"
         fast_dir.mkdir()
@@ -2155,7 +3092,7 @@ class TestRevalidateTwoMembers(RevalidateTestBase):
         with patch.object(fast, "copy_to_local", side_effect=OSError(5, "I/O error")):
             # The refresh failed: a read-only open keeps the last good copy
             # (CTO-208-LIVE-READ); a writable one reports the I/O error.
-            self.assertEqual(b"changed on fast", self.read_through("/f.txt"))
+            self.assertEqual(b"changed on fast", self.read_through("/f.txt", flags=os.O_RDONLY))
             self.age_checks()
             with self.assertRaises(FuseOSError) as raised:
                 self.fs.open("/f.txt", os.O_RDWR)
@@ -2221,7 +3158,11 @@ class TestRevalidateStreamedFetch(RevalidateTestBase):
         # Same size, older mtime: caught against the streamed baseline.
         changed = os.urandom(len(payload))
         self.rewrite_member("s.bin", changed, mtime=1_600_000_000)
-        self.age_checks()
+        self.age_checks(expire_authority=False)
+        self.assertEqual(payload, self.read_through("/s.bin"))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (self.cache_dir / "s.bin").read_bytes() != changed:
+            time.sleep(0.01)
         self.assertEqual(changed, self.read_through("/s.bin"))
 
     def test_failed_cache_unlink_leaves_last_good_readable_but_not_writable(self):
@@ -2291,6 +3232,84 @@ class TestRevalidateStreamedFetch(RevalidateTestBase):
         self.assertEqual(new, self.read_through("/m.bin"))
         self.assertEqual(self.fs.getattr("/m.bin")["st_mtime"], 1_600_000_000)
 
+    def test_changed_member_cannot_supply_missing_ranges_to_an_old_reader(self):
+        from fuse import FuseOSError
+
+        old = b"a" * (3 * 4096 + 17)
+        new = b"b" * len(old)
+        self.rewrite_member("m.bin", old, mtime=1_700_000_000)
+        fd = self.fs.open("/m.bin", os.O_RDONLY)
+        try:
+            self.assertEqual(self.fs.read("/m.bin", 8, 0, fd), old[:8])
+            self.rewrite_member("m.bin", new, mtime=1_600_000_000)
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.read("/m.bin", 8, 8192, fd)
+            self.assertEqual(raised.exception.errno, errno.ESTALE)
+            self.assertEqual(self.read_through("/m.bin"), new)
+            self.assertEqual(self.fs.read("/m.bin", 8, 0, fd), old[:8])
+        finally:
+            self.fs.release("/m.bin", fd)
+
+    def test_watcher_hint_retires_complete_bytes_waiting_for_publication(self):
+        from storage.streaming import copy_member_attributes
+
+        path = "/full.bin"
+        old = b"a" * 1024
+        new = b"b" * 1024
+        self.rewrite_member("full.bin", old, mtime=1_700_000_000)
+        ready, unblock = threading.Event(), threading.Event()
+
+        def before_publication(fd, member_stat):
+            copy_member_attributes(fd, member_stat)
+            ready.set()
+            if not unblock.wait(10):
+                raise TimeoutError("test did not release publication")
+
+        with patch("storage.streaming.copy_member_attributes", side_effect=before_publication):
+            reader = self.fs.open(path, os.O_RDONLY)
+            try:
+                self.assertEqual(self.fs.read(path, len(old), 0, reader), old)
+                self.assertTrue(ready.wait(5))
+                self.rewrite_member("full.bin", new, mtime=1_700_000_000)
+                self.fs._on_remote_change(path)
+                self.assertFalse((self.cache_dir / "full.bin").exists())
+                unblock.set()
+                self.assertEqual(self.read_through(path), new)
+                self.assertEqual(self.fs.read(path, len(old), 0, reader), old)
+            finally:
+                unblock.set()
+                self.fs.release(path, reader)
+
+    def test_range_rejects_another_inode_even_if_the_path_is_restored(self):
+        from fuse import FuseOSError
+
+        old = b"x" * (3 * 4096 + 17)
+        new = b"y" * len(old)
+        source = self.rewrite_member("current.bin", old, mtime=1_700_000_000)
+        substitute = self.rewrite_member("substitute.bin", new, mtime=1_700_000_000)
+        saved = self.member_dir / "saved.bin"
+        reader = self.fs.open("/current.bin", os.O_RDONLY)
+        original = self.member.read_file
+
+        def swap_only_while_reading(path, offset, size):
+            source.rename(saved)
+            substitute.rename(source)
+            try:
+                return original(path, offset, size)
+            finally:
+                source.rename(substitute)
+                saved.rename(source)
+
+        try:
+            self.assertEqual(self.fs.read("/current.bin", 8, 0, reader), old[:8])
+            with patch.object(self.member, "read_file", side_effect=swap_only_while_reading):
+                with self.assertRaises(FuseOSError) as raised:
+                    self.fs.read("/current.bin", 8, 8192, reader)
+            self.assertEqual(raised.exception.errno, errno.ESTALE)
+            self.assertEqual(self.fs.read("/current.bin", 8, 0, reader), old[:8])
+        finally:
+            self.fs.release("/current.bin", reader)
+
 
 class TestRevalidateStreamBail(RevalidateTestBase):
     """A stream that selects the pinned member and then bails to a full fetch."""
@@ -2354,6 +3373,40 @@ class TestRevalidateStreamBail(RevalidateTestBase):
         self.fs.release("/f.txt", self.fs.open("/f.txt", os.O_RDONLY))
         self.assertNotIn("/f.txt", self.fs._refetch_pins)
 
+    def wait_replacement(self, payload):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (self.cache_dir / "f.txt").read_bytes() == payload:
+                return
+            time.sleep(0.01)
+        self.fail("selected member's copy was not published")
+
+    def test_read_validation_keeps_its_selected_member_for_replacement(self):
+        self._cached_on_both()
+        (self.fast_dir / "f.txt").write_bytes(b"changed on fast")
+        self.age_checks(expire_authority=False)
+        with patch.object(self.fs.replication_manager, "get_backend_for_read",
+                          return_value=self.member):
+            self.assertEqual(self.read_through("/f.txt"), b"original")
+            self.wait_replacement(b"changed on fast")
+            self.assertEqual(self.read_through("/f.txt"), b"changed on fast")
+
+    def test_read_validation_does_not_switch_to_another_members_old_bytes(self):
+        self._cached_on_both()
+        (self.fast_dir / "f.txt").write_bytes(b"changed on fast")
+        self.age_checks(expire_authority=False)
+        inode = self.cache_inode("f.txt")
+        with patch.object(self.fast, "copy_to_local", side_effect=ConnectionError("outage")):
+            self.assertEqual(self.read_through("/f.txt"), b"original")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and self.fs._pending_validations:
+                time.sleep(0.01)
+        self.assertEqual(self.cache_inode("f.txt"), inode)
+        self.assertEqual((self.cache_dir / "f.txt").read_bytes(), b"original")
+        self.assertEqual(self.read_through("/f.txt"), b"original")
+        self.wait_replacement(b"changed on fast")
+
+
     def test_stream_bailing_to_the_fallback_still_fetches_from_the_pinned_member(self):
         self._cached_on_both()
         (self.fast_dir / "f.txt").write_bytes(b"changed on fast")
@@ -2395,6 +3448,8 @@ class TestRevalidateStreamBail(RevalidateTestBase):
 
 class TestRevalidateFromListing(RevalidateTestBase):
     """A recent listing of the parent stands in for the stat when it shows no change."""
+
+    read_open_flags = os.O_RDWR
 
     def setUp(self):
         super().setUp()
@@ -3840,7 +4895,7 @@ class TestRefreshRound5(RevalidateTestBase):
                 opened = []
 
                 def replace_before_open(target, open_flags, *args, **kwargs):
-                    if target == str(cached) and open_flags == flags:
+                    if os.fsdecode(target) == str(cached) and open_flags == flags:
                         os.replace(replacement, cached)
                         fd = real_open(target, open_flags, *args, **kwargs)
                         opened.append(fd)

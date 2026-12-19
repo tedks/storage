@@ -6,6 +6,11 @@ end-to-end.
 """
 
 import concurrent.futures
+import dataclasses
+import mmap
+import json
+import select
+import sys
 import errno
 import json
 import sys
@@ -24,6 +29,7 @@ import pytest
 
 from storage.fs import StorageFS
 from storage.backends.local import LocalBackend
+from storage.control import request_control_payload
 from storage.models import SyncStatus
 from tests.fuse_mount import run_fuse, stop_fuse
 
@@ -37,6 +43,7 @@ class _MountedCase(unittest.TestCase):
     START_SYNC = True
     FS_KWARGS: dict = {}
     KERNEL_OPTIONS: dict = {}
+    DESKTOP_CONTROL = False
     # Every suite also runs with the multithreaded loop (subclasses below).
     fuse_threads = False
 
@@ -69,6 +76,7 @@ class _MountedCase(unittest.TestCase):
             cache_size=50 * 1024 * 1024,  # 50MB cache
             num_sync_workers=2,
             start_sync=self.START_SYNC,
+            desktop_mountpoint=self.mount_dir if self.DESKTOP_CONTROL else None,
             **self.FS_KWARGS,
         )
         if not self.START_SYNC:
@@ -420,12 +428,52 @@ print(json.dumps({"fstat_mtime": first, "mapped": data.hex(), "fstat_after": las
 """
 
 
+# Run the mapping client outside the FUSE test process.
+_MAPPED_READER = """
+import ctypes
+import json
+import mmap
+import os
+import sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+fd = os.open(sys.argv[1], os.O_RDONLY)
+size = int(sys.argv[2])
+address = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
+error = ctypes.get_errno()
+if address == ctypes.c_void_p(-1).value:
+    address = None
+else:
+    assert libc.madvise(ctypes.c_void_p(address), ctypes.c_size_t(size), mmap.MADV_RANDOM) == 0
+print(json.dumps(error if address is None else 0), flush=True)
+for line in sys.stdin:
+    op, *args = line.split()
+    if op == "mapped":
+        assert address is not None
+        result = ctypes.string_at(address + int(args[0]), 32).hex()
+    elif op == "read":
+        result = os.pread(fd, 32, int(args[0])).hex()
+    elif op == "close":
+        os.close(fd)
+        result = None
+    elif op == "unmap":
+        assert libc.munmap(ctypes.c_void_p(address), size) == 0
+        address = None
+        result = None
+    else:
+        raise ValueError(op)
+    print(json.dumps(result), flush=True)
+"""
+
+
 class TestKernelCacheRefetch(_MountedCase):
     """A refetch after revalidation is read in full, never through stale
     pages or a stale size the kernel still holds (fuse_mount_options)."""
 
     START_SYNC = False
     FS_KWARGS = {"revalidate_after": 1.0}
+    DESKTOP_CONTROL = True
     # Names kept far longer than the revalidation age, as on a real mount.
     KERNEL_OPTIONS = {"entry_timeout": 60.0}
 
@@ -436,18 +484,191 @@ class TestKernelCacheRefetch(_MountedCase):
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
 
     def _read_after_revalidation(self, name, old, new):
-        (self.backend1_dir / name).write_bytes(old)
+        with patch.object(self.fs, "_revalidate_after", 86400):
+            (self.backend1_dir / name).write_bytes(old)
+            target = self.mount_dir / name
+            self.assertEqual(old, target.read_bytes())  # cached, pages primed
+            self.assertEqual(len(old), os.stat(target).st_size)
+            self._change_on_member(name, new)
+            with self.fs._member_checks_lock:
+                key = "/" + name
+                check = self.fs._member_checks[key]
+                self.fs._member_checks[key] = dataclasses.replace(
+                    check, verified_at=check.verified_at - 90_000,
+                )
+            # A prior stat holds the old size in the kernel. The cached
+            # open can proceed because only content evidence has expired.
+            self.assertEqual(len(old), os.stat(target).st_size)
+            with open(target, "rb") as f:
+                self.assertEqual(old, f.read())
+            self.assertTrue(self._wait_for(lambda: (self.cache_dir / name).read_bytes() == new))
+            self.assertEqual(target.read_bytes(), new)
+            self.assertEqual(len(new), os.stat(target).st_size)
+
+    def _force_root_refresh(self):
+        scope = {"command": "desktop.refresh.v1",
+                 "mount_hex": os.fsencode(self.mount_dir).hex(), "directory_hex": "2f"}
+
+        def request(**arguments):
+            return request_control_payload(self.cache_dir, json.dumps(scope | arguments).encode(), 2)
+
+        accepted = request(since_us=time.monotonic_ns() // 1000)
+        self.assertEqual(accepted["status"], "queued")
+
+        def finish():
+            status = request(id=accepted["id"])["status"]
+            return status if status != "queued" else None
+
+        self.assertTrue(self._wait_for(finish))
+        self.assertEqual(finish(), "ok")
+
+    def _generation_probe(self, name, page_delta, *, direct=False, explicit=False):
+        page = mmap.PAGESIZE
+        old = b"".join(bytes([0x11 + i]) * page for i in range(4))
+        new = b"".join(bytes([0x71 + i]) * page for i in range(4 + page_delta))
         target = self.mount_dir / name
-        self.assertEqual(old, target.read_bytes())  # cached, pages primed
-        self.assertEqual(len(old), os.stat(target).st_size)
-        self._change_on_member(name, new)
-        time.sleep(1.3)  # past revalidate_after
-        # A stat just before the open is answered from the old cache copy,
-        # so the kernel and libfuse both hold the old size and mtime.
-        self.assertEqual(len(old), os.stat(target).st_size)
-        with open(target, "rb") as f:
-            self.assertEqual(new, f.read())
-        self.assertEqual(len(new), os.stat(target).st_size)
+        (self.backend1_dir / name).write_bytes(old)
+        if direct:
+            self.fs._experimental_reader_direct_io = True
+        client = subprocess.Popen(
+            [sys.executable, "-u", "-c", _MAPPED_READER, str(target), str(len(old))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+        def read_reply():
+            self.assertTrue(select.select([client.stdout], [], [], 5)[0],
+                            "mapped reader did not respond")
+            return json.loads(client.stdout.readline())
+
+        def request(command, offset=None):
+            line = command if offset is None else f"{command} {offset}"
+            client.stdin.write(line + "\n")
+            client.stdin.flush()
+            reply = read_reply()
+            return bytes.fromhex(reply) if isinstance(reply, str) else reply
+
+        def expect_writer_blocked():
+            with self.assertRaises(OSError) as caught:
+                with target.open("r+b", buffering=0):
+                    pass
+            self.assertEqual(caught.exception.errno, errno.EAGAIN)
+
+        def read_with_writer():
+            try:
+                with target.open("r+b", buffering=0) as writer:
+                    self.assertEqual(writer.read(), new)
+            except OSError as exc:
+                if exc.errno != errno.EAGAIN:
+                    raise
+                return False
+            return True
+
+        def verify():
+            error = read_reply()
+            if error:
+                self.assertTrue(direct, f"buffered mmap failed with errno {error}")
+                self.assertIn(error, {errno.ENODEV, errno.EINVAL, errno.ENOSYS})
+                print(f"direct reader mmap failed with errno {error}")
+            else:
+                self.assertEqual(request("mapped", 0), old[:32])
+            self._change_on_member(name, new)
+            if explicit:
+                self._force_root_refresh()
+                expect_writer_blocked()
+            else:
+                with self.fs._member_checks_lock:
+                    check = self.fs._member_checks["/" + name]
+                    self.fs._member_checks["/" + name] = dataclasses.replace(
+                        check, verified_at=time.monotonic() - 30,
+                    )
+            with target.open("rb", buffering=0):
+                pass
+            legacy = not hasattr(self.fs, "_deferred_validations")
+            if not legacy:
+                predicate = (lambda: (self.cache_dir / name).read_bytes() == new) if direct else (
+                    lambda: "/" + name in self.fs._deferred_validations)
+                self.assertTrue(self._wait_for(predicate))
+            with target.open("rb", buffering=0) as later:
+                new_sample = os.pread(later.fileno(), 32, 2 * page)
+                old_sample = request("read", 3 * page)
+                mapped_sample = request("mapped", 2 * page) if not error else b""
+                old_eof = request("read", len(old))
+                new_eof = os.pread(later.fileno(), 32, len(old))
+                # A second interleaved read must still see the same version.
+                self.assertEqual(os.pread(later.fileno(), 32, 2 * page), new_sample)
+                print(f"generation probe page-delta={page_delta} direct={direct} mmap={not error} "
+                      f"later={new_sample[:1].hex()} older={old_sample[:1].hex()} "
+                      f"mapped={mapped_sample[:1].hex()} old-eof={old_eof[:1].hex()} "
+                      f"later-eof={new_eof[:1].hex()}")
+                if legacy:
+                    # Print the staged behavior even when the old and new views
+                    # disagree. The draft is required to satisfy the checks below.
+                    self.assertEqual(new_sample, new[2 * page:2 * page + 32])
+                    return
+                self.assertEqual(new_sample, (new if direct else old)[2 * page:2 * page + 32])
+                self.assertEqual(old_sample, old[3 * page:3 * page + 32])
+                self.assertEqual(old_eof, b"")
+                self.assertEqual(new_eof, new[len(old):len(old) + 32] if direct else b"")
+                if not error:
+                    self.assertEqual(mapped_sample, old[2 * page:2 * page + 32])
+            request("close")
+            if not error:
+                if not direct:
+                    expect_writer_blocked()
+                    with target.open("rb", buffering=0) as overlapping:
+                        # First access to this offset through the mapping,
+                        # after closing its fd and while another open is live.
+                        self.assertEqual(request("mapped", page), old[page:page + 32])
+                        self.assertEqual(os.fstat(overlapping.fileno()).st_size, len(old))
+                        self.assertEqual(os.pread(overlapping.fileno(), 32, 3 * page),
+                                         old[3 * page:3 * page + 32])
+                        self.assertEqual(os.pread(overlapping.fileno(), 32, len(old)), b"")
+                    self.assertEqual((self.cache_dir / name).read_bytes(), old)
+                else:
+                    self.assertEqual(request("mapped", page), old[page:page + 32])
+                request("unmap")
+            if explicit:
+                self.assertTrue(self._wait_for(read_with_writer))
+            self.assertTrue(self._wait_for(lambda: (self.cache_dir / name).read_bytes() == new))
+            with target.open("rb", buffering=0) as final:
+                self.assertEqual(os.fstat(final.fileno()).st_size, len(new))
+                self.assertEqual(final.read(), new)
+                self.assertEqual(os.pread(final.fileno(), 32, len(new)), b"")
+
+        try:
+            verify()
+        finally:
+            client.stdin.close()
+            try:
+                client.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                client.kill()
+                client.wait()
+            client.stdout.close()
+
+    def test_buffered_mmap_holds_old_generation_until_the_last_unmap(self):
+        for page_delta in (0, 1, -1):
+            with self.subTest(page_delta=page_delta):
+                self._generation_probe(f"mapped-{page_delta}.bin", page_delta)
+
+    def _probe_explicit_refresh_with_buffered_mapping(self, page_delta):
+        with patch.object(self.fs, "_revalidate_after", 86400), \
+             patch.object(self.fs.namespace, "readdir_snapshot_ttl", 86400):
+            self._generation_probe("force-mapped.bin", page_delta, explicit=True)
+
+    def test_explicit_refresh_defers_same_size_rewrite_while_mapped(self):
+        self._probe_explicit_refresh_with_buffered_mapping(0)
+
+    def test_explicit_refresh_defers_growth_while_mapped(self):
+        self._probe_explicit_refresh_with_buffered_mapping(1)
+
+    def test_explicit_refresh_defers_shrinkage_while_mapped(self):
+        self._probe_explicit_refresh_with_buffered_mapping(-1)
+
+    def test_experimental_direct_reader_generations(self):
+        for page_delta in (0, 1, -1):
+            with self.subTest(page_delta=page_delta):
+                self._generation_probe(f"direct-{page_delta}.bin", page_delta, direct=True)
 
     def test_grown_file_reads_in_full(self):
         self._read_after_revalidation("grow.bin", b"a" * 100, b"b" * 200)
@@ -476,10 +697,13 @@ class TestKernelCacheRefetch(_MountedCase):
             source.write_bytes(after)
             os.utime(source, (stamp, stamp))
             self.fs._on_remote_change("/" + name)
-            self.assertFalse(cached.exists())
-
+            self.assertEqual(cached.read_bytes(), before)
+            # An ambiguous watcher event expires authority. The next open
+            # checks the source before admitting this buffered reader.
             with target.open("rb") as reader:
-                self.assertEqual(after, cached.read_bytes())
+                self.assertEqual(after, reader.read())
+            self.assertEqual(cached.read_bytes(), after)
+            with target.open("rb") as reader:
                 self.assertEqual(stamp, target.stat().st_mtime)
                 self.assertEqual(after, reader.read())
             self.assertEqual(after, target.read_bytes())
@@ -540,11 +764,11 @@ class TestKernelCacheRefetch(_MountedCase):
         return set(data)
 
     def _held_reader_and_new_reader(self, name):
-        """Reader A primed with OLD, the member rewritten to NEW with the same
-        size and mtime, the watcher's invalidation, then reader B opened.
+        """Prime A, force cache invalidation after a same-stat rewrite, and open B.
 
-        Returns (a, b) as raw descriptors (no Python buffering); the caller
-        closes both. B's open refetched the file and dropped the pages.
+        This covers page versions after explicit lower-level eviction.
+        The ordinary watcher keeps named bytes until readers release and
+        has a separate generation test. Return the two live descriptors.
         """
         source = self.backend1_dir / name
         target = self.mount_dir / name
@@ -557,7 +781,7 @@ class TestKernelCacheRefetch(_MountedCase):
                 raise RuntimeError("reader A did not see the original bytes")
             source.write_bytes(self.NEW * self.HELD_SIZE)
             os.utime(source, (stamp, stamp))
-            self.fs._on_remote_change("/" + name)
+            self.fs._invalidate_file_cache("/" + name)
             if (self.cache_dir / name).exists():
                 raise RuntimeError("invalidation kept the clean cache copy")
             b = os.open(target, os.O_RDONLY)
@@ -953,9 +1177,17 @@ class TestUnstableFullFillMounted(_MountedCase):
                 from dataclasses import replace
                 path = "/" + name
                 check = self.fs._member_checks[path]
-                self.fs._member_checks[path] = replace(check, verified_at=check.verified_at - 10_000)
+                authority = check.read_authority
+                if authority is not None:
+                    authority = replace(authority, observed_at=authority.observed_at - 10_000)
+                self.fs._member_checks[path] = replace(
+                    check, verified_at=check.verified_at - 10_000, read_authority=authority,
+                )
 
-            self.assertIsNone(self._call(client, "open", "new", mounted))
+            # Exercise the publisher's retired-allocation accounting directly.
+            # The default buffered-release policy has its own mounted probes.
+            with patch.object(self.fs, "_defer_for_buffered_reader_locked", return_value=False):
+                self.assertIsNone(self._call(client, "open", "new", mounted))
             self.assertEqual(bytes.fromhex(self._call(client, "read", "new", block)), b"B" * block)
             self.assertEqual(cache.get_total_cache_size(), 2 * block)
             self.assertEqual(self._call(client, "open", "third", str(self.mount_dir / "third.bin")),

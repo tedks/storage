@@ -224,6 +224,20 @@ class CacheFetch(Enum):
     ALREADY_CACHED = 2
 
 
+@dataclasses.dataclass(frozen=True)
+class StagedCacheCopy:
+    """A verified whole copy whose reservation is owned by its stage context."""
+
+    path: Path
+    cache_path: Path
+    source: str
+    replace_identity: Optional[tuple]
+    stat: os.stat_result
+    member_stat: Optional[os.stat_result]
+    version: MemberVersion
+    evict: bool
+
+
 _STAT_NOT_PROBED = object()
 
 
@@ -272,7 +286,7 @@ class CacheManager:
         self.unlinked_inode: Optional[Callable[[os.stat_result], None]] = None
         # Keeps old checksum tasks and records from crossing an in-place
         # replacement or its recovery. The standalone cache has no such tasks.
-        self.replace_checksum_guard: Optional[Callable[[str], ContextManager]] = None
+        self.replace_checksum_guard: Optional[Callable[[str], ContextManager[Callable[[], None]]]] = None
         # Set by StorageFS: a context manager that try-acquires the outer
         # locks of a canonical path (storage/locks.py) and yields whether it
         # got them. Eviction runs under self._lock, inside those locks'
@@ -1732,35 +1746,74 @@ class CacheManager:
         the link raised (FileExistsError when something other than a
         regular file is there), with the temp file removed.
         """
-        temp_path = cache_path.parent / f".{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
+        with self.stage_cache_copy(
+            backend, source_virtual_path, cache_path, member_stat,
+            expected_size=expected_size, replace_identity=replace_identity, bound_size=bound_size,
+            reads_bytes=reads_bytes,
+        ) as staged:
+            return staged is not None and self.publish_staged_cache_copy(staged, confirmed=confirmed)
+
+    @staticmethod
+    def _whole_copy_has_winner(cache_path, replace_identity):
+        current = regular_file_stat(cache_path)
+        return (os.path.lexists(cache_path)
+                and (current is None or cache_identity(current) != replace_identity))
+
+    def _fits_speculative_copy(self, required, *, finishing=None):
+        """Test spare capacity with the allocator locked, including live direct writes."""
+        if self._withheld():
+            return False
+        pending = self._admit_pending()
+        if pending is None:
+            return False
+        return not self.get_free_space_needed(required + pending, finishing=finishing)
+
+    @contextmanager
+    def stage_cache_copy(self, backend: Backend, source_virtual_path: str, cache_path: Path,
+                         member_stat, *, expected_size: int,
+                         bound_size: Optional[int] = None, replace_identity: Optional[tuple] = None,
+                         evict: bool = True, reads_bytes: bool = True):
+        """Hold a verified stage and its reservation without changing the final name.
+
+        A speculative refresh uses bounded reads and spare space only, and
+        requires an agreed version with no source read denial. It stages in
+        the cache root so a concurrent rename cannot recreate a directory.
+        A synchronous fill can yield None if another copy won admission.
+        """
+        if not evict:
+            if replace_identity is None:
+                raise ValueError("a speculative replacement requires the prior cache identity")
+            if _denies_read(member_stat):
+                self.note_fill_read_denial(errno.EACCES)
+                raise PermissionError(errno.EACCES, "member withheld read", source_virtual_path)
+            if bound_size is None:
+                bound_size = expected_size
+        directory = cache_path.parent if evict else self.cache_root
+        temp_path = directory / f".{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
 
         def other_winner():
-            if not os.path.lexists(cache_path):
-                return False
-            if replace_identity is None:
-                return True
-            current = regular_file_stat(cache_path)
-            return current is None or cache_identity(current) != replace_identity
+            return self._whole_copy_has_winner(cache_path, replace_identity)
 
         self._note_fill_write_denial(replace_identity, member_stat)
         with self._lock:
             reserved = self._round_up(expected_size)
-            admitted = self._admit_whole_copy(lambda: self.ensure_space(reserved), cache_path, winner=other_winner)
-            if admitted == self._WINNER:
-                # Installed while this copy waited: nothing to download. A
-                # file there is the cached copy; anything else fails as the
-                # no-replace link below would.
-                if regular_file_stat(cache_path) is not None:
-                    return False
-                raise FileExistsError(errno.EEXIST, "cache path is not a regular file",
-                                      str(cache_path))
+            admitted = (self._admit_whole_copy(lambda: self.ensure_space(reserved),
+                                              cache_path, winner=other_winner)
+                        if evict else self._fits_speculative_copy(reserved))
+            if admitted == self._WINNER and regular_file_stat(cache_path) is None:
+                raise FileExistsError(errno.EEXIST, "cache path is not a regular file", str(cache_path))
             if not admitted:
                 raise OSError(errno.ENOSPC, "insufficient cache space")
-            self._whole_file_temps[temp_path] = reserved
+            if admitted != self._WINNER:
+                self._whole_file_temps[temp_path] = reserved
+        if admitted == self._WINNER:
+            yield None
+            return
         bound = None
         read_denied = _denies_read(member_stat)
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            if evict:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
             cap = bound_size
             token_seen = has_version_token(member_stat)
             for attempt in range(2):
@@ -1782,7 +1835,7 @@ class CacheManager:
                     self._fill_errno.code = errno.EAGAIN
                     raise OSError(errno.EAGAIN, f"{backend.name} cannot bound a copy of "
                                   f"{source_virtual_path}", source_virtual_path)
-                with bulk_request() if self.bulk_cold_copies else nullcontext(), \
+                with bulk_request() if self.bulk_cold_copies or not evict else nullcontext(), \
                         (bounded_copy(cap) if cap is not None else nullcontext()) as bound:
                     backend.copy_to_local(source_virtual_path, temp_path)
                 st = os.lstat(temp_path)
@@ -1869,19 +1922,27 @@ class CacheManager:
                 if enlarged > reserved:
                     with self._lock:
                         temp_path.unlink(missing_ok=True)
-                        admitted = (self._WINNER if other_winner() else self._admit_whole_copy(
-                            lambda: self.ensure_space(enlarged - reserved), cache_path,
-                            winner=other_winner))
-                        if admitted == self._WINNER:
-                            if regular_file_stat(cache_path) is not None:
-                                return False
+                        if evict:
+                            admitted = (self._WINNER if other_winner() else self._admit_whole_copy(
+                                lambda: self.ensure_space(enlarged - reserved), cache_path,
+                                winner=other_winner))
+                        else:
+                            admitted = self._fits_speculative_copy(enlarged - reserved)
+                        if admitted == self._WINNER and regular_file_stat(cache_path) is None:
                             raise FileExistsError(errno.EEXIST, "cache path is not a regular file",
                                                   str(cache_path))
                         if not admitted:
                             raise OSError(errno.ENOSPC, "insufficient cache space for the "
                                           "member's larger version", source_virtual_path)
-                        self._whole_file_temps[temp_path] = reserved = enlarged
-            if fill_action(version) != FillAction.INSTALL:
+                        if admitted != self._WINNER:
+                            self._whole_file_temps[temp_path] = reserved = enlarged
+                    if admitted == self._WINNER:
+                        yield None
+                        return
+            if not evict and read_denied:
+                self.note_fill_read_denial(errno.EACCES)
+                raise PermissionError(errno.EACCES, "member withheld read", source_virtual_path)
+            if fill_action(version) != FillAction.INSTALL or (not evict and version != MemberVersion.AGREED):
                 # Not a verified generation: nothing is installed or served,
                 # and a copy already cached (the last good one) stays as it
                 # is. The open reports EAGAIN, retryable, for read-only and
@@ -1906,20 +1967,8 @@ class CacheManager:
                 staged = os.fstat(fd)
             finally:
                 os.close(fd)
-            with self._lock:
-                size = self._temp_data_bytes(temp_path)
-                if (size > reserved and not other_winner()
-                        and self._admit_whole_copy(
-                            lambda: self._fits_beyond_reservation(temp_path, size - reserved, size),
-                            cache_path, winner=other_winner) is False):
-                    raise OSError(errno.ENOSPC, "insufficient cache space")
-                try:
-                    return self._publish_whole_copy(
-                        cache_path, temp_path, source_virtual_path, replace_identity,
-                        size, staged, newest, version, confirmed,
-                    )
-                finally:
-                    self._drop_whole_temp(temp_path)
+            yield StagedCacheCopy(temp_path, cache_path, source_virtual_path, replace_identity,
+                                  staged, newest, version, evict)
         except BaseException as exc:
             # Whatever the copy wrote may have been counted by a rescan,
             # and a failure after the link leaves the sum unknown.
@@ -1951,9 +2000,45 @@ class CacheManager:
                 if temp_path in self._whole_file_temps:
                     self._drop_whole_temp(temp_path)
 
-    def _publish_whole_copy(self, cache_path, temp_path, source_virtual_path, replace_identity,
-                            size, staged, newest, version, confirmed):
+    def publish_staged_cache_copy(self, copy: StagedCacheCopy, *, confirmed: Optional[list] = None,
+                                 before_replace: Optional[Callable[[bool], bool]] = None) -> bool:
+        """Publish from a live stage under the allocator and descriptor guards.
+
+        The caller owns higher-level generation and repair checks. The optional
+        callback runs inside the replacing inode's descriptor guard, before
+        any checksum or location changes. A speculative caller must supply
+        this guard so it can defer publication while buffered readers hold it.
+        """
+        if not copy.evict and before_replace is None:
+            raise ValueError("a speculative replacement requires a publication guard")
+        with self._lock:
+            reserved = self._whole_file_temps.get(copy.path)
+            staged = regular_file_stat(copy.path)
+            if (reserved is None or staged is None or staged.st_dev != copy.stat.st_dev
+                    or cache_identity(staged) != cache_identity(copy.stat)):
+                raise OSError(errno.EAGAIN, "whole-copy stage changed before publication", copy.path)
+            size = self._temp_data_bytes(copy.path)
+            if copy.evict:
+                def other_winner():
+                    return self._whole_copy_has_winner(copy.cache_path, copy.replace_identity)
+
+                if (size > reserved and not other_winner()
+                        and self._admit_whole_copy(
+                            lambda: self._fits_beyond_reservation(copy.path, size - reserved, size),
+                            copy.cache_path, winner=other_winner) is False):
+                    raise OSError(errno.ENOSPC, "insufficient cache space")
+            elif not self._fits_speculative_copy(0, finishing=(copy.path, size)):
+                raise OSError(errno.ENOSPC, "insufficient space for cache validation")
+            try:
+                return self._publish_whole_copy(copy, size, confirmed, before_replace)
+            finally:
+                self._drop_whole_temp(copy.path)
+
+    def _publish_whole_copy(self, copy, size, confirmed, before_replace):
         """Install a measured, verified copy under the allocator lock."""
+        cache_path, temp_path, source_virtual_path = copy.cache_path, copy.path, copy.source
+        replace_identity = copy.replace_identity
+        staged, newest, version = copy.stat, copy.member_stat, copy.version
         current = regular_file_stat(cache_path) if replace_identity is not None else None
         if current is not None and cache_identity(current) == replace_identity:
             # A refresh in place: the last good copy stayed named
@@ -1964,44 +2049,51 @@ class CacheManager:
             # it is named, so a crash before the index row follows is
             # healed from it as CLEAN (heal_stale_clean), never read
             # as a lost local write.
-            row = self.state_manager.get_file_metadata(source_virtual_path)
-            if row is not None:
-                # The record takes the staged file's own size and mtime.
-                write_cache_metadata(temp_path, dataclasses.replace(
-                    row, checksum=None, sync_status=SyncStatus.CLEAN,
-                ), virtual_path=source_virtual_path)
-            # Clear location evidence before naming the replacement.
-            # An interruption can require rechecking the old copy,
-            # but cannot pair its checksums with a same-stat new one.
-            self.state_manager.clear_location_checksums(source_virtual_path)
             identity = (current.st_dev, current.st_ino)
             if self._inode_busy(identity):
                 raise OSError(errno.EAGAIN, "cache inode is changing during refresh", cache_path)
             holders = self.refresh_descriptor_guard
             guard = self.replace_checksum_guard
-            with guard(source_virtual_path) if guard else nullcontext():
-                if guard is None:
+            # A checksum writer can need the index lock, notably when the
+            # in-memory index shares its checksum connection.
+            with (guard(source_virtual_path) if guard else nullcontext()) as clear_checksums, \
+                    self.state_manager.metadata_lock, \
+                    (holders(identity) if holders else nullcontext(False)) as held:
+                actual = regular_file_stat(cache_path)
+                if (actual is None or actual.st_dev != current.st_dev
+                        or cache_identity(actual) != cache_identity(current)):
+                    raise OSError(errno.EAGAIN, "cache file changed during refresh", cache_path)
+                if before_replace is not None and not before_replace(held):
+                    return False
+                row = self.state_manager.get_file_metadata(source_virtual_path)
+                if row is not None:
+                    # The record takes the staged file's own size and mtime.
+                    write_cache_metadata(temp_path, dataclasses.replace(
+                        row, checksum=None, sync_status=SyncStatus.CLEAN,
+                    ), virtual_path=source_virtual_path)
+                # Clear location evidence before naming the replacement.
+                # An interruption can require rechecking the old copy,
+                # but cannot pair its checksums with a same-stat new one.
+                if clear_checksums is None:
                     self.state_manager.delete_member_checksums([source_virtual_path])
-                with holders(identity) if holders else nullcontext(False) as held:
-                    actual = regular_file_stat(cache_path)
-                    if (actual is None or actual.st_dev != current.st_dev
-                            or cache_identity(actual) != cache_identity(current)):
-                        raise OSError(errno.EAGAIN, "cache file changed during refresh", cache_path)
-                    pin = None
-                    if held and identity not in self._retired_refresh_links:
-                        # The cache root keeps the link outside movable virtual
-                        # directories. Startup removes it with the other partials.
-                        pin = self.cache_root / (
-                            f"{RETIRED_REFRESH_PREFIX}{secrets.token_hex(8)}{PARTIAL_SUFFIX}")
-                        os.link(cache_path, pin, follow_symlinks=False)
-                    try:
-                        os.replace(temp_path, cache_path)
-                    except BaseException:
-                        if pin is not None:
-                            self._unlink_retired_refresh(pin, current)
-                        raise
+                else:
+                    clear_checksums()
+                self.state_manager.clear_location_checksums(source_virtual_path)
+                pin = None
+                if held and identity not in self._retired_refresh_links:
+                    # The cache root keeps the link outside movable virtual
+                    # directories. Startup removes it with the other partials.
+                    pin = self.cache_root / (
+                        f"{RETIRED_REFRESH_PREFIX}{secrets.token_hex(8)}{PARTIAL_SUFFIX}")
+                    os.link(cache_path, pin, follow_symlinks=False)
+                try:
+                    os.replace(temp_path, cache_path)
+                except BaseException:
                     if pin is not None:
-                        self._retired_refresh_links[identity] = pin
+                        self._unlink_retired_refresh(pin, current)
+                    raise
+                if pin is not None:
+                    self._retired_refresh_links[identity] = pin
             self._fill_errno.installed = cache_identity(staged)
             if self.unlinked_inode:
                 self.unlinked_inode(current)

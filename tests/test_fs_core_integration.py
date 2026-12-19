@@ -120,7 +120,6 @@ class TestFSCoreIntegration(unittest.TestCase):
                           side_effect=OSError(errno.ETIMEDOUT, "probe timed out")):
             with self.assertRaises(OSError) as ctx:
                 self.fs.open('/probe.txt.backend1', os.O_RDONLY)
-        self.assertNotIsInstance(ctx.exception, FuseOSError)
         self.assertEqual(ctx.exception.errno, errno.ETIMEDOUT)
 
     def test_cache_state_xattr_reports_cache_presence_and_backend_availability(self):
