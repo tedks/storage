@@ -10,6 +10,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1117,6 +1118,84 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 if (self.cache_dir / contender_name).exists():
                     self.fs.unlink(contender_path)
                 self.assertEqual(cache.get_total_cache_size(), 0)
+
+    def _check_streamed_refresh_charge(self, *, ordinary_readers, keep_stream):
+        cache = self.fs.cache_manager
+        block = cache.block_size
+        original, replacement = os.urandom(block), os.urandom(block)
+        cache.max_size_bytes = block
+        name = "streamed-refresh.bin"
+        path = "/" + name
+        source = self.backend_dir / name
+        cached = self.cache_dir / name
+        source.write_bytes(original)
+        os.utime(source, (1_700_000_000, 1_700_000_000))
+
+        with ExitStack() as readers:
+            stream, session = self._stream_whole_file(name, original)
+            readers.callback(self.fs.release, path, stream)
+            self.assertTrue(session.background_finished.wait(timeout=5))
+            self.assertEqual(cached.read_bytes(), original)
+            self.assertEqual(self.fs.state_manager.get_file_metadata(path).sync_status, SyncStatus.CLEAN)
+            if not keep_stream:
+                self.fs.release(path, stream)
+                self.assertEqual(session.io_fd, -1)
+
+            ordinary = []
+            for _ in range(ordinary_readers):
+                reader = self.fs.open(path, os.O_RDONLY)
+                readers.callback(self.fs.release, path, reader)
+                self.assertIsNone(self.fs._fd_map[reader].prefetch_session)
+                ordinary.append(reader)
+            self.assertEqual(cache.get_total_cache_size(), block)
+
+            source.write_bytes(replacement)
+            os.utime(source, (1_700_000_100, 1_700_000_100))
+            with self.fs._member_checks_lock:
+                check = self.fs._member_checks[path]
+                self.fs._member_checks[path] = replace(check, verified_at=check.verified_at - 10_000)
+
+            new = self.fs.open(path, os.O_RDONLY)
+            readers.callback(self.fs.release, path, new)
+            refresh = self._session_for(new)
+            self.assertFalse(cached.exists())
+            if keep_stream:
+                self.assertEqual(os.fstat(session.io_fd).st_nlink, 0)
+            for reader in ordinary:
+                fd = self.fs._fd_map[reader].real_fd
+                self.assertEqual(os.fstat(fd).st_nlink, 0)
+                self.assertEqual(self.fs.read(path, block, 0, reader), original)
+            if keep_stream or ordinary:
+                cache.mark_cache_size_dirty()
+                self.assertEqual(cache.get_total_cache_size(), block)
+                self.assertEqual(self.fs.read(path, block, 0, new), replacement)
+                self.assertEqual(refresh.available_ranges, [])
+                if keep_stream:
+                    self.fs.release(path, stream)
+                    self.assertEqual(session.io_fd, -1)
+                for reader in ordinary:
+                    self.assertEqual(cache.get_total_cache_size(), block)
+                    self.assertEqual(self.fs.read(path, block, 0, reader), original)
+                    self.fs.release(path, reader)
+
+            self.assertEqual(cache.get_total_cache_size(), 0)
+            self.assertEqual(self.fs.read(path, block, 0, new), replacement)
+            self.assertTrue(refresh.background_finished.wait(timeout=5))
+            self.assertEqual(cached.read_bytes(), replacement)
+            self.assertEqual(cache.get_total_cache_size(), block)
+
+        self.assertEqual(refresh.io_fd, -1)
+        cache.mark_cache_size_dirty()
+        self.assertEqual(cache.get_total_cache_size(), block)
+
+    def test_streamed_refresh_charges_displaced_ordinary_readers_once(self):
+        self._check_streamed_refresh_charge(ordinary_readers=2, keep_stream=False)
+
+    def test_streamed_refresh_reuses_an_existing_stream_charge(self):
+        self._check_streamed_refresh_charge(ordinary_readers=1, keep_stream=True)
+
+    def test_streamed_refresh_frees_an_inode_without_readers(self):
+        self._check_streamed_refresh_charge(ordinary_readers=0, keep_stream=False)
 
     def test_streaming_close_waits_for_a_published_reader_to_register_its_charge(self):
         cache = self.fs.cache_manager
