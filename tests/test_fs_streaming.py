@@ -3340,16 +3340,39 @@ class TestFSStreamingIntegration(unittest.TestCase):
         (self.backend_dir / "staged.bin").write_bytes(payload)
         seen = []
 
-        def probe_then_fail(path):
+        def probe_then_size_only(path):
             seen.append(path)
             if len(seen) == 1:
                 return SimpleNamespace(st_size=len(payload), st_mode=stat_module.S_IFREG | 0o644)
-            raise OSError(errno.EIO, "stat failed")
+            return SimpleNamespace(st_size=len(payload))
 
-        with patch.object(self.backend, "stat", side_effect=probe_then_fail):
+        with patch.object(self.backend, "stat", side_effect=probe_then_size_only):
             self._stream_and_finish("staged.bin", len(payload))
             self.assertTrue(self._wait_for((self.cache_dir / "staged.bin").exists, timeout=8.0))
         self.assertEqual(self.fs.getattr("/staged.bin")["st_mode"] & 0o222, 0)
+
+    def _assert_tokenless_stream_with_failed_confirmation_is_discarded(self, error):
+        name = "failed-confirmation.bin"
+        path = "/" + name
+        payload = b"x" * (64 * 1024)
+        (self.backend_dir / name).write_bytes(payload)
+        probe = SimpleNamespace(st_size=len(payload))
+        failure = OSError(error, "member confirmation failed")
+        with patch.object(self.backend, "stat", side_effect=[probe, failure, failure]):
+            data, session = self._stream_and_finish(name, len(payload))
+            self.assertTrue(session.background_finished.wait(timeout=8.0))
+
+        self.assertEqual(data, payload)
+        self.assertFalse((self.cache_dir / name).exists())
+        self.assertFalse(session.partial_cache_path.exists())
+        self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
+        self.assertEqual(self.fs.state_manager.get_file_locations(path), [])
+
+    def test_tokenless_stream_with_confirmation_absent_is_discarded(self):
+        self._assert_tokenless_stream_with_failed_confirmation_is_discarded(errno.ENOENT)
+
+    def test_tokenless_stream_with_confirmation_io_error_is_discarded(self):
+        self._assert_tokenless_stream_with_failed_confirmation_is_discarded(errno.EIO)
 
     def test_rewrite_during_range_reads_with_a_lost_final_stat_is_not_published(self):
         # A comparable probe; the member is rewritten (same size) while the
@@ -3467,6 +3490,40 @@ class TestFSStreamingIntegration(unittest.TestCase):
                 self.assertFalse(session.partial_cache_path.exists())
                 self.assertIsNone(self.fs.state_manager.get_file_metadata(path))
                 self.assertEqual(member_stat.call_count, 2)
+
+    def test_new_reader_cannot_attach_while_denied_stream_logs_discard(self):
+        name = "discard-in-progress.bin"
+        path = "/" + name
+        payload = b"x" * (64 * 1024)
+        (self.backend_dir / name).write_bytes(payload)
+        probe = SimpleNamespace(st_size=len(payload))
+        failure = PermissionError(errno.EACCES, "member confirmation denied")
+        entered_log, allow_log = threading.Event(), threading.Event()
+        manager = self.fs._streaming_manager
+        real_info = manager.logger.info
+
+        def hold_discard_log(message, *args, **kwargs):
+            if message.startswith("streaming not installed path="):
+                entered_log.set()
+                if not allow_log.wait(timeout=8.0):
+                    raise AssertionError("discard log was not released")
+            real_info(message, *args, **kwargs)
+
+        with patch.object(self.backend, "stat", side_effect=[probe, failure, failure]), \
+                patch.object(manager.logger, "info", side_effect=hold_discard_log):
+            vfd = self.fs.open(path, os.O_RDONLY)
+            session = self._session_for(vfd)
+            try:
+                self.assertEqual(self.fs.read(path, len(payload), 0, vfd), payload)
+                self.assertTrue(entered_log.wait(timeout=8.0))
+                self.assertEqual(self.fs.read(path, len(payload), 0, vfd), payload)
+                with self.assertRaises(FuseOSError) as denied:
+                    self._read_whole(path, len(payload))
+                self.assertEqual(denied.exception.errno, errno.EACCES)
+            finally:
+                allow_log.set()
+                self.fs.release(path, vfd)
+                self.assertTrue(session.background_finished.wait(timeout=8.0))
 
     def test_interrupted_confirmation_fails_the_session_and_wakes_readers(self):
         from storage.backends.ssh_pool import BulkCapacityTimeout

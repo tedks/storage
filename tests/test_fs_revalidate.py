@@ -9,6 +9,7 @@ checks instead of sleeping.
 
 import dataclasses
 import errno
+import io
 import json
 import logging
 import stat
@@ -21,7 +22,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fuse import FuseOSError
 
@@ -4730,6 +4731,41 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(self.partials(), [])
         # Unmolested, the same file installs.
         self.assertEqual(self.read_through("/f.txt"), b"AAAAAAAA")
+
+    def test_bounded_sftp_copy_cannot_import_a_write_grant_its_handle_denied(self):
+        from storage.backends.ssh import SSHBackend
+
+        # SFTP offers neither inode identity nor ctime. Only the modes disagree.
+        payload = b"remote bytes"
+        self.rewrite_member("f.txt", payload)
+        remote = SSHBackend("member", "unused", "/remote", "test")
+        path_stat = SimpleNamespace(st_size=len(payload), st_mtime=1_000_000_000,
+                                    st_mode=stat.S_IFREG | 0o644)
+        handle_stat = SimpleNamespace(**vars(path_stat))
+        handle_stat.st_mode = stat.S_IFREG | 0o444
+        handle = MagicMock()
+        handle.__enter__.return_value = handle
+        handle.stat.return_value = handle_stat
+        handle.read.side_effect = io.BytesIO(payload).read
+        sftp = MagicMock()
+        sftp.open.return_value = handle
+        sftp.stat.return_value = path_stat
+
+        with patch.object(remote, "_with_sftp", side_effect=lambda op, path, call, **kw: call(sftp)), \
+                patch.object(self.member, "stat", side_effect=remote.stat), \
+                patch.object(self.member, "copy_to_local", side_effect=remote.copy_to_local):
+            self.assert_errno(errno.EAGAIN, self.read_through, "/f.txt", os.O_RDWR)
+            sftp.open.assert_called_once_with("/remote/f.txt", "rb")
+            handle.prefetch.assert_called_once_with(len(payload))
+            handle.stat.assert_called_once()
+            self.assertFalse((self.cache_dir / "f.txt").exists())
+            self.assertIsNone(self.fs.state_manager.get_file_metadata("/f.txt"))
+            self.assertEqual(self.partials(), [])
+
+            # With the same mode from the pathname and the copy, the bytes install.
+            handle_stat.st_mode = path_stat.st_mode
+            handle.read.side_effect = io.BytesIO(payload).read
+            self.assertEqual(self.read_through("/f.txt", os.O_RDWR), payload)
 
     def test_the_local_copy_reads_no_more_than_the_cap_plus_one_at_the_descriptor(self):
         from storage.backends import base, local
