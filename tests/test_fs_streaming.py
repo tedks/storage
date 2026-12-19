@@ -406,7 +406,7 @@ class TestFSStreamingIntegration(unittest.TestCase):
         with patch.object(self.backend, "exists_or_raise", side_effect=OSError(errno.EIO, "probe failed")), \
                 patch.object(other, "exists_or_raise", side_effect=PermissionError(errno.EACCES, "denied")), \
                 self._recompute_into_cache(b"recomputed"):
-            with self.assertRaises(PermissionError) as denied:
+            with self.assertRaises(OSError) as denied:
                 self.fs.open(path, os.O_RDWR)
             self.assertEqual(denied.exception.errno, errno.EACCES)
             self.recompute.assert_not_called()
@@ -3159,15 +3159,18 @@ class TestFSStreamingIntegration(unittest.TestCase):
         import stat as stat_module
         from types import SimpleNamespace
         payload = os.urandom(64 * 1024)
-        (self.backend_dir / "nomode.bin").write_bytes(payload)
-        os.chmod(self.backend_dir / "nomode.bin", 0o444)
-        fake = SimpleNamespace(st_size=len(payload), st_mtime=1_600_000_000.0, st_mode=None)
+        member = self.backend_dir / "nomode.bin"
+        member.write_bytes(payload)
+        stamp = 1_600_000_000
+        os.chmod(member, 0o444)
+        os.utime(member, (stamp, stamp))
+        fake = SimpleNamespace(st_size=len(payload), st_mtime=float(stamp), st_mode=None)
         with patch.object(self.backend, "stat", return_value=fake):
             data, cache_path = self._stream_whole("nomode.bin", len(payload))
         self.assertEqual(data, payload)
         attrs = self.fs.getattr("/nomode.bin")
         self.assertEqual(attrs["st_mode"] & 0o222, 0)
-        self.assertEqual(attrs["st_mtime"], 1_600_000_000.0)
+        self.assertEqual(attrs["st_mtime"], stamp)
         with self.assertRaises(FuseOSError) as raised:
             self.fs.open("/nomode.bin", os.O_WRONLY)
         self.assertEqual(raised.exception.errno, errno.EACCES)
@@ -3305,9 +3308,8 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.fs.release("/late.bin", vfd)
 
     def test_changed_cached_file_streams_again_for_a_read_only_open(self):
-        # Streaming on: a read-only open of a changed cached file takes the
-        # ordinary path, a stream, with no whole-file download first.
-        import dataclasses
+        # Once both content and read authority age out, a read-only open
+        # streams the changed file without a whole-file download first.
         first = os.urandom(64 * 1024)
         member = self.backend_dir / "kept.bin"
         member.write_bytes(first)
@@ -3317,12 +3319,9 @@ class TestFSStreamingIntegration(unittest.TestCase):
         second = os.urandom(64 * 1024)
         member.write_bytes(second)
         os.utime(member, (1_650_000_000, 1_650_000_000))
-        with self.fs._member_checks_lock:
-            for path, check in list(self.fs._member_checks.items()):
-                self.fs._member_checks[path] = dataclasses.replace(
-                    check, verified_at=check.verified_at - 10_000)
-        with patch.object(self.backend, "copy_to_local",
-                          side_effect=AssertionError("a whole-file download")):
+        with patch.object(self.fs, "_revalidate_after", 0), \
+                patch.object(self.backend, "copy_to_local",
+                             side_effect=AssertionError("a whole-file download")):
             vfd = self.fs.open("/kept.bin", os.O_RDONLY)
             try:
                 with self.fs._fd_lock:
@@ -3392,6 +3391,33 @@ class TestFSStreamingIntegration(unittest.TestCase):
         self.assertTrue(self._wait_for((self.cache_dir / "mixed.bin").exists, timeout=8.0))
         self.assertEqual((self.cache_dir / "mixed.bin").read_bytes(), new)
         self.assertEqual(self.fs.getattr("/mixed.bin")["st_mtime"], 1_650_000_000)
+
+    def test_stream_rejects_replacement_at_the_same_size_and_mtime(self):
+        old, new = b"o" * (64 * 1024), b"n" * (64 * 1024)
+        member = self.backend_dir / "swapped.bin"
+        replacement = self.backend_dir / "replacement.bin"
+        stamp = 1_600_000_000
+        member.write_bytes(old)
+        replacement.write_bytes(new)
+        os.utime(member, (stamp, stamp))
+        os.utime(replacement, (stamp, stamp))
+        st = member.stat()
+        replacement_stat = replacement.stat()
+        self.assertEqual(st.st_mtime_ns, replacement_stat.st_mtime_ns)
+        self.assertNotEqual(st.st_ino, replacement_stat.st_ino)
+        # Include inode but omit mode and ctime to isolate the inode check.
+        probe = SimpleNamespace(st_size=st.st_size, st_mtime_ns=st.st_mtime_ns,
+                                st_mtime=st.st_mtime, st_dev=st.st_dev, st_ino=st.st_ino)
+        with patch.object(self.backend, "stat", return_value=probe):
+            vfd = self.fs.open("/swapped.bin", os.O_RDONLY)
+        try:
+            replacement.replace(member)
+            with self.assertRaises(FuseOSError) as raised:
+                self.fs.read("/swapped.bin", 4096, 0, vfd)
+            self.assertEqual(raised.exception.errno, errno.ESTALE)
+        finally:
+            self.fs.release("/swapped.bin", vfd)
+        self.assertFalse((self.cache_dir / member.name).exists())
 
     def test_stream_whose_size_only_stat_changes_size_is_discarded(self):
         # Control: positive evidence of another version still discards.

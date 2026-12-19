@@ -28,6 +28,7 @@ from .base import (
     WatcherSpec,
     copy_bounded_stream,
     current_copy_bound,
+    read_member_range,
 )
 from .ssh_pool import (
     CommandTimeout, MemberConnection, MemberUnavailable, RootAvailability,
@@ -595,9 +596,16 @@ class SSHBackend(Backend):
         remote_path = str(self._resolve_path(virtual_path))
 
         def read(sftp):
-            with sftp.open(remote_path, 'rb') as f:
-                f.seek(offset)
-                return f.read(size)
+            with sftp.open(remote_path, 'rb') as handle:
+                def handle_stat():
+                    try:
+                        return handle.stat()
+                    except OSError as exc:
+                        if not _handle_stat_unsupported(exc):
+                            raise
+                        return None
+
+                return read_member_range(handle, offset, size, handle_stat)
 
         return self._with_sftp("read", virtual_path, read,
                                timeout=self.sftp_operation_timeout, retry=True, retry_closed_channel=True)

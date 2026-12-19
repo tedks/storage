@@ -35,15 +35,17 @@ from typing import Callable, Dict, Optional, Set, List, Tuple
 
 from .backends.base import (
     Backend, ChecksumUnavailable, capacity_wait_cancellation,
-    interactive_request,
+    interactive_request, member_generation, member_read_handle_stats,
 )
 from .backends.local import rename_noreplace
 from .backends.rsync import RsyncBackend
 from .backends.ssh_mux import close_shared_control_sockets
 from .backends.ssh_pool import (
-    BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error,
+    BulkCapacityCancelled, BulkCapacityTimeout, is_connection_error, member_failure_errno,
 )
 from .cache import PARTIAL_SUFFIX, RETIRED_REFRESH_PREFIX, CacheFetch, CacheManager
+from .control import canonical_mountpoint
+from .desktop_additions import DESKTOP_GENERATION_XATTR
 from .foreground_admission import AdmissionClosed, ForegroundAdmission, validate_cap
 from .locks import NamespaceLock, PathLocks, UploadLocks
 from .cache_metadata import (
@@ -115,6 +117,15 @@ class FDEntry:
 
 
 @dataclass(frozen=True)
+class ReadAuthority:
+    backend: Backend
+    path: str
+    device: int
+    observed_at: float
+    generation: tuple
+
+
+@dataclass
 class MemberCheck:
     """What is known about a cached file's members, and since when.
 
@@ -129,7 +140,11 @@ class MemberCheck:
     cache_identity: Tuple[int, int, int]
     verified_at: float
     members: Dict[str, Tuple[int, float]] = field(default_factory=dict)
+    # A listing verifies from its observation time, which predates commit.
+    # Record that publication separately so it satisfies the explicit refresh.
+    verified_refresh_at: Optional[float] = None
     mtime_ns: Dict[str, int] = field(default_factory=dict)
+    read_authority: Optional[ReadAuthority] = None
 
 
 @dataclass
@@ -158,6 +173,14 @@ class StaleDiscard:
     witness: StaleWitness
     mark_revision: int
     marks: tuple[bytes, ...]
+
+
+@dataclass
+class PendingValidation:
+    removal_only: bool
+    refresh_at: Optional[float]
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    follow_up: Optional[bool] = None  # True checks absence only, False includes content.
 
 
 class StorageFS(Operations):
@@ -309,7 +332,8 @@ class StorageFS(Operations):
                  max_download_workers: Optional[int] = None,
                  mountpoint: Optional[str] = None,
                  streaming_read_ahead_window: int = DEFAULT_STREAMING_READ_AHEAD_WINDOW,
-                 progressive_listings: bool = False):
+                 progressive_listings: bool = False,
+                 desktop_mountpoint: Optional[Path] = None):
         """
         Initialize Storage filesystem
 
@@ -416,6 +440,13 @@ class StorageFS(Operations):
         self._member_read_denial: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
             "member_read_denial", default=None,
         )
+        self._pending_validations: Dict[str, PendingValidation] = {}
+        self._deferred_validations: Dict[str, bool] = {}  # path -> removal_only
+        self._validation_commit_lock = threading.Lock()
+        self._experimental_reader_direct_io = False
+        self._validation_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="cache-validate",
+        )
         # Members whose failed revalidation has been logged; cleared by the
         # member's next successful stat, so an outage is logged once.
         # Deliberately unlocked: with fuse_threads a race costs at most a
@@ -442,10 +473,10 @@ class StorageFS(Operations):
         # queries until one of those holders answers again or the age
         # passes. Under _member_checks_lock.
         self._revalidate_unreachable: Dict[str, Tuple[float, Tuple[str, ...]]] = {}
-        # The stat that found the change, kept with the pin so the refetch
-        # takes its baseline from it instead of stat-ing the member again.
+        # The stat and observation time that found the change. Keep them
+        # with the pin so the refetch needn't stat the member again.
         # Same lifetime as the pin (dropped when open() ends).
-        self._pinned_stats: Dict[str, Tuple[Backend, os.stat_result]] = {}
+        self._pinned_stats: Dict[str, Tuple[Backend, os.stat_result, float]] = {}
 
         # Background sync manager
         self.sync_manager = SyncManager(
@@ -544,6 +575,7 @@ class StorageFS(Operations):
             checksum_lock=self._checksum_lock,
             listing_max_stale=max(0.0, float(listing_max_stale)),
             progressive_listings=progressive_listings,
+            desktop_mountpoint=desktop_mountpoint,
             # Finite even with watchers (an infinite fresh window): see
             # NamespaceService.negative_window.
             negative_window=listing_fresh_window(readdir_ttl, revalidate_after),
@@ -570,10 +602,15 @@ class StorageFS(Operations):
             on_finalized=lambda session: self._record_fetched(
                 session.canonical_path, session.final_cache_path, session.backend,
                 session.confirmed_stat if session.confirmed_stat is not None
-                else session.member_stat,
+                else session.member_stat, session.member_observed_at,
+                read_verified=session.file_size > 0 and session.confirmed_stat is not None,
             ),
             partial_suffix=self._PARTIAL_SUFFIX,
             stream_state_xattr=self._STREAM_STATE_XATTR,
+            poll_desktop_additions=(self.namespace.poll_desktop_additions
+                                    if desktop_mountpoint is not None else None),
+            refresh_desktop_directory=(self.namespace.refresh_desktop_directory
+                                       if desktop_mountpoint is not None else None),
         )
         self._streaming_reads = self._streaming_manager.streaming_reads
         self._streaming_chunk_size = self._streaming_manager.chunk_size
@@ -589,6 +626,10 @@ class StorageFS(Operations):
         Args:
             path: Mount path provided by FUSE (unused in this implementation).
         """
+        if self.namespace.desktop_additions is not None:
+            # Stamp the active generation after FUSE's mount/fork, before
+            # making it visible through the control socket.
+            self.namespace.desktop_additions.started_us = time.monotonic_ns() // 1000
         self._streaming_manager.init()
 
         if not self._sync_started:
@@ -880,10 +921,13 @@ class StorageFS(Operations):
     @contextlib.contextmanager
     def _replace_checksum_guard(self, path: str):
         # A verified replacement can have the old copy's stat. Hold off new
-        # checksum tasks and remove old digests before publishing its name.
-        with self._checksum_lock:
+        # checksum tasks, and let the publisher remove old digests only after
+        # the replacing inode and its generation pass admission.
+        def clear_checksums():
             self._forget_checksums({path}, require_persisted=True)
-            yield
+
+        with self._checksum_lock:
+            yield clear_checksums
 
     def _drop_persisted_checksums(self, paths, *, subtree: bool = False, backend_name: Optional[str] = None):
         """Delete persisted hashes; the caller holds _checksum_lock.
@@ -943,9 +987,9 @@ class StorageFS(Operations):
         """
         Callback from RemoteWatcher when inotifywait detects a change.
 
-        Invalidates the canonical path AND any backend-suffixed conflict
-        variants (e.g. /foo.remote0, /foo.remote1) so that cached
-        conflict views are also refreshed.
+        Marks the complete canonical copy for validation and invalidates
+        backend-suffixed conflict variants. The canonical bytes remain
+        available while a background absence check runs.
 
         Runs on the watcher's thread holding nothing; it waits for the
         path's lock, so an open's fetch, a rename or an upload of the path
@@ -956,7 +1000,18 @@ class StorageFS(Operations):
 
     def _on_remote_change_locked(self, virtual_path: str):
         self._invalidate_dir_cache_entry(virtual_path)
-        self._invalidate_file_cache(virtual_path)
+        resolved = self._resolve_path(virtual_path)
+        self.namespace.expire_parent_observation(resolved.parent_dir)
+        self._streaming_manager.mark_generation_stale(resolved.canonical_path)
+        if (resolved.backend_name is None and regular_file_stat(resolved.cache_path) is not None
+                and not self._is_unindexed_prefix(resolved.canonical_path, resolved.cache_path)):
+            self._forget_checksums({resolved.canonical_path})
+            self._forget_member_check(resolved.canonical_path)
+            with self._member_checks_lock:
+                self._recheck.setdefault(resolved.canonical_path, set()).update(self.backends)
+            self._schedule_cached_validation(resolved, removal_only=True)
+        else:
+            self._invalidate_file_cache(virtual_path)
         # Also invalidate backend-suffixed conflict caches.
         # When /foo exists on multiple backends with different content,
         # the FUSE layer exposes /foo.remote0, /foo.remote1 etc.
@@ -970,8 +1025,8 @@ class StorageFS(Operations):
         """A watcher's watches were (re)established: events before that
         moment were never seen, so every listing and remembered stat that
         predates it is dropped. Cached files are revalidated on open."""
-        self.logger.info("watcher watches established; dropping listing state")
-        self.namespace.invalidate_all_listings()
+        self.logger.info("watcher watches established; expiring directory observations")
+        self.namespace.expire_listing_observations()
 
     def _start_watchers(self):
         """Start push-invalidation watchers, coalescing members by watch scope."""
@@ -1610,12 +1665,12 @@ class StorageFS(Operations):
             raise OSError(errno.EHOSTUNREACH, "streaming source may be unavailable")
         return None
 
-    def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[os.stat_result]:
-        """The stat revalidation just took of backend, when this open is refetching from it."""
+    def _pinned_stat(self, canonical_path: str, backend: Backend) -> Optional[Tuple[os.stat_result, float]]:
+        """The member stat and its observation time, for a pinned refetch."""
         with self._member_checks_lock:
             held = self._pinned_stats.get(canonical_path)
         if held is not None and held[0] is backend:
-            return held[1]
+            return held[1], held[2]
         return None
 
     def _clear_recheck(self, canonical_path: str, backend_name: str):
@@ -1628,10 +1683,7 @@ class StorageFS(Operations):
                     del self._recheck[canonical_path]
 
     def _select_unpinned_backend_for_read(self, canonical_path: str) -> Optional[Backend]:
-        backend = self.replication_manager.get_backend_for_read(canonical_path)
-        if backend:
-            return backend
-
+        holders = self.state_manager.get_location_backends(canonical_path)
         available = [b for b in self.backends.values() if b.is_available()]
         if available:
             candidates = available
@@ -1640,8 +1692,8 @@ class StorageFS(Operations):
             # Member cooldown logic prevents tight reconnect loops.
             candidates = [b for b in self.backends.values() if b.supports_reconnect_probe()]
 
-        candidates.sort(key=lambda b: b.speed_priority)
-        error = None
+        candidates.sort(key=lambda b: (b.name not in holders, b.speed_priority))
+        failures = []
         denial = None
         for candidate in candidates:
             try:
@@ -1658,14 +1710,13 @@ class StorageFS(Operations):
                         if denial is None:
                             denial = exc
                         continue
-                if error is None:
-                    error = exc
+                failures.append(exc)
         if denial is not None:
             raise _MemberProbeDenied(denial.errno, denial.strerror, denial.filename) from denial
-        if error is not None:
-            if isinstance(error, OSError) and error.errno:
-                raise error
-            raise FuseOSError(_full_fill_errno(error)) from error
+        if failures:
+            error = next((exc for exc in failures if member_failure_errno(exc) != errno.EHOSTUNREACH),
+                         failures[0])
+            raise FuseOSError(member_failure_errno(error)) from error
         return None
 
     # ------------------------------------------------------------------ #
@@ -1687,6 +1738,13 @@ class StorageFS(Operations):
         if path_gone:
             tables += [self._refetch_pins, self._pinned_stats, self._recheck]
         with self._member_checks_lock:
+            for path in list(self._deferred_validations):
+                if path == virtual_path or (subtree and path.startswith(prefix)):
+                    del self._deferred_validations[path]
+            for path, pending in self._pending_validations.items():
+                if path == virtual_path or (subtree and path.startswith(prefix)):
+                    pending.cancelled.set()
+                    pending.follow_up = None
             for table in tables:
                 table.pop(virtual_path, None)
                 if subtree:
@@ -1723,6 +1781,17 @@ class StorageFS(Operations):
         old_prefix = old.rstrip("/") + "/"
         new_prefix = new.rstrip("/") + "/"
         with self._member_checks_lock:
+            def affected(path):
+                return path in (old, new) or path.startswith((old_prefix, new_prefix))
+
+            self._deferred_validations = {
+                path: removal_only for path, removal_only in self._deferred_validations.items()
+                if not affected(path)
+            }
+            for path, pending in self._pending_validations.items():
+                if affected(path):
+                    pending.cancelled.set()
+                    pending.follow_up = None
             for table in (self._member_checks, self._refetch_pins, self._pinned_stats,
                           self._recheck, self._revalidate_unreachable):
                 for key in [k for k in table if k == new or k.startswith(new_prefix)]:
@@ -1751,7 +1820,9 @@ class StorageFS(Operations):
                             exact_mtimes: Optional[Dict[str, int]] = None,
                             drop: Tuple[str, ...] = (),
                             drop_unless_checked_since: Optional[MemberCheck] = None,
-                            verified_at: Optional[float] = None):
+                            verified_at: Optional[float] = None,
+                            verified_refresh_at: Optional[float] = None,
+                            read_authority: Optional[ReadAuthority] = None):
         """Record a check, merging member baselines, in memory and on the cache file.
 
         The check is dated now, or verified_at (a time.monotonic() value).
@@ -1807,10 +1878,15 @@ class StorageFS(Operations):
                 del members[name]
                 mtimes.pop(name, None)
                 dropped.append(name)
+            if (read_authority is None and not replace and previous is not None
+                    and previous.cache_identity == identity and previous.read_authority is not None
+                    and previous.read_authority.backend.name not in dropped):
+                read_authority = previous.read_authority
             check = MemberCheck(
                 cache_identity=identity,
                 verified_at=time.monotonic() if verified_at is None else verified_at,
-                members=members, mtime_ns=mtimes)
+                members=members, mtime_ns=mtimes,
+                verified_refresh_at=verified_refresh_at, read_authority=read_authority)
             self._member_checks[canonical_path] = check
             if (members or dropped) and (previous is None or previous.cache_identity != identity
                                          or previous.members != members or previous.mtime_ns != mtimes):
@@ -1838,7 +1914,8 @@ class StorageFS(Operations):
                 {name: exact} if type(exact) is int else {})
 
     def _record_fetched(self, canonical_path: str, cache_path: Path, backend: Backend,
-                        member_stat: Optional[os.stat_result]):
+                        member_stat: Optional[os.stat_result], observed_at: float, *,
+                        read_verified: bool = False):
         """A full fetch from backend just finished; member_stat is its baseline.
 
         Normally the member's stat after the transfer that agreed with the
@@ -1855,19 +1932,28 @@ class StorageFS(Operations):
         None and no member baseline is recorded: the next check uses the
         rule for a member without one.
 
+        Date the evidence from before the member probe. A refresh can publish
+        while this copy is in progress, and completion says nothing about
+        whether the bytes reflect the newer listing.
+
         Also called off the FUSE thread, from a stream's on_finalized. It can
         then land after the FUSE thread's own refetch of the same path and
         install the older stream-start baseline over the newer one. That is
         conservative: the next check sees a difference and refetches once.
         """
         try:
-            identity = self._cache_identity(os.lstat(str(cache_path)))
+            cached = os.lstat(cache_path)
         except OSError:
             self._forget_member_check(canonical_path)
             return
+        identity = self._cache_identity(cached)
+        generation = member_generation(member_stat) if read_verified else None
+        authority = (ReadAuthority(backend, canonical_path, cached.st_dev, observed_at, generation)
+                     if generation is not None else None)
         members, mtimes = self._member_baseline(backend.name, member_stat)
         self._store_member_check(canonical_path, cache_path, identity, members,
-                                 exact_mtimes=mtimes, replace=True)
+                                 exact_mtimes=mtimes, replace=True, verified_at=observed_at,
+                                 read_authority=authority)
         self._clear_recheck(canonical_path, backend.name)
         with self._member_checks_lock:
             self._revalidate_unreachable.pop(canonical_path, None)
@@ -1904,6 +1990,7 @@ class StorageFS(Operations):
                 had_baseline = backend.name in check.members
             else:
                 had_baseline = backend.name in self._load_persisted_members(cache_path, identity)
+        checked_at = time.monotonic()
         try:
             member_stat = backend.stat(virtual_path)
         except Exception as exc:
@@ -1911,13 +1998,14 @@ class StorageFS(Operations):
             self._record_uploaded_checksum(virtual_path, backend.name, None, None)
             if had_baseline:
                 self._store_member_check(virtual_path, cache_path, identity, {},
-                                         drop=(backend.name,), drop_unless_checked_since=check)
+                                         drop=(backend.name,), drop_unless_checked_since=check,
+                                         verified_at=checked_at)
             return
         self._record_uploaded_checksum(virtual_path, backend.name, checksum, member_stat)
         members, mtimes = self._member_baseline(backend.name, member_stat)
         self._store_member_check(virtual_path, cache_path, identity, members, exact_mtimes=mtimes,
                                  drop=() if members else (backend.name,),
-                                 drop_unless_checked_since=check)
+                                 drop_unless_checked_since=check, verified_at=checked_at)
 
     def _record_uploaded_checksum(self, virtual_path: str, backend_name: str,
                                   checksum: Optional[str], member_stat):
@@ -2008,7 +2096,7 @@ class StorageFS(Operations):
 
     def _listing_confirms_baseline(self, resolved: ResolvedPath, backend: Backend,
                                    members: Dict[str, Tuple[int, float]],
-                                   exact_mtime: Optional[int]) -> Optional[float]:
+                                   exact_mtime: Optional[int], refresh=None) -> Optional[float]:
         """The start time of a recent listing of the parent that shows backend's copy at its baseline.
 
         Saves a stat per file when a tree is walked: the listing (a member
@@ -2040,6 +2128,9 @@ class StorageFS(Operations):
         if listed is None:
             return None
         listed_at, attrs = listed
+        # Each member read in the explicit scan starts within its publication window.
+        if refresh is not None and listed_at < refresh.listed_at:
+            return None
         if (attrs.get("st_size"), attrs.get("st_mtime")) != baseline:
             return None
         if exact_mtime is not None and attrs.get("st_mtime_ns") != exact_mtime:
@@ -2050,16 +2141,426 @@ class StorageFS(Operations):
             return None
         return listed_at
 
+    def _member_check_is_fresh(self, check: Optional[MemberCheck], refresh) -> bool:
+        return (check is not None and time.monotonic() - check.verified_at < self._revalidate_after
+                and (refresh is None or check.verified_at >= refresh.published_at
+                     or check.verified_refresh_at == refresh.published_at))
+
+    def _bound_read_authority(self, resolved: ResolvedPath, check: Optional[MemberCheck],
+                              cached) -> Optional[ReadAuthority]:
+        authority = check.read_authority if check is not None else None
+        if (authority is not None and authority.path == resolved.canonical_path
+                and self.backends.get(authority.backend.name) is authority.backend
+                and cached is not None and cached.st_dev == authority.device
+                and self._cache_identity(cached) == check.cache_identity):
+            return authority
+        return None
+
+    def _current_read_authority(self, resolved: ResolvedPath) -> bool:
+        with self._member_checks_lock:
+            check = self._member_checks.get(resolved.canonical_path)
+        if check is None or check.read_authority is None:
+            return False
+        authority = self._bound_read_authority(resolved, check, regular_file_stat(resolved.cache_path))
+        return (authority is not None
+                and time.monotonic() - authority.observed_at < self._revalidate_after
+                and self._last_good_mark(resolved.cache_path) is None)
+
+    def _check_listed_read_denial(self, resolved: ResolvedPath, witnesses: contextlib.ExitStack):
+        if os.geteuid() == 0:
+            return
+        with self._member_checks_lock:
+            check = self._member_checks.get(resolved.canonical_path)
+        cached = regular_file_stat(resolved.cache_path)
+        if cached is None:
+            return
+        authority = self._bound_read_authority(resolved, check, cached)
+        if authority is not None:
+            member, observed_after = authority.backend.name, authority.observed_at
+        else:
+            # An authenticated grant is in-memory only. A fresh denial can
+            # still apply to a verified clean copy after a restart.
+            row = self.state_manager.get_file_metadata(resolved.canonical_path)
+            if (row is None or row.sync_status != SyncStatus.CLEAN
+                    or (row.size, row.last_modified) != (cached.st_size, cached.st_mtime)):
+                return
+            members = self._load_persisted_members(resolved.cache_path, self._cache_identity(cached))
+            if len(members) != 1:
+                members = self.state_manager.get_location_backends(resolved.canonical_path)
+            if len(members) != 1:
+                return
+            member = next(iter(members))
+            if member not in self.backends:
+                return
+            observed_after = time.monotonic() - self._revalidate_after
+        listed = self.namespace.listed_member_attrs(resolved, member, observed_after)
+        mode = listed[1].get("st_mode") if listed is not None else None
+        if type(mode) is not int or mode & stat.S_IRUSR:
+            return
+        try:
+            witness = witnesses.enter_context(self._reserve_stale_witness(resolved.cache_path, cached))
+            self._mark_last_good_stale(resolved.cache_path, witness, read_denied=True)
+        except OSError as exc:
+            self.logger.warning("could not retain listed read denial for %s: %s", resolved.cache_path, exc)
+        raise FuseOSError(errno.EACCES)
+
+    def _confirm_read_authority(self, resolved, backend, previous, witness, *, verified_stat=None):
+        checked_at = time.monotonic()
+        # If we are about to reuse the cached source's bytes, only that
+        # root can reauthorize them. A verified fill may choose another root.
+        if previous is not None and previous.backend.is_available():
+            backend = previous.backend
+        failure = None
+        with member_read_handle_stats() as samples:
+            try:
+                backend.read_file(resolved.canonical_path, 0, 1)
+            except Exception as exc:
+                failure = exc
+        modes = (getattr(sample, "st_mode", None) for sample in samples)
+        denied_mode = (
+            os.geteuid() != 0 and any(type(mode) is int and not mode & stat.S_IRUSR for mode in modes)
+        )
+        if denied_mode or isinstance(failure, PermissionError):
+            if previous is None or backend is previous.backend:
+                self._invalidate_read_denied(resolved, witness)
+            if isinstance(failure, PermissionError):
+                raise failure
+            raise FuseOSError(errno.EACCES)
+        if isinstance(failure, (BulkCapacityCancelled, BulkCapacityTimeout)):
+            raise failure
+        if failure is not None:
+            self._note_revalidation_outage(backend.name, f"read authority probe failed: {failure!r}")
+            return None
+        if previous is not None:
+            # A live handle can authorize the preserved bytes of its own
+            # inode after a failed refresh. Only exact source and version
+            # agreement extends the grant used by future asynchronous opens.
+            expected = previous.generation
+            source_inode_fields = tuple((field, value) for field, value in expected
+                                        if field in ("st_dev", "st_ino"))
+            different_inode = any(
+                getattr(sample, field, value) != value
+                for sample in samples for field, value in source_inode_fields
+            )
+            if backend is not previous.backend or different_inode:
+                path = resolved.canonical_path
+                with self._member_checks_lock:
+                    self._recheck.setdefault(path, set()).add(backend.name)
+                    check = self._member_checks.get(path)
+                    if check is not None:
+                        self._member_checks[path] = dataclasses.replace(check, verified_at=0)
+                raise FuseOSError(errno.EAGAIN)
+        else:
+            # After a restart, the synchronous unchanged comparison with
+            # the same member baseline can date new authority. A listing
+            # or metadata stat alone cannot establish it.
+            expected = member_generation(verified_stat)
+        if (expected is not None and len(samples) == 2
+                and all(getattr(sample, field, None) == value
+                        for sample in samples for field, value in expected)):
+            local = regular_file_stat(resolved.cache_path)
+            if local is not None and (local.st_dev, local.st_ino) == witness.key:
+                return ReadAuthority(backend, resolved.canonical_path, local.st_dev, checked_at, expected)
+        return None
+
+    def _schedule_cached_validation(self, resolved: ResolvedPath, *, removal_only=False, resume=False):
+        path = resolved.canonical_path
+        refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+        refresh_at = refresh.published_at if refresh is not None else None
+        with self._member_checks_lock:
+            pending = self._pending_validations.get(path)
+            if pending is not None:
+                if (pending.cancelled.is_set()
+                        or (pending.removal_only and not removal_only)
+                        or (refresh_at is not None and pending.refresh_at != refresh_at)):
+                    pending.follow_up = removal_only and pending.follow_up is not False
+                return
+            if path in self._deferred_validations and not resume:
+                self._deferred_validations[path] &= removal_only
+                return
+            check = self._member_checks.get(path)
+            if self._member_check_is_fresh(check, refresh):
+                if resume:
+                    self._deferred_validations.pop(path, None)
+                return
+            if len(self._pending_validations) >= 64 or (path in self._deferred_validations) != resume:
+                return
+            removal_only = self._deferred_validations.pop(path, removal_only)
+            pending = PendingValidation(removal_only, refresh_at)
+            self._pending_validations[path] = pending
+
+        def finished(future=None):
+            with self._member_checks_lock:
+                del self._pending_validations[path]
+                follow_up = pending.follow_up
+                if follow_up is not None and path in self._deferred_validations:
+                    # A demand open can join a pending absence check before
+                    # that check discovers it has to wait for old readers.
+                    self._deferred_validations[path] &= follow_up
+                    follow_up = None
+            if future is not None and not future.cancelled() and not self._destroying.is_set():
+                self._resume_cached_validation(path)
+                if follow_up is not None:
+                    self._schedule_cached_validation(resolved, removal_only=follow_up)
+
+        try:
+            future = self._validation_executor.submit(
+                self._validate_complete_copy, resolved, pending.cancelled, removal_only, refresh,
+            )
+        except RuntimeError:  # shutdown raced the request
+            finished()
+        else:
+            future.add_done_callback(finished)
+
+    def _resume_cached_validation(self, path):
+        """After release or a worker finishing, give a reader-free path a slot."""
+        if self._destroying.is_set():
+            return
+        with self._fd_lock, self._member_checks_lock:
+            if not self._deferred_validations or len(self._pending_validations) >= 64:
+                return
+            readers = {entry.canonical_path for entry in self._fd_map.values()}
+            eligible = self._deferred_validations.keys() - readers - self._pending_validations.keys()
+            if path not in eligible:
+                path = next(iter(eligible), None)
+        if path is not None:
+            self._schedule_cached_validation(self._resolve_path(path), resume=True)
+
+    def _defer_for_buffered_reader_locked(self, path, *, removal_only=False, read_only=False):
+        if self._experimental_reader_direct_io:
+            return False
+        if not any(entry.canonical_path == path and
+                   (not read_only or self._is_read_only_open(entry.flags))
+                   for entry in self._fd_map.values()):
+            return False
+        with self._member_checks_lock:
+            # There can only be one deferred name per open path here.
+            self._deferred_validations[path] = removal_only and self._deferred_validations.get(path, True)
+        return True
+
+    def _validate_complete_copy(self, resolved: ResolvedPath, cancelled: threading.Event,
+                                removal_only: bool, refresh):
+        """Validate off the path lock, then publish against the same local generation."""
+        path, cache_path = resolved.canonical_path, resolved.cache_path
+        self.cache_manager.take_fill_errno()
+        try:
+            with contextlib.ExitStack() as witnesses:
+                with self._path_locked(path):
+                    old = regular_file_stat(cache_path)
+                    row = self.state_manager.get_file_metadata(path)
+                    if cancelled.is_set() or self._destroying.is_set() or old is None or row is None:
+                        return
+                    if (row.sync_status != SyncStatus.CLEAN or row.link_target is not None
+                            or old.st_nlink != 1 or (row.size, row.last_modified) != (old.st_size, old.st_mtime)
+                            or self.cache_manager.member_repairs.covers(path)):
+                        return
+                    identity = self._cache_identity(old)
+                    exact_mtimes = {}
+                    members = self._load_persisted_members(cache_path, identity, exact_mtimes=exact_mtimes)
+                    witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, old))
+
+                backend, unavailable = self._member_for_revalidation(path)
+                if backend is None:
+                    for name in unavailable:
+                        self._note_revalidation_outage(name, "unavailable")
+                    return
+                with self._member_checks_lock:
+                    check = self._member_checks.get(path)
+                    if check is not None and check.cache_identity == identity:
+                        members = dict(check.members)
+                        exact_mtimes = dict(check.mtime_ns)
+                    forced = backend.name in self._recheck.get(path, ())
+                listed_at = self._listing_confirms_baseline(resolved, backend, members,
+                                                           exact_mtimes.get(backend.name), refresh)
+                if listed_at is not None:
+                    self._finish_cached_validation(
+                        resolved, old, row, cancelled, listed_at,
+                        verified_refresh_at=refresh.published_at if refresh is not None else None,
+                    )
+                    return
+
+                checked_at = time.monotonic()
+                try:
+                    observed = backend.stat(path)
+                except FileNotFoundError:
+                    if forced and self._absent_on_every_member(path):
+                        self._finish_cached_validation(resolved, old, row, cancelled, checked_at,
+                                                       remove=True, removal_only=removal_only)
+                    return
+                except PermissionError:
+                    self._apply_validation_denial(resolved, backend, witness, cancelled, read_denied=True)
+                    return
+                mode = getattr(observed, "st_mode", None)
+                if os.geteuid() != 0 and type(mode) is int:
+                    read_denied, write_denied = not mode & stat.S_IRUSR, not mode & stat.S_IWUSR
+                    if read_denied or write_denied:
+                        self._apply_validation_denial(
+                            resolved, backend, witness, cancelled,
+                            read_denied=read_denied, write_denied=write_denied,
+                        )
+                    if read_denied:
+                        return
+                if removal_only or type(mode) is not int or not stat.S_ISREG(mode):
+                    return
+                if member_generation(observed) is None:
+                    return
+                self._revalidate_outages.discard(backend.name)
+                updates, mtimes = self._member_baseline(backend.name, observed)
+                stamp = updates.get(backend.name)
+                if stamp is None:
+                    return
+                baseline = members.get(backend.name)
+                if backend.name in mtimes and backend.name in exact_mtimes and baseline is not None:
+                    changed = (stamp[0], mtimes[backend.name]) != (baseline[0], exact_mtimes[backend.name])
+                else:
+                    changed = stamp != baseline if baseline is not None else (
+                        observed.st_size != old.st_size or observed.st_mtime > old.st_mtime)
+                if not forced and not changed:
+                    self._finish_cached_validation(resolved, old, row, cancelled, checked_at,
+                                                   baselines=updates, exact_mtimes=mtimes)
+                    return
+
+                if cancelled.is_set() or self._destroying.is_set() or not backend.is_available():
+                    return
+                with self._fd_lock:
+                    if self._defer_for_buffered_reader_locked(path):
+                        return
+                try:
+                    with self.cache_manager.stage_cache_copy(
+                        backend, path, cache_path, observed,
+                        expected_size=observed.st_size, replace_identity=identity, evict=False,
+                    ) as staged:
+                        if staged is not None:
+                            self._finish_cached_validation(resolved, old, row, cancelled, checked_at,
+                                                           staged=staged, backend=backend)
+                except Exception:
+                    if self.cache_manager.fill_read_denied():
+                        self._apply_validation_denial(resolved, backend, witness, cancelled, read_denied=True)
+                    raise
+        except Exception as exc:
+            self.logger.debug("Cached file validation did not publish for %s: %r", path, exc)
+        finally:
+            self.cache_manager.take_fill_errno()
+
+    def _apply_validation_denial(self, resolved: ResolvedPath, backend: Backend,
+                                 witness: StaleWitness, cancelled: threading.Event, *,
+                                 read_denied: bool = False, write_denied: bool = False) -> None:
+        path, cache_path = resolved.canonical_path, resolved.cache_path
+        # Admission may hold the path lock while a denial arrives. Record
+        # the observed denial first on its live inode witness. Descriptor
+        # admission checks the same witness under this lock.
+        with self._member_checks_lock:
+            if (cancelled.is_set() or self._destroying.is_set()
+                    or self.backends.get(backend.name) is not backend
+                    or self._stale_witnesses.get(witness.key) is not witness
+                    or self._stale_inode_key(cache_path) != witness.key):
+                return
+            if read_denied:
+                witness.mark_revision += 1
+                witness.discarded_marks = ()
+                witness.mark = STALE_READ_DENIED
+            if write_denied:
+                witness.write_denied = True
+            revision = witness.mark_revision
+
+        with self._path_locked(path), self._validation_commit_lock, self._member_checks_lock:
+            if (self._destroying.is_set()
+                    or self._stale_witnesses.get(witness.key) is not witness
+                    or self._stale_inode_key(cache_path) != witness.key):
+                return
+            if read_denied and witness.mark_revision == revision and witness.mark == STALE_READ_DENIED:
+                with self._verified_cache_metadata(cache_path, witness.key) as (fd, _):
+                    self._persist_stale_witness(fd, cache_path, witness)
+            if write_denied and witness.write_denied:
+                self._persist_member_write_denial(cache_path, witness)
+
+    def _validation_commit_row(self, resolved, old, row, checked_at, verified_refresh_at):
+        path, cache_path = resolved.canonical_path, resolved.cache_path
+        refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+        if (refresh is not None and checked_at < refresh.published_at
+                and verified_refresh_at != refresh.published_at):
+            return None
+        current = regular_file_stat(cache_path)
+        metadata = self.state_manager.get_file_metadata(path)
+        repairs = self.cache_manager.member_repairs
+        if (current is None or metadata is None or current.st_dev != old.st_dev
+                or self._cache_identity(current) != self._cache_identity(old)
+                or current.st_ctime_ns != old.st_ctime_ns
+                or metadata.dirty_generation != row.dirty_generation
+                or metadata.sync_status != SyncStatus.CLEAN
+                or repairs.covers(path) or repairs.kept_inode(cache_path) is not None
+                or any(entry.canonical_path == path and not self._is_read_only_open(entry.flags)
+                       for entry in self._fd_map.values())):
+            return None
+        return metadata
+
+    def _finish_cached_validation(self, resolved, old, row, cancelled, checked_at, *,
+                                  baselines=None, exact_mtimes=None, staged=None, backend=None,
+                                  remove=False, removal_only=False, verified_refresh_at=None):
+        path, cache_path = resolved.canonical_path, resolved.cache_path
+        with self._path_locked(path), self._validation_commit_lock:
+            if cancelled.is_set() or self._destroying.is_set():
+                return
+            if staged is not None:
+                self._publish_cached_validation(resolved, old, row, checked_at, staged, backend)
+                return
+            with self.cache_manager.cache_size_change(), self.state_manager.metadata_lock, self._fd_lock:
+                if self._validation_commit_row(resolved, old, row, checked_at, verified_refresh_at) is None:
+                    return
+                if not remove:
+                    self._store_member_check(path, cache_path, self._cache_identity(old),
+                                             baselines or {}, exact_mtimes=exact_mtimes,
+                                             verified_at=checked_at, verified_refresh_at=verified_refresh_at)
+                    return
+                if self._defer_for_buffered_reader_locked(path, removal_only=removal_only):
+                    return
+                cache_path.unlink()
+                self.state_manager.delete_file(path)
+                self._forget_member_check(path, path_gone=True)
+            self.namespace.record_local_child(self._resolve_path(path))
+
+    def _publish_cached_validation(self, resolved, old, row, checked_at, staged, backend):
+        path, cache_path = resolved.canonical_path, resolved.cache_path
+
+        def before_replace(held):
+            if (self._validation_commit_row(resolved, old, row, checked_at, None) is None
+                    or self._last_good_mark(cache_path) == STALE_READ_DENIED):
+                return False
+            if held and self._defer_for_buffered_reader_locked(path):
+                return False
+            derived = {self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, STALE_LAST_GOOD_XATTR,
+                       self.CACHE_METADATA_XATTR, PREFIX_XATTR, self.CHECKSUM_XATTR}
+            for name in os.listxattr(cache_path, follow_symlinks=False):
+                if name.startswith("user.") and name not in derived:
+                    value = os.getxattr(cache_path, name, follow_symlinks=False)
+                    os.setxattr(staged.path, name, value, follow_symlinks=False)
+            return True
+
+        if not self.cache_manager.publish_staged_cache_copy(staged, before_replace=before_replace):
+            return
+        with self.state_manager.metadata_lock:
+            current = regular_file_stat(cache_path)
+            metadata = self.state_manager.get_file_metadata(path)
+            if (current is None or metadata is None
+                    or (current.st_dev, current.st_ino) != (staged.stat.st_dev, staged.stat.st_ino)):
+                return
+            metadata.size = current.st_size
+            metadata.last_modified = current.st_mtime
+            metadata.checksum = None
+            self.state_manager.set_file_metadata(metadata)
+            self._record_fetched(path, cache_path, backend, staged.member_stat, checked_at,
+                                 read_verified=True)
+
     def _revalidate_cached_file(self, resolved: ResolvedPath, witnesses: contextlib.ExitStack,
-                                keep_named: bool = False) -> Optional[OSError]:
+                                keep_named: bool = False, *, reads_bytes: bool = True,
+                                read_only: bool = False) -> Optional[OSError]:
         """Refetch a CLEAN cached file whose member copy changed.
 
-        Called by open() for a canonical path. Within revalidate_after of the
-        last check this is a dict lookup. Past it, and only for a CLEAN row,
-        it costs one stat of one member (with the FUSE loop single-threaded
-        this blocks every other operation; with fuse_threads, only this
-        path's): the fastest available holder in the index,
-        never a listing or an exists() probe. The member's copy changed when:
+        A write-capable open checks fresh content synchronously. A reader
+        with no current grant also resolves permission before returning a
+        descriptor. Fresh content needs only the read permission probe when
+        its grant has expired. Older content is checked against the fastest
+        available holder in the index. The member's copy changed when:
 
         - with a baseline for that member (its stat when the cache file was
           last known to match it: at a full or streamed fetch, after a sync, or at the last
@@ -2087,12 +2588,17 @@ class StorageFS(Operations):
         never adopted as a baseline unseen. An unavailable member,
         an inconclusive stat or a member that no longer has the file keeps
         the cached copy. A read denial is applied before attempting a fill.
+
+        A buffered reader can defer publication until its last release.
         """
         canonical_path = resolved.canonical_path
         cache_path = resolved.cache_path
         with self._member_checks_lock:
             check = self._member_checks.get(canonical_path)
-        if check is not None and time.monotonic() - check.verified_at < self._revalidate_after:
+        refresh = self.namespace.last_explicit_refresh(resolved.parent_dir)
+        authority_current = self._current_read_authority(resolved) if reads_bytes else False
+        content_current = self._member_check_is_fresh(check, refresh)
+        if content_current and (not reads_bytes or authority_current):
             return
         if self._holders_still_unreachable(canonical_path):
             return
@@ -2112,6 +2618,7 @@ class StorageFS(Operations):
             members = self._load_persisted_members(cache_path, identity, exact_mtimes=exact_mtimes)
 
         backend, unavailable = self._member_for_revalidation(canonical_path)
+        previous = self._bound_read_authority(resolved, check, cache_stat) if reads_bytes else None
         if backend is None:
             # Not recorded as checked: the first open after a holder
             # answers again must revalidate. Until then (or until the age
@@ -2127,9 +2634,37 @@ class StorageFS(Operations):
         exact_mtime = exact_mtimes.get(backend.name)
         stale_mark = self._last_good_mark(cache_path)
         marked_stale = stale_mark is not None
-        listed_at = (None if marked_stale else
-                     self._listing_confirms_baseline(resolved, backend, members, exact_mtime))
+        if content_current and marked_stale:
+            return
+        listed_at = (None if marked_stale or content_current else
+                     self._listing_confirms_baseline(resolved, backend, members, exact_mtime, refresh))
+        witness = None
+        if listed_at is None or (reads_bytes and not authority_current):
+            # Reserve before the probe can learn a denial. Keep the reservation
+            # through any in-place fill, whose confirmation can also deny access.
+            try:
+                witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, cache_stat))
+            except FuseOSError as exc:
+                if (stale_mark == STALE_READ_DENIED
+                        and exc.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE)
+                        and self._last_good_mark(cache_path) == STALE_READ_DENIED):
+                    # No safe new probe, but the existing denial still decides
+                    # admission. No member or descriptor is needed to enforce it.
+                    return
+                raise
+        if content_current:
+            authority = self._confirm_read_authority(resolved, backend, previous, witness)
+            if authority is not None:
+                with self._member_checks_lock:
+                    current = self._member_checks.get(canonical_path)
+                    if current is not None and current.cache_identity == identity:
+                        self._member_checks[canonical_path] = dataclasses.replace(
+                            current, read_authority=authority,
+                        )
+            return
         if listed_at is not None:
+            authority = (self._confirm_read_authority(resolved, backend, previous, witness)
+                         if reads_bytes and not authority_current else None)
             # Dated from the member read behind the listing, not from now:
             # a stat at that moment would have expired at listed_at + age,
             # so this check must too. The baseline tuple is carried over
@@ -2137,24 +2672,23 @@ class StorageFS(Operations):
             # concurrent post-sync drop of it then goes through, which at
             # worst costs one refetch.
             self._store_member_check(canonical_path, cache_path, identity, {},
-                                     verified_at=listed_at)
+                                     verified_at=listed_at, read_authority=authority,
+                                     verified_refresh_at=refresh.published_at if refresh is not None else None)
             return
 
-        # Reserve before the probe can learn a denial. Keep the reservation
-        # through any in-place fill, whose confirmation can also deny access.
-        try:
-            witness = witnesses.enter_context(self._reserve_stale_witness(cache_path, cache_stat))
-        except FuseOSError as exc:
-            if (stale_mark == STALE_READ_DENIED
-                    and exc.errno in (errno.EAGAIN, errno.EMFILE, errno.ENFILE)
-                    and self._last_good_mark(cache_path) == STALE_READ_DENIED):
-                # No safe new probe, but the existing denial still decides
-                # admission. No member or descriptor is needed to enforce it.
-                return
-            raise
+        checked_at = time.monotonic()
         try:
             member_stat = backend.stat(canonical_path)
         except FileNotFoundError:
+            if read_only:
+                with self._member_checks_lock:
+                    pending = self._pending_validations.get(canonical_path)
+                    if pending is not None and pending.removal_only:
+                        pending.follow_up = False
+                        return
+                    if canonical_path in self._deferred_validations:
+                        self._deferred_validations[canonical_path] = False
+                        return
             # The member may have lost the file or its disk; the cached copy
             # may be the only one left, so it stays.
             self.logger.info("revalidate: %s no longer has %s; keeping the cached copy",
@@ -2162,7 +2696,7 @@ class StorageFS(Operations):
             # No newer version can replace it: a stale mark would only wedge
             # writers on the one copy left.
             self._clear_stale_last_good(cache_path, witness.key)
-            self._store_member_check(canonical_path, cache_path, identity, {})
+            self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
             return
         except PermissionError:
             self._invalidate_read_denied(resolved, witness)
@@ -2171,7 +2705,7 @@ class StorageFS(Operations):
             # Counts as a check, so a member that fails without being marked
             # unavailable is not stat'd at every open.
             self._note_revalidation_outage(backend.name, f"stat failed: {exc!r}")
-            self._store_member_check(canonical_path, cache_path, identity, {})
+            self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
             return
         if backend.name in self._revalidate_outages:
             self._revalidate_outages.discard(backend.name)
@@ -2182,19 +2716,18 @@ class StorageFS(Operations):
         observed = updates.get(backend.name)
         observed_exact = observed_mtimes.get(backend.name)
         with self._member_checks_lock:
-            # The last refetch for a change here came from another member.
             must_refetch = (stale_mark == STALE_READ_DENIED
                             or backend.name in self._recheck.get(canonical_path, ()))
         mode = getattr(member_stat, "st_mode", None)
         if os.geteuid() != 0 and type(mode) is int:
+            if not mode & stat.S_IWUSR:
+                with self._member_checks_lock:
+                    self._persist_member_write_denial(cache_path, witness)
             if not mode & stat.S_IRUSR:
                 # The denial is already known. No capacity check or failed
                 # refresh may make the old copy readable again.
                 self._invalidate_read_denied(resolved, witness)
                 raise FuseOSError(errno.EACCES)
-            if not mode & stat.S_IWUSR:
-                with self._member_checks_lock:
-                    self._persist_member_write_denial(cache_path, witness)
         baseline = members.get(backend.name)
         if observed is None and not must_refetch:
             # No mtime: only a known size that differs from the cached copy's
@@ -2207,7 +2740,10 @@ class StorageFS(Operations):
                     # A size is sufficient for a member that has never
                     # supplied a version. It cannot confirm a known token.
                     self._clear_stale_last_good(cache_path, witness.key)
-                self._store_member_check(canonical_path, cache_path, identity, {})
+                authority = (self._confirm_read_authority(resolved, backend, previous, witness)
+                             if reads_bytes and not authority_current else None)
+                self._store_member_check(canonical_path, cache_path, identity, {},
+                                         verified_at=checked_at, read_authority=authority)
                 return
             must_refetch = True
         if baseline is not None:
@@ -2227,6 +2763,9 @@ class StorageFS(Operations):
             changed = (must_refetch or size != cache_stat.st_size
                        or observed[1] > cache_stat.st_mtime)
         if not changed:
+            authority = (self._confirm_read_authority(
+                resolved, backend, previous, witness, verified_stat=member_stat if matches else None,
+            ) if reads_bytes and not authority_current else None)
             if matches:
                 self._clear_stale_last_good(cache_path, witness.key)
             # Do not let a partial check replace stronger evidence or an
@@ -2235,7 +2774,21 @@ class StorageFS(Operations):
                     or (exact_mtime is not None and observed_exact is None)):
                 updates, observed_mtimes = {}, {}
             self._store_member_check(canonical_path, cache_path, identity, updates,
-                                     exact_mtimes=observed_mtimes)
+                                     exact_mtimes=observed_mtimes, verified_at=checked_at,
+                                     read_authority=authority)
+            return
+
+        with self._fd_lock:
+            deferred = self._defer_for_buffered_reader_locked(canonical_path, read_only=True)
+        if deferred:
+            # Leave the buffered generation in place. A writer cannot edit
+            # those stale bytes. A reader still needs current permission.
+            if not read_only:
+                raise FuseOSError(errno.EAGAIN)
+            if reads_bytes and not authority_current:
+                authority = self._confirm_read_authority(resolved, backend, previous, witness)
+                self._store_member_check(canonical_path, cache_path, identity, {},
+                                         verified_at=0, read_authority=authority)
             return
 
         self.logger.info("revalidate: %s changed on %s; refetching", canonical_path, backend.label)
@@ -2243,7 +2796,7 @@ class StorageFS(Operations):
             # A recheck mark stays until this member supplies the bytes
             # (_clear_recheck): the invalidation below may be refused.
             self._refetch_pins[canonical_path] = backend
-            self._pinned_stats[canonical_path] = (backend, member_stat)
+            self._pinned_stats[canonical_path] = (backend, member_stat, checked_at)
         if keep_named and self._may_refresh_in_place(resolved, cache_stat):
             # Hold the eviction pin from the stale mark through registration
             # of the replacement or fallback descriptor, even if filling fails.
@@ -2280,7 +2833,7 @@ class StorageFS(Operations):
                 self._refetch_pins.pop(canonical_path, None)
                 self._pinned_stats.pop(canonical_path, None)
             if kept_identity == identity:
-                self._store_member_check(canonical_path, cache_path, identity, {})
+                self._store_member_check(canonical_path, cache_path, identity, {}, verified_at=checked_at)
         else:
             with self._member_checks_lock:
                 self._member_checks.pop(canonical_path, None)
@@ -2504,80 +3057,85 @@ class StorageFS(Operations):
     def _reserve_stale_discard(self, cache_path: Path, fd: int, local: os.stat_result, *,
                                reads_bytes: bool = False):
         # The ordinary descriptor pins identity before any marker lookup.
-        # The pending cleanup needs its own bounded witness only if marked.
+        # Caller holds the member-check lock; the pending cleanup needs
+        # its own bounded witness only if marked.
         key = local.st_dev, local.st_ino
         discard = None
-        with self._member_checks_lock:
+        witness = self._stale_witnesses.get(key)
+        durable = self._read_stale_mark(fd)
+        if witness is not None and witness.discarded_marks:
+            durable = self._retry_discarded_marks(fd, witness)
             witness = self._stale_witnesses.get(key)
-            durable = self._read_stale_mark(fd)
-            if witness is not None and witness.discarded_marks:
-                durable = self._retry_discarded_marks(fd, witness)
-                witness = self._stale_witnesses.get(key)
-            remembered = witness.mark if witness is not None else None
-            if (witness is not None and witness.write_denied
-                    or reads_bytes and STALE_READ_DENIED in (durable, remembered)):
+        remembered = witness.mark if witness is not None else None
+        if (witness is not None and witness.write_denied
+                or reads_bytes and STALE_READ_DENIED in (durable, remembered)):
+            raise FuseOSError(errno.EACCES)
+        if os.geteuid() != 0 and local.st_uid == os.geteuid():
+            if (imported_mode_denies(fd, local, stat.S_IWUSR)
+                    or reads_bytes and imported_mode_denies(fd, local, stat.S_IRUSR)):
                 raise FuseOSError(errno.EACCES)
-            if os.geteuid() != 0 and local.st_uid == os.geteuid():
-                if (imported_mode_denies(fd, local, stat.S_IWUSR)
-                        or reads_bytes and imported_mode_denies(fd, local, stat.S_IRUSR)):
-                    raise FuseOSError(errno.EACCES)
-            if self._stale_inode_key(cache_path) != key:
-                raise FuseOSError(errno.EAGAIN)
-            marks = tuple(mark for mark in (durable, remembered) if mark is not None)
-            if marks:
-                witness = self._acquire_stale_witness(cache_path, local)
-                discard = StaleDiscard(witness, witness.mark_revision, marks)
+        if self._stale_inode_key(cache_path) != key:
+            raise FuseOSError(errno.EAGAIN)
+        marks = tuple(mark for mark in (durable, remembered) if mark is not None)
+        if marks:
+            witness = self._acquire_stale_witness(cache_path, local)
+            discard = StaleDiscard(witness, witness.mark_revision, marks)
         try:
             yield discard
         finally:
             if discard is not None:
-                self._finish_stale_check(discard.witness)
+                discard.witness.checks -= 1
+                self._release_stale_witness(discard.witness)
 
-    def _check_cache_descriptor_access(self, cache_path: Path, fd: int,
-                                       local: os.stat_result, flags: int) -> None:
-        """Apply the admission rules to the acquired inode."""
-        reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
-        writes = flags & os.O_ACCMODE != os.O_RDONLY
-        with self._member_checks_lock:
-            witness = self._stale_witnesses.get((local.st_dev, local.st_ino))
-            mark = self._bound_stale_mark(cache_path, fd, witness)
-            if reads_bytes and mark == STALE_READ_DENIED:
+    @staticmethod
+    def _cache_descriptor_flags(flags: int) -> int:
+        if not flags & os.O_TRUNC:
+            return flags
+        # Linux permits O_RDONLY | O_TRUNC on a writable file. Its
+        # descriptor needs write access internally for ftruncate.
+        if flags & os.O_ACCMODE == os.O_RDONLY:
+            flags |= os.O_RDWR
+        return flags & ~os.O_TRUNC
+
+    def _check_cached_descriptor(self, cache_path: Path, fd: int, *, reads_bytes: bool,
+                                 writes_bytes: bool) -> None:
+        # Called with the member-check lock held through admission or mutation.
+        local = os.fstat(fd)
+        witness = self._stale_witnesses.get((local.st_dev, local.st_ino))
+        mark = self._bound_stale_mark(cache_path, fd, witness)
+        if reads_bytes and mark == STALE_READ_DENIED:
+            raise FuseOSError(errno.EACCES)
+        if writes_bytes and witness is not None and witness.write_denied:
+            try:
+                self._persist_bound_write_denial(fd, local, witness)
+            except OSError:
+                pass  # The inode's witness retains the write denial.
+            raise FuseOSError(errno.EACCES)
+        if os.geteuid() != 0 and local.st_uid == os.geteuid():
+            if (writes_bytes and imported_mode_denies(fd, local, stat.S_IWUSR)
+                    or reads_bytes and imported_mode_denies(fd, local, stat.S_IRUSR)):
                 raise FuseOSError(errno.EACCES)
-            if writes and mark is not None:
-                raise FuseOSError(errno.EAGAIN)
-            if os.geteuid() != 0 and local.st_uid == os.geteuid():
-                if writes and witness is not None and witness.write_denied:
-                    try:
-                        self._persist_bound_write_denial(fd, local, witness)
-                    except OSError:
-                        pass  # the pinned witness retains the denial
-                    raise FuseOSError(errno.EACCES)
-                if (writes and imported_mode_denies(fd, local, stat.S_IWUSR)
-                        or reads_bytes and imported_mode_denies(fd, local, stat.S_IRUSR)):
-                    raise FuseOSError(errno.EACCES)
+        if writes_bytes and mark is not None:
+            raise FuseOSError(errno.EAGAIN)
+
+    def _truncate_cache_descriptor(self, cache_path: Path, fd: int, *, reads_bytes: bool) -> None:
+        # The caller holds the member-check lock through mutation and, for
+        # open, fd registration. Subsequent denial only governs later opens.
+        with self._reserve_stale_discard(
+                cache_path, fd, os.fstat(fd), reads_bytes=reads_bytes) as discard:
+            os.ftruncate(fd, 0)
+            self._complete_stale_discard(fd, discard)
 
     def _open_cache_descriptor(self, cache_path: Path, flags: int, mode: int = 0o777) -> int:
-        if not flags & os.O_TRUNC:
-            fd = os.open(str(cache_path), flags, mode)
-            try:
-                self._check_cache_descriptor_access(cache_path, fd, os.fstat(fd), flags)
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
-        # Bind the discard to the ordinary descriptor before truncation.
-        # Linux also permits O_RDONLY | O_TRUNC on a writable file. Its
-        # descriptor needs write access internally for ftruncate.
-        local_flags = flags & ~os.O_TRUNC
-        if flags & os.O_ACCMODE == os.O_RDONLY:
-            local_flags |= os.O_RDWR
-        fd = os.open(str(cache_path), local_flags, mode)
+        fd = os.open(cache_path, self._cache_descriptor_flags(flags), mode)
+        reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
         try:
-            with self._reserve_stale_discard(
-                    cache_path, fd, os.fstat(fd),
-                    reads_bytes=flags & os.O_ACCMODE != os.O_WRONLY) as discard:
-                os.ftruncate(fd, 0)
-                self._complete_stale_discard(fd, discard)
+            with self._member_checks_lock:
+                if flags & os.O_TRUNC:
+                    self._truncate_cache_descriptor(cache_path, fd, reads_bytes=reads_bytes)
+                else:
+                    self._check_cached_descriptor(cache_path, fd, reads_bytes=reads_bytes,
+                                                  writes_bytes=not self._is_read_only_open(flags))
         except BaseException:
             os.close(fd)
             raise
@@ -2587,15 +3145,14 @@ class StorageFS(Operations):
         if discard is None or not discard.marks:
             return
         witness = discard.witness
-        with self._member_checks_lock:
-            if (self._stale_witnesses.get(witness.key) is not witness
-                    or witness.mark_revision != discard.mark_revision):
-                return
-            witness.discarded_marks = discard.marks
-            try:
-                self._retry_discarded_marks(fd, witness)
-            except OSError as exc:
-                self.logger.warning("could not retire discarded marker on %s: %s", witness.key, exc)
+        if (self._stale_witnesses.get(witness.key) is not witness
+                or witness.mark_revision != discard.mark_revision):
+            return
+        witness.discarded_marks = discard.marks
+        try:
+            self._retry_discarded_marks(fd, witness)
+        except OSError as exc:
+            self.logger.warning("could not retire discarded marker on %s: %s", witness.key, exc)
 
     def _retry_discarded_marks(self, fd: int, witness: StaleWitness) -> Optional[bytes]:
         """Under the member-check lock, retire only superseded marks."""
@@ -3019,8 +3576,9 @@ class StorageFS(Operations):
             # revalidation (see _record_fetched); without it the fetch
             # still works, and the first check falls back to comparing the
             # member against the cache file.
-            member_stat = self._pinned_stat(canonical_path, backend)
-            if member_stat is None:
+            pinned_observation = self._pinned_stat(canonical_path, backend)
+            if pinned_observation is None:
+                observed_at = time.monotonic()
                 try:
                     with self.cache_manager.fill_member_probe():
                         member_stat = backend.stat(canonical_path)
@@ -3034,6 +3592,8 @@ class StorageFS(Operations):
                     member_stat = None
                 except NotImplementedError:
                     member_stat = None
+            else:
+                member_stat, observed_at = pinned_observation
             # Carry the post-copy confirmation into the baseline.
             confirmed: list = []
             with self._member_checks_lock:
@@ -3068,12 +3628,9 @@ class StorageFS(Operations):
             if outcome == CacheFetch.FAILED and pinned is not None and backend is not pinned:
                 self.cache_manager.clear_fill_absence()
             if outcome == CacheFetch.INSTALLED:
-                # Fresh from the member: no check needed until revalidate_after.
-                # The baseline is the stat the copy was confirmed against (the
-                # newer one after a second transfer); unconfirmed, the probe,
-                # so the next check refetches.
                 self._record_fetched(canonical_path, cache_path, backend,
-                                     confirmed[-1] if confirmed else member_stat)
+                                     confirmed[-1] if confirmed else member_stat, observed_at,
+                                     read_verified=reads_bytes and bool(confirmed))
                 # Populate state metadata and locations if missing
                 try:
                     st = os.lstat(str(cache_path))
@@ -3175,9 +3732,12 @@ class StorageFS(Operations):
         if probe_error is not None:
             raise probe_error
 
-        available_backends, _ = self._backend_availability()
-        if not available_backends and self.backends:
-            raise FuseOSError(errno.EHOSTUNREACH)
+        _, unavailable = self._backend_availability()
+        if unavailable:
+            _, known_missing = self.namespace.read_source_hints(resolved)
+            known_holders = self.state_manager.get_location_backends(canonical_path)
+            if any(member in known_holders or member not in known_missing for member in unavailable):
+                raise FuseOSError(errno.EHOSTUNREACH)
 
         # File not available: no member holds it (unless a fill said why).
         self.cache_manager.note_fill_errno(errno.ENOENT)
@@ -3321,7 +3881,16 @@ class StorageFS(Operations):
     # Filesystem methods
 
     def getattr(self, path, fh=None):
-        """Get file attributes"""
+        """Get path attributes or the attributes of an open generation."""
+        if fh is not None and self._experimental_reader_direct_io:
+            with self._fd_lock:
+                entry = self._fd_map.get(fh)
+                if entry is not None and self._is_read_only_open(entry.flags):
+                    st = os.fstat(entry.real_fd)
+                    return {key: getattr(st, key) for key in (
+                        "st_atime", "st_ctime", "st_gid", "st_mode", "st_mtime",
+                        "st_nlink", "st_size", "st_uid",
+                    )}
         return self.namespace.getattr(path, kernel_lookup=True)
 
     def readdir(self, path, fh):
@@ -3645,16 +4214,18 @@ class StorageFS(Operations):
                 with open(cache_path, 'r+b') as f:
                     fd = f.fileno()
                     truncated = os.fstat(fd)
-                    if length != 0:
-                        self._check_cache_descriptor_access(cache_path, fd, truncated, os.O_WRONLY)
                     resized = truncated.st_size != length
-                    reservation = (self._reserve_stale_discard(cache_path, fd, truncated)
-                                   if length == 0 else contextlib.nullcontext())
-                    with reservation as discard:
-                        # A no-op truncate of a view changes no content.
-                        if resized or not resolved.backend_name:
-                            f.truncate(length)
-                        self._complete_stale_discard(fd, discard)
+                    with self._member_checks_lock:
+                        if length:
+                            self._check_cached_descriptor(cache_path, fd, reads_bytes=False,
+                                                          writes_bytes=True)
+                        reservation = (self._reserve_stale_discard(cache_path, fd, truncated)
+                                       if length == 0 else contextlib.nullcontext())
+                        with reservation as discard:
+                            # A no-op truncate of a view changes no content.
+                            if resized or not resolved.backend_name:
+                                f.truncate(length)
+                            self._complete_stale_discard(fd, discard)
 
             # Mark as dirty
             if not resolved.backend_name:
@@ -3685,6 +4256,14 @@ class StorageFS(Operations):
                 raise FuseOSError(errno.EINTR) from exc
             except BulkCapacityTimeout as exc:
                 raise FuseOSError(errno.EAGAIN) from exc
+            except _MemberProbeDenied as exc:
+                raise FuseOSError(exc.errno) from exc
+            except (FuseOSError, PermissionError):
+                raise
+            except Exception as exc:
+                if isinstance(exc, OSError) or is_connection_error(exc):
+                    raise FuseOSError(member_failure_errno(exc)) from exc
+                raise
             finally:
                 # A refresh this open did not perform stays undone: the copy
                 # was never dropped, and the next check finds the change.
@@ -3729,12 +4308,18 @@ class StorageFS(Operations):
             self._refuse_prefix_write(resolved)
         cache_path = resolved.cache_path
         prefetch_session: Optional[PrefetchSession] = None
+        reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
+        if reads_bytes and resolved.backend_name is None:
+            self._check_listed_read_denial(resolved, witnesses)
+        cache_first = (read_only and resolved.backend_name is None
+                       and self._current_read_authority(resolved))
 
         # Before the streaming decision: a copy dropped here is refetched
         # like any uncached file, streamed if streaming is on.
         # An O_TRUNC open discards the bytes, so their freshness does not matter.
         if (
             resolved.backend_name is None
+            and not cache_first
             and not flags & os.O_TRUNC
             and self.cache_manager.is_cached(resolved.requested_path)
         ):
@@ -3743,12 +4328,13 @@ class StorageFS(Operations):
             # discarded stream leaves the file to fetch again). Otherwise the
             # copy stays named until a verified refetch replaces it.
             streams = self._streaming_reads and read_only
-            repair_error = self._revalidate_cached_file(resolved, witnesses, keep_named=not streams)
+            repair_error = self._revalidate_cached_file(
+                resolved, witnesses, keep_named=not streams, reads_bytes=reads_bytes, read_only=read_only,
+            )
             if repair_error is not None and not read_only:
                 raise FuseOSError(_full_fill_errno(repair_error)) from repair_error
         stale_mark = self._last_good_mark(cache_path)
         refresh_due = resolved.canonical_path in self._refresh_pending
-        reads_bytes = flags & os.O_ACCMODE != os.O_WRONLY
 
         # A known-clean prefix is a best-effort read while its source is
         # offline. Online, refill it through the normal path.
@@ -3898,7 +4484,7 @@ class StorageFS(Operations):
                             self._refuse_prefix_write(resolved)
                         elif require_whole and self._is_unindexed_prefix(resolved.canonical_path, cache_path):
                             raise FuseOSError(errno.EAGAIN)
-                        real_fd = self._open_cache_descriptor(cache_path, flags)
+                        real_fd = os.open(cache_path, self._cache_descriptor_flags(flags))
                     if prefetch_session is not None and os.geteuid() != 0:
                         local = os.fstat(real_fd)
                         if local.st_uid == os.geteuid() and imported_mode_denies(
@@ -3920,7 +4506,16 @@ class StorageFS(Operations):
                         prefetch_session=prefetch_session,
                         view_ino=os.fstat(real_fd).st_ino if resolved.backend_name else None,
                     )
-                    self._fd_map[vfd] = entry
+                    admission = (self._member_checks_lock if prefetch_session is None
+                                 else contextlib.nullcontext())
+                    with admission:
+                        if prefetch_session is None:
+                            if flags & os.O_TRUNC:
+                                self._truncate_cache_descriptor(cache_path, real_fd, reads_bytes=reads_bytes)
+                            else:
+                                self._check_cached_descriptor(cache_path, real_fd, reads_bytes=reads_bytes,
+                                                              writes_bytes=not read_only)
+                        self._fd_map[vfd] = entry
                 if prefetch_session is None:
                     self.cache_manager.track_cached_descriptor(real_fd)
             registered = True
@@ -3955,6 +4550,12 @@ class StorageFS(Operations):
                 self._mark_demand_access(entry)
             except Exception:
                 self.logger.exception("recording demand access failed")
+            if read_only and prefetch_session is None:
+                with self._member_checks_lock:
+                    path = resolved.canonical_path
+                    joining = path in self._pending_validations or path in self._deferred_validations
+                if cache_first or joining:
+                    self._schedule_cached_validation(resolved)
         return vfd
 
     def create(self, path, mode, fi=None):
@@ -4020,9 +4621,8 @@ class StorageFS(Operations):
             self.state_manager.set_file_metadata(metadata)
             self._mark_cache_file_dirty(resolved.canonical_path, cache_path)
 
-            parent_dir = resolved.parent_dir
-            self._invalidate_dir_cache_entry(parent_dir)
-            self._invalidate_dir_cache_entry(resolved.canonical_path)
+            self._invalidate_dir_cache_entry(resolved.requested_path)
+            self.namespace.record_local_child(resolved)
 
             return vfd
 
@@ -4193,15 +4793,23 @@ class StorageFS(Operations):
         while True:
             with self._fd_lock:
                 entry = self._fd_map.get(fh)
-            if entry is None or entry.prefetch_session is not None:
+            if entry is None:
                 return self._release(path, fh)
+            if entry.prefetch_session is not None:
+                try:
+                    return self._release(path, fh)
+                finally:
+                    self._resume_cached_validation(entry.canonical_path)
             locked_path = entry.canonical_path
             with self._path_locked(locked_path):
                 with self._fd_lock:
                     current = self._fd_map.get(fh)
                     moved = current is not None and current.canonical_path != locked_path
                 if not moved:
-                    return self._release(path, fh)
+                    try:
+                        return self._release(path, fh)
+                    finally:
+                        self._resume_cached_validation(locked_path)
 
     def _close_file_descriptor(self, fh: Optional[int], fd: int, *, require_registered=False) -> bool:
         """Close through the allocator while keeping the inode visible to refresh."""
@@ -4532,6 +5140,11 @@ class StorageFS(Operations):
 
     def getxattr(self, path, name, position=0):
         """Get extended attribute"""
+        if name == DESKTOP_GENERATION_XATTR:
+            desktop = self.namespace.desktop_additions
+            if path == "/" and desktop is not None:
+                return desktop.generation.encode("ascii")
+            raise FuseOSError(errno.ENODATA)
         resolved = self._resolve_path(path)
 
         if name == self.CHECKSUM_XATTR:
@@ -4554,6 +5167,8 @@ class StorageFS(Operations):
 
     def setxattr(self, path, name, value, options, position=0):
         """Set extended attribute"""
+        if name == DESKTOP_GENERATION_XATTR:
+            raise FuseOSError(errno.EPERM)
         if name in {self.CHECKSUM_XATTR, self.CACHE_STATE_XATTR, self.CACHE_METADATA_XATTR,
                     self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, STALE_LAST_GOOD_XATTR, PREFIX_XATTR}:
             # Ignore manual writes for derived attrs.
@@ -4591,11 +5206,16 @@ class StorageFS(Operations):
         if has_checksum or self.namespace.size_split_markers(resolved.canonical_path)[0]:
             attrs.add(self.CHECKSUM_XATTR)
 
+        attrs.discard(DESKTOP_GENERATION_XATTR)
+        if path == "/" and self.namespace.desktop_additions is not None:
+            attrs.add(DESKTOP_GENERATION_XATTR)
         attrs.add(self.CACHE_STATE_XATTR)
         return list(attrs)
 
     def removexattr(self, path, name):
         """Remove extended attribute"""
+        if name == DESKTOP_GENERATION_XATTR:
+            raise FuseOSError(errno.EPERM)
         if name in {self.CHECKSUM_XATTR, self.CACHE_STATE_XATTR, self.CACHE_METADATA_XATTR,
                     self.MEMBER_STAT_XATTR, MEMBER_ATTRS_XATTR, STALE_LAST_GOOD_XATTR, PREFIX_XATTR}:
             # Derived; ignore removals.
@@ -4780,8 +5400,8 @@ class StorageFS(Operations):
 
         # Like create: a listing taken before the link would miss it, and
         # any listing kept under the new path itself is now wrong.
-        self._invalidate_dir_cache_entry(resolved.parent_dir)
         self._invalidate_dir_cache_entry(link_path)
+        self.namespace.record_local_child(resolved)
         self.sync_manager.queue_sync(link_path, priority=100)
 
     def _existing_mode(self, canonical_path: str) -> Optional[int]:
@@ -4920,6 +5540,12 @@ class StorageFS(Operations):
         if self._foreground_admission is not None:
             self._foreground_admission.close()
         self._destroying.set()
+        self._validation_executor.shutdown(wait=False, cancel_futures=True)
+        # A worker already in local publication must finish its index
+        # update before destroy can close SQLite. Other workers observe
+        # _destroying before publication and may still be in member I/O.
+        with self._validation_commit_lock:
+            pass
         self._close_stale_witnesses()
         self._streaming_manager.destroy()
         self.cache_manager.clear_retired_refreshes()
@@ -5203,6 +5829,15 @@ def _native_capacity_cancel_reason():
 class FUSE(_FusePyFUSE):
     """Give pool waits a same-thread cancellation probe during callbacks."""
 
+    def open(self, path, fip):
+        result = super().open(path, fip)
+        if (getattr(self.operations, "_experimental_reader_direct_io", False)
+                and StorageFS._is_read_only_open(fip.contents.flags)):
+            # Buffered FUSE pages belong to the virtual inode. Two readers
+            # of different backing inodes must not share that page cache.
+            fip.contents.direct_io = 1
+        return result
+
     @staticmethod
     def _wrapper(func, *args, **kwargs):
         # fusepy enters here directly from libfuse. A thread-local scope keeps
@@ -5364,6 +5999,15 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
         negative_timeout=negative_timeout,
     )
 
+    control_mountpoint = str(mountpoint if reported_mountpoint is None else reported_mountpoint)
+    desktop_mountpoint = None
+    if os.environ.get("STORAGE_EXPERIMENTAL_DESKTOP_ADDITIONS") == "1":
+        if not progressive_listings or fuse_options["negative_timeout"] != 0:
+            raise ValueError("Desktop listing delivery requires progressive listings and negative_timeout=0")
+        desktop_mountpoint = Path(canonical_mountpoint(control_mountpoint))
+        if len(os.fsencode(desktop_mountpoint)) > 768:
+            raise ValueError("Desktop listing mount path exceeds 768 bytes")
+
     is_root = os.geteuid() == 0
 
     # Auto-detect allow_other if not specified
@@ -5425,11 +6069,12 @@ def mount_storage(mountpoint: str, cache_root: Path, state_db: Path,
         revalidate_after=revalidate_after,
         listing_max_stale=listing_max_stale,
         progressive_listings=progressive_listings,
+        desktop_mountpoint=desktop_mountpoint,
         checksum_reverify_interval=checksum_reverify_interval,
         bulk_cold_copies=fuse_threads,
         max_foreground_operations=max_foreground_operations,
         max_sync_workers=max_sync_workers,
-        mountpoint=str(mountpoint if reported_mountpoint is None else reported_mountpoint),
+        mountpoint=control_mountpoint,
     )
     fs.mount_lock_file = lock_file
     if unclean_shutdown:

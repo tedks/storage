@@ -1259,13 +1259,15 @@ def test_mounted_same_stat_refetch_reads_fresh_bytes(remote, mounted_factory):
 
         remote.write_remote(member, name, after)
         remote.exec(member, f"touch -d @{stamp} {path}")
-        # Deliver the watcher's change deterministically, without waiting
-        # for remote inotify delivery or racing its file state.
+        # Deliver a deterministic watcher change. It leaves the last good
+        # inode while expiring permission evidence, so a new open checks
+        # the authenticated member before returning the refreshed bytes.
         mnt.fs._on_remote_change("/" + name)
-        assert not cached.exists()
-
+        assert cached.read_bytes() == before
         with target.open("rb") as reader:
-            assert cached.read_bytes() == after
+            assert reader.read() == after
+        assert cached.read_bytes() == after
+        with target.open("rb") as reader:
             assert target.stat().st_mtime == stamp
             assert reader.read() == after
         assert target.read_bytes() == after
@@ -1354,6 +1356,34 @@ def test_mounted_nonstreaming_read_makes_no_range_reads(remote, mounted_factory,
                                                      streaming=False)
     assert ranges == []
     assert downloads == ["/stream.bin"], "the whole file must be downloaded exactly once"
+
+
+def test_whole_file_opens_preserve_real_sftp_access_denials(remote, mounted_factory):
+    left, right = remote.members
+    remote.write_remote(left, "locked/inside", b"inaccessible")
+    remote.write_remote(left, "denied", b"unreadable")
+    remote.write_remote(left, "both", b"left")
+    remote.write_remote(right, "both", b"right")
+    remote.exec(left, f"chmod 000 {REMOTE_ROOT}/locked {REMOTE_ROOT}/denied {REMOTE_ROOT}/both")
+    try:
+        mnt = mounted_factory(streaming_reads=False)
+        # Exercise source selection directly as the kernel may reject
+        # traversal through the locked directory before invoking open.
+        with pytest.raises(OSError) as source:
+            mnt.fs.open("/locked/inside", os.O_RDONLY)
+        assert source.value.errno == errno.EACCES
+        view = f"both.{left.name}"
+        assert view in os.listdir(mnt.mount)
+        for name in ("denied", view):
+            with pytest.raises(OSError) as transfer:
+                mnt.fs.open("/" + name, os.O_RDONLY)
+            assert transfer.value.errno == errno.EACCES
+            with pytest.raises(PermissionError) as opened:
+                (mnt.mount / name).read_bytes()
+            assert opened.value.errno == errno.EACCES
+            assert not (mnt.cache / name).exists()
+    finally:
+        remote.exec(left, f"chmod u+rwx {REMOTE_ROOT}/locked {REMOTE_ROOT}/denied {REMOTE_ROOT}/both")
 
 
 @pytest.mark.parametrize("transport", ["paramiko", "openssh"])
