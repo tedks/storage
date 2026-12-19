@@ -2161,6 +2161,69 @@ class TestWarmReadAuthority(RevalidateTestBase):
     def test_recent_content_listing_can_reuse_bytes_after_allowed_read(self):
         self._open_with_recent_listing_and_expired_authority(denied=False)
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses imported member mode")
+    def test_listed_sole_holder_denial_without_a_grant_precedes_offline_fallback(self):
+        from storage.cache_metadata import STALE_READ_DENIED
+
+        path = "/listed-without-grant.txt"
+        content = b"previously verified bytes"
+        source = self.rewrite_member(path[1:], content, mtime=1_700_000_000)
+        self.assertEqual(self.read_through(path), content)
+        self.restart()
+        source.chmod(0o200)
+        self.assertIn(path[1:], self.fs.readdir("/", None))
+        stats = self.fs.namespace.listed_member_attrs(self.fs._resolve_path(path), "member", 0)
+        self.assertIsNotNone(stats)
+        self.assertFalse(stats[1]["st_mode"] & stat.S_IRUSR)
+
+        with patch.object(self.member, "is_available", return_value=False):
+            with self.assertRaises(OSError) as denied:
+                self.read_through(path)
+            self.assertEqual(denied.exception.errno, errno.EACCES)
+        cached = self.cache_dir / path[1:]
+        self.assertEqual(self.fs._last_good_mark(cached), STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), content)
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses imported member mode")
+    def test_expired_authority_rejects_denial_sample_from_the_read_handle(self):
+        from storage.backends.base import read_member_range
+        self.fs.namespace.readdir_snapshot_ttl = 0
+
+        class ProbeHandle:
+            def __init__(self, read_error):
+                self.read_error = read_error
+
+            def seek(self, offset):
+                pass
+
+            def read(self, size):
+                if self.read_error:
+                    raise OSError(errno.EIO, "synthetic read failure after handle observation")
+                return b"x"
+
+        for read_error in (False, True):
+            with self.subTest(read_error=read_error):
+                path = f"/descriptor-evidence-{read_error}.txt"
+                content = b"previously verified bytes"
+                source = self.rewrite_member(path[1:], content, mtime=1_700_000_000)
+                self.assertEqual(self.read_through(path), content)
+                self.age_checks()
+                self.assertIn(path[1:], self.fs.readdir("/", None))
+                mode = source.stat().st_mode
+                allowed = SimpleNamespace(st_mode=mode)
+                revoked = SimpleNamespace(st_mode=mode & ~stat.S_IRUSR)
+                samples = iter([revoked] if read_error else [allowed, revoked])
+
+                def read_file(requested, offset, size):
+                    self.assertEqual(requested, path)
+                    return read_member_range(ProbeHandle(read_error), offset, size, lambda: next(samples))
+
+                with patch.object(self.member, "read_file", side_effect=read_file) as probe:
+                    with self.assertRaises(OSError) as denied:
+                        self.read_through(path)
+                    self.assertEqual(denied.exception.errno, errno.EACCES)
+                    probe.assert_called_once_with(path, 0, 1)
+
 
     def test_fresh_listing_cannot_renew_authority_from_a_replacement_inode(self):
         path = "/replaced-authority.txt"

@@ -2171,15 +2171,29 @@ class StorageFS(Operations):
             return
         with self._member_checks_lock:
             check = self._member_checks.get(resolved.canonical_path)
-        if check is None or check.read_authority is None:
-            return
         cached = regular_file_stat(resolved.cache_path)
-        authority = self._bound_read_authority(resolved, check, cached)
-        if authority is None:
+        if cached is None:
             return
-        listed = self.namespace.listed_member_attrs(
-            resolved, authority.backend.name, authority.observed_at,
-        )
+        authority = self._bound_read_authority(resolved, check, cached)
+        if authority is not None:
+            member, observed_after = authority.backend.name, authority.observed_at
+        else:
+            # An authenticated grant is in-memory only. A fresh denial can
+            # still apply to a verified clean copy after a restart.
+            row = self.state_manager.get_file_metadata(resolved.canonical_path)
+            if (row is None or row.sync_status != SyncStatus.CLEAN
+                    or (row.size, row.last_modified) != (cached.st_size, cached.st_mtime)):
+                return
+            members = self._load_persisted_members(resolved.cache_path, self._cache_identity(cached))
+            if len(members) != 1:
+                members = self.state_manager.get_location_backends(resolved.canonical_path)
+            if len(members) != 1:
+                return
+            member = next(iter(members))
+            if member not in self.backends:
+                return
+            observed_after = time.monotonic() - self._revalidate_after
+        listed = self.namespace.listed_member_attrs(resolved, member, observed_after)
         mode = listed[1].get("st_mode") if listed is not None else None
         if type(mode) is not int or mode & stat.S_IRUSR:
             return
@@ -2196,16 +2210,26 @@ class StorageFS(Operations):
         # root can reauthorize them. A verified fill may choose another root.
         if previous is not None and previous.backend.is_available():
             backend = previous.backend
-        try:
-            with member_read_handle_stats() as samples:
+        failure = None
+        with member_read_handle_stats() as samples:
+            try:
                 backend.read_file(resolved.canonical_path, 0, 1)
-        except PermissionError:
-            self._invalidate_read_denied(resolved, witness)
-            raise
-        except (BulkCapacityCancelled, BulkCapacityTimeout):
-            raise
-        except Exception as exc:
-            self._note_revalidation_outage(backend.name, f"read authority probe failed: {exc!r}")
+            except Exception as exc:
+                failure = exc
+        modes = (getattr(sample, "st_mode", None) for sample in samples)
+        denied_mode = (
+            os.geteuid() != 0 and any(type(mode) is int and not mode & stat.S_IRUSR for mode in modes)
+        )
+        if denied_mode or isinstance(failure, PermissionError):
+            if previous is None or backend is previous.backend:
+                self._invalidate_read_denied(resolved, witness)
+            if isinstance(failure, PermissionError):
+                raise failure
+            raise FuseOSError(errno.EACCES)
+        if isinstance(failure, (BulkCapacityCancelled, BulkCapacityTimeout)):
+            raise failure
+        if failure is not None:
+            self._note_revalidation_outage(backend.name, f"read authority probe failed: {failure!r}")
             return None
         if previous is not None:
             # A live handle can authorize the preserved bytes of its own
