@@ -184,8 +184,12 @@ def _denies_read(st) -> bool:
     return os.geteuid() != 0 and type(mode) is int and not mode & stat_module.S_IRUSR
 
 
-def _token_contradicts(fd_st, path_st) -> bool:
-    """Whether two versioned stats disagree on size, time or known identity."""
+def _copy_stats_contradict(fd_st, path_st) -> bool:
+    """Whether the copy's stats disagree on mode or on the version token."""
+    fd_mode = getattr(fd_st, "st_mode", None)
+    path_mode = getattr(path_st, "st_mode", None)
+    if fd_mode is not None and path_mode is not None and fd_mode != path_mode:
+        return True
     if not (has_version_token(fd_st) and has_version_token(path_st)):
         return False
     for field in ("st_dev", "st_ino"):
@@ -1832,7 +1836,7 @@ class CacheManager:
                 # Descriptor tokens are evidence about the bytes, but even
                 # two stable fstats cannot confirm the pathname's version.
                 token_seen = token_seen or any(has_version_token(fd_st) for fd_st in fd_stats)
-                fd_changed = any(_token_contradicts(a, b)
+                fd_changed = any(_copy_stats_contradict(a, b)
                                  for a, b in zip(fd_stats, fd_stats[1:]))
                 # A stat that showed another version with a token: the only
                 # one a retry may be confirmed against.
@@ -1845,7 +1849,7 @@ class CacheManager:
                 if fd_changed or any(
                         getattr(fd_st, "st_size", None) not in (None, st.st_size)
                         for fd_st in fd_stats) or any(
-                        _token_contradicts(fd_st, other)
+                        _copy_stats_contradict(fd_st, other)
                         for fd_st in fd_stats for other in (member_stat, newest)):
                     # The descriptor actually copied was at another version
                     # than the pathname stats (renamed away and back, or
