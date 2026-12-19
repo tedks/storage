@@ -406,7 +406,7 @@ class CacheManager:
             return min(rounded, st.st_blocks * 512), False
 
     def _held_identities(self):
-        """Inodes held by a streaming session or an ordinary successor.
+        """Inodes charged to a streaming session or an ordinary reader.
 
         Such an inode is charged through its descriptor until
         close_streaming_fd, even once it has a name in the tree (an
@@ -1477,6 +1477,42 @@ class CacheManager:
             if charge.identity == identity:
                 self._cached_streaming_descriptors[fd] = charge
                 break
+
+    @contextmanager
+    def cache_invalidation(self):
+        """Order invalidation with allocation and ordinary descriptor charging.
+
+        Close takes these locks in the same order. The caller takes the
+        index and FUSE descriptor locks inside them.
+        """
+        with self.descriptor_accounting_lock, self._lock:
+            yield
+
+    def unlink_invalidated_file(self, path: Path, st: os.stat_result, readers: List[int]) -> None:
+        """Unlink a cache copy while preserving its last link's reader charge.
+
+        The caller holds cache_invalidation and keeps readers live until
+        this returns. A streaming charge already follows its inode, and
+        other links are still visible to the tree scan. Otherwise transfer
+        the named charge to the ordinary descriptors, with one owner just
+        as after a streaming session closes.
+        """
+        identity = st.st_dev, st.st_ino
+        charge = None
+        if readers and st.st_nlink == 1 and identity not in self._held_identities():
+            charge = _PartialCharge([], identity)
+            charge.direct = True
+            try:
+                charge.bytes = self._fd_data_bytes(readers[0], st)
+            except OSError:
+                charge.bytes = min(self._round_up(st.st_size), st.st_blocks * 512)
+
+        path.unlink()
+        if charge is not None:
+            self._streaming_fds[readers[0]] = charge
+            for fd in readers:
+                self._cached_streaming_descriptors[fd] = charge
+        self._size_dirty = True
 
     def close_cached_descriptor(self, fd: int):
         # Registration is complete before this descriptor is returned to a
