@@ -4370,6 +4370,69 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(self.fs._stale_witnesses, {})
         self.assert_witness_closed(witness)
 
+    def test_a_remembered_denial_survives_a_member_that_lost_the_file_without_a_descriptor(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        source = self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        witness = self.remembered_read_denial(path)
+        # Nothing can lift the denial now, and the copy may be the only one left.
+        source.unlink()
+
+        with self.unwritable_access_marker():
+            with self.count_stats() as stats:
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            stats.assert_called_once()
+
+            self.age_checks()
+            with self.refuse_every_open() as opens, self.count_stats() as stats:
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            # The member was asked and said the file is gone. Every refused
+            # open was a marker lookup on the cached inode.
+            stats.assert_called_once()
+            self.assertTrue(opens.call_args_list)
+            for call in opens.call_args_list:
+                self.assertEqual(Path(call.args[0]), cached)
+                self.assertEqual(call.args[1] & (os.O_ACCMODE | os.O_PATH), os.O_RDONLY)
+
+            self.assertIs(self.fs._stale_witnesses.get(witness.key), witness)
+            self.assertEqual(witness.mark, STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), b"cached")
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+
+    def test_a_durable_denial_survives_a_member_that_lost_the_file_without_a_metadata_descriptor(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        source = self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        source.unlink()
+        real_open = os.open
+        reserved, refused = [], []
+
+        def no_metadata_descriptor(target, flags, *args, **kwargs):
+            # The check's O_PATH reservation still fits; nothing else does.
+            if not flags & os.O_PATH:
+                refused.append(Path(target))
+                raise OSError(errno.EMFILE, "descriptor table exhausted")
+            reserved.append(Path(target))
+            return real_open(target, flags, *args, **kwargs)
+
+        self.age_checks()
+        with patch.object(os, "open", side_effect=no_metadata_descriptor), self.count_stats() as stats:
+            self.assert_errno(errno.EACCES, self.read_through, path)
+        stats.assert_called_once()
+        self.assertEqual(reserved, [cached])
+        # A read denial is never cleared, so keeping it asks for no descriptor.
+        self.assertEqual(refused, [])
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), b"cached")
+
     def test_discard_clears_a_volatile_mark_without_removing_an_absent_xattr(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR
 
