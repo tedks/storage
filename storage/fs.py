@@ -3942,6 +3942,18 @@ class StorageFS(Operations):
                     self._fd_map[vfd] = entry
                 if prefetch_session is None:
                     self.cache_manager.track_cached_descriptor(real_fd)
+            if flags & os.O_TRUNC and resolved.backend_name is None:
+                # The truncation is a modification whether or not anything
+                # is written through the handle. Record it as write and a
+                # path truncate record theirs: after the marker it
+                # discarded was retired, outside the allocator, index and
+                # descriptor locks, and before the handle is returned, so
+                # the close finds the row DIRTY and queues the sync. If the
+                # record cannot be made the open fails and its descriptor
+                # is closed below. The file then differs from its CLEAN
+                # row, which the next open, an eviction pass or the
+                # post-crash sweep records as a lost write.
+                self._mark_cache_file_dirty(resolved.canonical_path, cache_path)
             registered = True
         except BaseException as e:
             # Until admission completes, the descriptor and session ref
