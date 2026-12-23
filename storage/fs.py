@@ -2467,7 +2467,13 @@ class StorageFS(Operations):
         return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
     def _last_good_mark(self, cache_path: Path) -> Optional[bytes]:
-        """Read the persisted or remembered restriction for the named inode."""
+        """Read the persisted or remembered restriction for the named inode.
+
+        A remembered read denial needs no descriptor to be enforced. When
+        the lookup's own descriptor cannot be opened because the process or
+        the system has none left, that denial is returned instead of the
+        exhaustion. Any other failure of the lookup is raised as itself.
+        """
         with self._member_checks_lock:
             key = self._stale_inode_key(cache_path)
             if key is None:
@@ -2475,7 +2481,20 @@ class StorageFS(Operations):
             witness = self._stale_witnesses.get(key)
             if witness is None or (witness.mark is None and not witness.discarded_marks):
                 return self._read_stale_mark(cache_path)
-            with self._verified_cache_metadata(cache_path, key) as (fd, _):
+            with contextlib.ExitStack() as metadata:
+                try:
+                    fd, _ = metadata.enter_context(self._verified_cache_metadata(cache_path, key))
+                except OSError as exc:
+                    if (exc.errno in (errno.EMFILE, errno.ENFILE)
+                            and witness.mark == STALE_READ_DENIED and not witness.discarded_marks):
+                        # The witness pins the inode this name was just seen
+                        # to hold. With a read denial remembered and no
+                        # discard waiting to retire it, a lookup that reads
+                        # the marker can only answer read-denied
+                        # (_bound_stale_mark). Writing the marker waits for
+                        # a lookup that gets its descriptor.
+                        return STALE_READ_DENIED
+                    raise
                 return self._bound_stale_mark(cache_path, fd, witness)
 
     def _bound_stale_mark(self, cache_path: Path, fd: int, witness: Optional[StaleWitness]) -> Optional[bytes]:
@@ -2624,7 +2643,12 @@ class StorageFS(Operations):
             remembered = witness.mark if witness is not None else None
             # No mutation is needed in the common case. If the name now
             # belongs to a marked inode, the final descriptor gate sees it.
-            if remembered is None and self._read_stale_mark(cache_path) is None:
+            named = self._read_stale_mark(cache_path) if remembered is None else None
+            if remembered is None and named is None:
+                return
+            if STALE_READ_DENIED in (remembered, named):
+                # A read denial is never cleared here. Keeping one opens no
+                # descriptor, so it cannot fail for want of one.
                 return
             with self._verified_cache_metadata(cache_path, key) as (fd, _):
                 durable = self._read_stale_mark(fd)
@@ -3930,6 +3954,18 @@ class StorageFS(Operations):
                     self._fd_map[vfd] = entry
                 if prefetch_session is None:
                     self.cache_manager.track_cached_descriptor(real_fd)
+            if flags & os.O_TRUNC and resolved.backend_name is None:
+                # The truncation is a modification whether or not anything
+                # is written through the handle. Record it as write and a
+                # path truncate record theirs: after the marker it
+                # discarded was retired, outside the allocator, index and
+                # descriptor locks, and before the handle is returned, so
+                # the close finds the row DIRTY and queues the sync. If the
+                # record cannot be made the open fails and its descriptor
+                # is closed below. The file then differs from its CLEAN
+                # row, which the next open, an eviction pass or the
+                # post-crash sweep records as a lost write.
+                self._mark_cache_file_dirty(resolved.canonical_path, cache_path)
             registered = True
         except BaseException as e:
             # Until admission completes, the descriptor and session ref

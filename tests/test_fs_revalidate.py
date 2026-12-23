@@ -4220,6 +4220,225 @@ class TestRefreshRound5(RevalidateTestBase):
         stats.assert_not_called()
         self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
 
+    def remembered_read_denial(self, path):
+        """Leave a read denial that only the inode's witness holds: its marker was never written."""
+        fh = self.fs.open(path, os.O_WRONLY)
+        try:
+            self.deny_read_with_unwritable_marker(path)
+        finally:
+            self.fs.release(path, fh)
+        witness, = self.fs._stale_witnesses.values()
+        return witness
+
+    def refuse_every_open(self, code=errno.EMFILE):
+        """Fail every os.open with code. EMFILE is what a full descriptor table gives."""
+        return patch.object(os, "open", side_effect=OSError(code, "open refused"))
+
+    def test_a_remembered_denial_keeps_its_errno_when_no_metadata_descriptor_fits(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        witness = self.remembered_read_denial(path)
+        self.member.set_available(False)
+
+        with self.unwritable_access_marker():
+            # With a descriptor to spare, the witness already decides.
+            self.assert_errno(errno.EACCES, self.read_through, path)
+            for code in (errno.EMFILE, errno.ENFILE):
+                with self.subTest(code=code), self.refuse_every_open(code) as opens:
+                    self.assert_errno(errno.EACCES, self.read_through, path)
+                    # The one refused open was the marker lookup on the cached inode.
+                    (target, flags), = (call.args[:2] for call in opens.call_args_list)
+                    self.assertEqual(Path(target), cached)
+                    self.assertEqual(flags & (os.O_ACCMODE | os.O_PATH), os.O_RDONLY)
+                    self.assert_errno(errno.EACCES, self.fs.open, path, os.O_RDWR)
+                    self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY)
+                    self.assert_errno(errno.EAGAIN, self.fs.truncate, path, 1)
+                    self.assert_errno(errno.EAGAIN, self.fs.utimens, path, (10, 10))
+                    # A discard needs the ordinary descriptor it cannot have.
+                    self.assert_errno(code, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+
+            # Online, the same lookup comes before the probe that repeats the denial.
+            self.member.set_available(True)
+            with self.refuse_every_open(), patch.object(
+                    self.member, "stat", side_effect=PermissionError(errno.EACCES, "revoked")) as stats:
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            stats.assert_called_once()
+            self.member.set_available(False)
+
+            self.assertIs(self.fs._stale_witnesses.get(witness.key), witness)
+            self.assertEqual(witness.mark, STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), b"cached")
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+        self.assertEqual(self.fs._fd_map, {})
+        self.assertEqual(self.fs.state_manager.get_file_metadata(path).sync_status, SyncStatus.CLEAN)
+
+        # Once its marker can be written the denial is durable and the witness goes.
+        self.assert_errno(errno.EACCES, self.read_through, path)
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assert_witness_closed(witness)
+
+    def test_a_remembered_denial_needs_no_descriptor_at_all(self):
+        import resource
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        witness = self.remembered_read_denial(path)
+        self.member.set_available(False)
+
+        with self.unwritable_access_marker():
+            self.assert_errno(errno.EACCES, self.read_through, path)
+            limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+            low = 64 if limits[1] == resource.RLIM_INFINITY else min(64, limits[1])
+            fillers = []
+            try:
+                # No mock: lower the limit and take every slot under it.
+                resource.setrlimit(resource.RLIMIT_NOFILE, (low, limits[1]))
+                try:
+                    while True:
+                        fillers.append(os.open(os.devnull, os.O_RDONLY))
+                except OSError as exc:
+                    self.assertEqual(exc.errno, errno.EMFILE)
+                self.assert_errno(errno.EMFILE, os.open, cached, os.O_RDONLY)
+                self.assert_errno(errno.EACCES, self.read_through, path)
+                self.assert_errno(errno.EAGAIN, self.fs.open, path, os.O_WRONLY)
+            finally:
+                for fd in fillers:
+                    os.close(fd)
+                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+            self.assertIs(self.fs._stale_witnesses.get(witness.key), witness)
+        self.assertEqual(cached.read_bytes(), b"cached")
+        self.assertEqual(self.fs._fd_map, {})
+
+    def test_only_descriptor_exhaustion_defers_to_a_remembered_denial(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        witness = self.remembered_read_denial(path)
+        self.member.set_available(False)
+        getxattr = os.getxattr
+
+        def unreadable_marker(target, name, *args, **kwargs):
+            if name == STALE_LAST_GOOD_XATTR and xattr_targets(target, cached):
+                raise OSError(errno.EIO, "cannot read access marker")
+            return getxattr(target, name, *args, **kwargs)
+
+        with self.unwritable_access_marker():
+            # A marker that cannot be read is reported as that, with the
+            # lookup's descriptor open or refused for any other reason.
+            with patch.object(os, "getxattr", side_effect=unreadable_marker):
+                self.assert_errno(errno.EIO, self.read_through, path)
+            for code in (errno.EIO, errno.ELOOP):
+                with self.subTest(code=code), self.refuse_every_open(code) as opens:
+                    self.assert_errno(code, self.read_through, path)
+                    opens.assert_called_once()
+            self.assert_errno(errno.EACCES, self.read_through, path)
+            self.assertIs(self.fs._stale_witnesses.get(witness.key), witness)
+        self.assertEqual(cached.read_bytes(), b"cached")
+
+    def test_a_discarded_denial_is_not_restored_by_descriptor_exhaustion(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        witness = self.remembered_read_denial(path)
+        self.member.set_available(False)
+        getxattr = os.getxattr
+
+        def unreadable_once_empty(target, name, *args, **kwargs):
+            if (name == STALE_LAST_GOOD_XATTR and xattr_targets(target, cached)
+                    and cached.stat().st_size == 0):
+                raise OSError(errno.EIO, "cannot read discarded marker")
+            return getxattr(target, name, *args, **kwargs)
+
+        with self.unwritable_access_marker():
+            # The discard succeeds; retiring what it discarded stays pending.
+            with patch.object(os, "getxattr", side_effect=unreadable_once_empty):
+                self.fs.release(path, self.fs.open(path, os.O_WRONLY | os.O_TRUNC))
+            self.assertEqual(witness.discarded_marks, (STALE_READ_DENIED,))
+            self.assertEqual(witness.mark, STALE_READ_DENIED)
+            # The bytes are new: the denial they replaced is no answer for them.
+            with self.refuse_every_open() as opens:
+                self.assert_errno(errno.EMFILE, self.read_through, path)
+                opens.assert_called_once()
+            self.assertEqual(self.read_through(path), b"")
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assert_witness_closed(witness)
+
+    def test_a_remembered_denial_survives_a_member_that_lost_the_file_without_a_descriptor(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        source = self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        witness = self.remembered_read_denial(path)
+        # Nothing can lift the denial now, and the copy may be the only one left.
+        source.unlink()
+
+        with self.unwritable_access_marker():
+            with self.count_stats() as stats:
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            stats.assert_called_once()
+
+            self.age_checks()
+            with self.refuse_every_open() as opens, self.count_stats() as stats:
+                self.assert_errno(errno.EACCES, self.read_through, path)
+            # The member was asked and said the file is gone. Every refused
+            # open was a marker lookup on the cached inode.
+            stats.assert_called_once()
+            self.assertTrue(opens.call_args_list)
+            for call in opens.call_args_list:
+                self.assertEqual(Path(call.args[0]), cached)
+                self.assertEqual(call.args[1] & (os.O_ACCMODE | os.O_PATH), os.O_RDONLY)
+
+            self.assertIs(self.fs._stale_witnesses.get(witness.key), witness)
+            self.assertEqual(witness.mark, STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), b"cached")
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+
+    def test_a_durable_denial_survives_a_member_that_lost_the_file_without_a_metadata_descriptor(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        source = self.rewrite_member("live.log", b"cached")
+        self.assertEqual(self.read_through(path), b"cached")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        source.unlink()
+        real_open = os.open
+        reserved, refused = [], []
+
+        def no_metadata_descriptor(target, flags, *args, **kwargs):
+            # The check's O_PATH reservation still fits; nothing else does.
+            if not flags & os.O_PATH:
+                refused.append(Path(target))
+                raise OSError(errno.EMFILE, "descriptor table exhausted")
+            reserved.append(Path(target))
+            return real_open(target, flags, *args, **kwargs)
+
+        self.age_checks()
+        with patch.object(os, "open", side_effect=no_metadata_descriptor), self.count_stats() as stats:
+            self.assert_errno(errno.EACCES, self.read_through, path)
+        stats.assert_called_once()
+        self.assertEqual(reserved, [cached])
+        # A read denial is never cleared, so keeping it asks for no descriptor.
+        self.assertEqual(refused, [])
+        self.assertEqual(self.fs._stale_witnesses, {})
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        self.assertEqual(cached.read_bytes(), b"cached")
+
     def test_discard_clears_a_volatile_mark_without_removing_an_absent_xattr(self):
         from storage.cache_metadata import STALE_LAST_GOOD_XATTR
 
@@ -4443,6 +4662,173 @@ class TestRefreshRound5(RevalidateTestBase):
         self.assertEqual(cached.read_bytes(), b"replacement")
         self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
         self.assertEqual(self.fs._stale_witnesses, {})
+
+    def test_a_canonical_truncating_open_records_its_discard(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        state = self.fs.state_manager
+        record_dirty = self.fs._mark_cache_file_dirty
+        cases = (
+            ("stale", os.O_WRONLY, b"1", False),
+            ("read-denied", os.O_WRONLY, STALE_READ_DENIED, False),
+            ("read-only-handle", os.O_RDONLY, b"1", False),
+            ("unmarked-online", os.O_RDWR, None, True),
+        )
+        for name, access, mark, online in cases:
+            with self.subTest(name=name):
+                path = "/" + name
+                self.member.set_available(True)
+                self.rewrite_member(name, b"original")
+                self.assertEqual(self.read_through(path), b"original")
+                cached = self.cache_dir / name
+                clean = state.get_file_metadata(path)
+                self.assertEqual((clean.sync_status, clean.size), (SyncStatus.CLEAN, 8))
+                if mark is not None:
+                    os.setxattr(cached, STALE_LAST_GOOD_XATTR, mark)
+                self.member.set_available(online)
+                recorded = []
+
+                def record(canonical_path, cache_path):
+                    # After the truncation and the marker's retirement, with
+                    # the descriptor lock released.
+                    recorded.append((canonical_path, cache_path, cached.stat().st_size,
+                                     STALE_LAST_GOOD_XATTR in os.listxattr(cached),
+                                     self.fs._fd_lock.locked()))
+                    return record_dirty(canonical_path, cache_path)
+
+                with patch.object(self.fs, "_mark_cache_file_dirty", side_effect=record), \
+                        patch.object(self.fs.sync_manager, "queue_sync") as sync:
+                    fh = self.fs.open(path, access | os.O_TRUNC)
+                    try:
+                        # Nothing is written through the handle: the open
+                        # itself is the modification, recorded before it returns.
+                        local = cached.stat()
+                        row = state.get_file_metadata(path)
+                        self.assertEqual(
+                            (row.sync_status, row.size, row.last_modified, row.dirty_generation),
+                            (SyncStatus.DIRTY, 0, local.st_mtime, clean.dirty_generation + 1))
+                        mirrored = read_cache_metadata(cached)
+                        self.assertEqual(mirrored.sync_status, SyncStatus.DIRTY)
+                        self.assertFalse(mirrored.is_stale_for(local.st_size, local.st_mtime))
+                        self.assertEqual(recorded, [(path, cached, 0, False, False)])
+                        sync.assert_not_called()
+                    finally:
+                        self.fs.release(path, fh)
+                    sync.assert_called_once_with(path, priority=100)
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(cached.read_bytes(), b"")
+                self.assertEqual(self.fs._stale_witnesses, {})
+        # Nothing is left for a later heal to find.
+        self.assertEqual(self.fs.sweep_stale_cache_metadata(), 0)
+
+    def test_a_truncating_open_that_cannot_record_its_discard_fails_and_is_healed(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, b"1")
+        self.member.set_available(False)
+        state = self.fs.state_manager
+        clean = state.get_file_metadata(path)
+        real_close = self.fs._close_file_descriptor
+        closed = []
+
+        def record_close(fh, fd, **kwargs):
+            closed.append((fh, fd, os.fstat(fd)))
+            return real_close(fh, fd, **kwargs)
+
+        with patch.object(self.fs.cache_manager, "mark_file_dirty",
+                          side_effect=OSError(errno.EIO, "index write failed")) as record, \
+                patch.object(self.fs, "_close_file_descriptor", side_effect=record_close), \
+                patch.object(self.fs.sync_manager, "queue_sync") as sync:
+            self.assert_errno(errno.EIO, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+        record.assert_called_once_with(path, cached)
+        sync.assert_not_called()
+
+        # The open is refused and leaves no handle. Its truncation happened.
+        (attempt_fh, attempt_fd, opened), = closed
+        self.assertEqual((opened.st_dev, opened.st_ino), (cached.stat().st_dev, cached.stat().st_ino))
+        self.assertEqual(self.fs._fd_map, {})
+        try:
+            current = os.fstat(attempt_fd)
+        except OSError as exc:
+            self.assertEqual(exc.errno, errno.EBADF)
+        else:
+            self.assertFalse(os.path.samestat(current, opened))
+        self.assertEqual(cached.read_bytes(), b"")
+        self.assertNotIn(STALE_LAST_GOOD_XATTR, os.listxattr(cached))
+        row = state.get_file_metadata(path)
+        self.assertEqual((row.sync_status, row.size, row.dirty_generation),
+                         (SyncStatus.CLEAN, 8, clean.dirty_generation))
+
+        # The unrecorded change is a lost write: the next open records it
+        # and its close queues the sync.
+        with patch.object(self.fs.sync_manager, "queue_sync") as sync:
+            self.assertEqual(self.read_through(path), b"")
+        sync.assert_called_once_with(path, priority=100)
+        row = state.get_file_metadata(path)
+        self.assertEqual((row.sync_status, row.size, row.dirty_generation),
+                         (SyncStatus.DIRTY, 0, clean.dirty_generation + 1))
+        self.assertEqual(self.fs._stale_witnesses, {})
+
+    def test_a_truncating_open_that_discards_nothing_records_nothing(self):
+        from storage.cache_metadata import STALE_LAST_GOOD_XATTR, STALE_READ_DENIED
+
+        path = "/live.log"
+        self.rewrite_member("live.log", b"original")
+        self.assertEqual(self.read_through(path), b"original")
+        cached = self.cache_dir / "live.log"
+        os.setxattr(cached, STALE_LAST_GOOD_XATTR, STALE_READ_DENIED)
+        self.member.set_available(False)
+        state = self.fs.state_manager
+        clean = state.get_file_metadata(path)
+        baseline_mtime = cached.stat().st_mtime_ns
+
+        with patch.object(self.fs.cache_manager, "mark_file_dirty") as record, \
+                patch.object(self.fs.sync_manager, "queue_sync") as sync:
+            # Refused before the truncation: these flags would read the denied bytes.
+            self.assert_errno(errno.EACCES, self.fs.open, path, os.O_RDWR | os.O_TRUNC)
+            # Admitted, and the truncation itself fails.
+            with patch.object(os, "ftruncate", side_effect=OSError(errno.EIO, "discard failed")) as discard:
+                self.assert_errno(errno.EIO, self.fs.open, path, os.O_WRONLY | os.O_TRUNC)
+            discard.assert_called_once()
+        record.assert_not_called()
+        sync.assert_not_called()
+        self.assertEqual(self.fs._fd_map, {})
+        self.assertEqual(cached.read_bytes(), b"original")
+        self.assertEqual(cached.stat().st_mtime_ns, baseline_mtime)
+        self.assertEqual(os.getxattr(cached, STALE_LAST_GOOD_XATTR), STALE_READ_DENIED)
+        row = state.get_file_metadata(path)
+        self.assertEqual((row.sync_status, row.size, row.dirty_generation),
+                         (SyncStatus.CLEAN, 8, clean.dirty_generation))
+        self.assertEqual(self.fs.sweep_stale_cache_metadata(), 0)
+
+    def test_a_truncating_open_of_a_conflict_view_leaves_the_canonical_row_alone(self):
+        path, view_path = "/f.txt", "/f.txt.member"
+        source = self.rewrite_member("f.txt", b"member bytes")
+        self.assertEqual(self.read_through(path), b"member bytes")
+        canonical = self.cache_dir / "f.txt"
+        view = self.fs.cache_manager.get_cache_path(view_path)
+        state = self.fs.state_manager
+        clean = state.get_file_metadata(path)
+
+        with patch.object(self.fs.cache_manager, "mark_file_dirty") as record:
+            fh = self.fs.open(view_path, os.O_WRONLY | os.O_TRUNC)
+            try:
+                # A view's change is pending for its member, by its own record.
+                self.assertEqual(view.read_bytes(), b"")
+                self.assertEqual(self.fs._view_pending, {(str(view), view.stat().st_ino): 1})
+                row = state.get_file_metadata(path)
+                self.assertEqual(
+                    (row.sync_status, row.size, row.last_modified, row.dirty_generation),
+                    (clean.sync_status, clean.size, clean.last_modified, clean.dirty_generation))
+            finally:
+                self.fs.release(view_path, fh)
+        record.assert_not_called()
+        self.assertEqual(source.read_bytes(), b"")
+        self.assertEqual(canonical.read_bytes(), b"member bytes")
 
     def test_witness_cleanup_after_eviction_and_unmount(self):
         path = "/live.log"
