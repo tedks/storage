@@ -2636,7 +2636,12 @@ class StorageFS(Operations):
             remembered = witness.mark if witness is not None else None
             # No mutation is needed in the common case. If the name now
             # belongs to a marked inode, the final descriptor gate sees it.
-            if remembered is None and self._read_stale_mark(cache_path) is None:
+            named = self._read_stale_mark(cache_path) if remembered is None else None
+            if remembered is None and named is None:
+                return
+            if STALE_READ_DENIED in (remembered, named):
+                # A read denial is never cleared here. Keeping one opens no
+                # descriptor, so it cannot fail for want of one.
                 return
             with self._verified_cache_metadata(cache_path, key) as (fd, _):
                 durable = self._read_stale_mark(fd)
