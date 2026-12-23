@@ -646,9 +646,8 @@ class StorageFS(Operations):
         _fd_lock across its os.open and registration. Nothing under
         _fd_lock takes the index or cache lock: every other _fd_lock section
         touches only the descriptor table and raw fd calls, and
-        _invalidate_file_cache nests its _fd_lock section inside the index
-        lock and takes the cache lock only after releasing both. So the
-        order cache lock, index lock, _fd_lock has no inversion.
+        _invalidate_file_cache takes the same order: cache lock, index
+        lock, _fd_lock.
         """
         with self._fd_lock:
             # A copy being refreshed in place is the fallback until the
@@ -763,9 +762,10 @@ class StorageFS(Operations):
         can get a descriptor in between either (open() takes _fd_lock across
         its os.open and registration). The path's listing attributes are
         forgotten before the unlink. A verified refresh repairs its row
-        before unlink, and a lost local write is marked dirty and kept. The
-        cache lock is taken only after the index lock is released, keeping the
-        order cache lock, index lock, _fd_lock.
+        before unlink, and a lost local write is marked dirty and kept.
+        The allocator locks stay outside the index and descriptor locks so
+        a scan or grant cannot miss the charge of a reader-held inode as its
+        last name is removed.
 
         The checksum records for the path go whether or not it is cached, is
         dirty or has a writer open: they describe the members, which changed.
@@ -788,7 +788,7 @@ class StorageFS(Operations):
         if regular_file_stat(cache_path) is None:
             return
 
-        with self.state_manager.metadata_lock:
+        with self.cache_manager.cache_invalidation(), self.state_manager.metadata_lock:
             # For canonical paths, check metadata directly.
             # For suffixed paths, check the canonical metadata.
             meta = self.state_manager.get_file_metadata(canonical_path)
@@ -797,6 +797,7 @@ class StorageFS(Operations):
 
             stale = False
             with self._fd_lock:
+                ordinary_fds = []
                 for entry in self._fd_map.values():
                     # Check both the suffixed virtual_path and canonical_path
                     # since open() may use either.
@@ -806,6 +807,7 @@ class StorageFS(Operations):
                         continue
                     if (entry.flags & os.O_ACCMODE) != os.O_RDONLY:
                         return
+                    ordinary_fds.append(entry.real_fd)
                 try:
                     st = os.lstat(str(cache_path))
                     if expected_inode is not None and (st.st_dev, st.st_ino) != expected_inode:
@@ -825,10 +827,17 @@ class StorageFS(Operations):
                         except OSError as repair_error:
                             return repair_error
                     if not stale:
+                        readers = []
+                        if st.st_nlink == 1:
+                            identity = st.st_dev, st.st_ino
+                            for fd in ordinary_fds:
+                                opened = os.fstat(fd)
+                                if (opened.st_dev, opened.st_ino) == identity:
+                                    readers.append(fd)
                         # Before the unlink: no getattr may find the copy
                         # gone and its name still in the parent's listing.
                         self._forget_cached_copy_attrs(virtual_path)
-                        cache_path.unlink()
+                        self.cache_manager.unlink_invalidated_file(cache_path, st, readers)
                         self._reap_stale_inode(st)
                 except FileNotFoundError:
                     return
@@ -849,8 +858,6 @@ class StorageFS(Operations):
                     meta.size = 0
                     meta.last_modified = 0.0
                     self.state_manager.set_file_metadata(meta)
-        if not stale:
-            self.cache_manager.mark_cache_size_dirty()
 
     def _forget_checksums(self, paths: Set[str], subtree: bool = False,
                           *, require_persisted: bool = False):
