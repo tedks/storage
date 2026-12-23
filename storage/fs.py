@@ -2460,7 +2460,13 @@ class StorageFS(Operations):
         return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
     def _last_good_mark(self, cache_path: Path) -> Optional[bytes]:
-        """Read the persisted or remembered restriction for the named inode."""
+        """Read the persisted or remembered restriction for the named inode.
+
+        A remembered read denial needs no descriptor to be enforced. When
+        the lookup's own descriptor cannot be opened because the process or
+        the system has none left, that denial is returned instead of the
+        exhaustion. Any other failure of the lookup is raised as itself.
+        """
         with self._member_checks_lock:
             key = self._stale_inode_key(cache_path)
             if key is None:
@@ -2468,7 +2474,20 @@ class StorageFS(Operations):
             witness = self._stale_witnesses.get(key)
             if witness is None or (witness.mark is None and not witness.discarded_marks):
                 return self._read_stale_mark(cache_path)
-            with self._verified_cache_metadata(cache_path, key) as (fd, _):
+            with contextlib.ExitStack() as metadata:
+                try:
+                    fd, _ = metadata.enter_context(self._verified_cache_metadata(cache_path, key))
+                except OSError as exc:
+                    if (exc.errno in (errno.EMFILE, errno.ENFILE)
+                            and witness.mark == STALE_READ_DENIED and not witness.discarded_marks):
+                        # The witness pins the inode this name was just seen
+                        # to hold. With a read denial remembered and no
+                        # discard waiting to retire it, a lookup that reads
+                        # the marker can only answer read-denied
+                        # (_bound_stale_mark). Writing the marker waits for
+                        # a lookup that gets its descriptor.
+                        return STALE_READ_DENIED
+                    raise
                 return self._bound_stale_mark(cache_path, fd, witness)
 
     def _bound_stale_mark(self, cache_path: Path, fd: int, witness: Optional[StaleWitness]) -> Optional[bytes]:
