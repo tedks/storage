@@ -44,6 +44,7 @@ let diagnostic = function
   | Unix.EISDIR -> "EISDIR"
   | Unix.ENOTDIR -> "ENOTDIR"
   | Unix.ELOOP -> "ELOOP"
+  | Unix.EEXIST -> "EEXIST"
   | Unix.EINVAL -> "EINVAL"
   | err -> Unix.error_message err
 
