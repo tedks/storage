@@ -5,8 +5,8 @@ type: feature
 component: default
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: in_progress
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-12-24T17:45:45-00:00
 references: []
 log_events:
@@ -18,3 +18,8 @@ log_events:
   who: Ted Smith
   what: started
   comment: ""
+- time: 2026-12-24T18:03:08-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: 'Landed #229 fca5c673 with disposable FUSE and StorageFS parity. Four nits
+    tracked separately in ocaml-scratch-parity.'
