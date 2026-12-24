@@ -48,6 +48,21 @@ py_test(
 )
 
 py_test(
+    name = "checked_read_parity_test",
+    srcs = ["read_differential_test.py"],
+    args = ["--ocaml-binary=$(rootpath //ocaml/storage_read:storage_read_checked)"],
+    data = ["//ocaml/storage_read:storage_read_checked"],
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    legacy_create_init = 0,
+    main = "read_differential_test.py",
+    tags = [
+        "manual",
+        "no-remote",
+    ],
+    deps = [":read_fixture"],
+)
+
+py_test(
     name = "directory_error_test",
     srcs = ["directory_error_test.py"],
     args = ["$(rootpath //ocaml/storage_read:failing_listing)"],

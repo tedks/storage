@@ -32,23 +32,25 @@ let stat root path = snd (walk (directory root) path)
 (* The pinned Unix.readdir reports a null result as End_of_file even
    on a mid-scan I/O failure. Use only healthy fixture directories until
    we have an errno-aware iterator (issue #220). *)
-let names path =
+let names next path =
   let dir = Unix.opendir path in
   let rec collect acc =
-    match Unix.readdir dir with
+    match next dir with
     | "." | ".." -> collect acc
     | name -> collect (name :: acc)
     | exception End_of_file -> List.rev acc
   in
   Fun.protect ~finally:(fun () -> Unix.closedir dir) (fun () -> collect [])
 
-let listdir root path =
+let listdir_using next root path =
   (* LocalBackend checks exists/is_dir before listdir. Invalid roots and
      errors from the listing itself must still surface. *)
   let base = directory root in
   match walk base path with
-  | real, st -> if st.st_kind = Unix.S_DIR then names real else []
+  | real, st -> if st.st_kind = Unix.S_DIR then names next real else []
   | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> []
+
+let listdir = listdir_using Unix.readdir
 
 let check_range path offset count =
   if offset < 0L || count < 0 then fail Unix.EINVAL "read" path
