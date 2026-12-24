@@ -44,3 +44,13 @@ test_suite(
         ":replica_union_test",
     ],
 )
+
+compile_program(
+    name = "failing_listing",
+    srcs = READ_MODULES + [
+        "inject_readdir_error.c",
+        "storage_read.ml",
+    ],
+    linkopts = ["-ccopt", "-Wl,--wrap=readdir64"],
+    test_binary = True,
+)

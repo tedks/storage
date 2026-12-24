@@ -2,7 +2,7 @@
 
 load("@bazel_skylib//rules:native_binary.bzl", "native_binary", "native_test")
 
-def compile_program(name, srcs, test = False):
+def compile_program(name, srcs, test = False, test_binary = False, linkopts = []):
     """Compile the listed basenames in dependency order, entry point last."""
     tags = ["manual", "no-remote"]
 
@@ -14,7 +14,7 @@ def compile_program(name, srcs, test = False):
         outs = [name + ".bin"],
         executable = True,
         tags = tags,
-        testonly = test,
+        testonly = test or test_binary,
         cmd = """
             export PATH="$${STORAGE_OCAML_PATH:?Use nix develop .#ocaml and --action_env=STORAGE_OCAML_PATH}"
             out="$$PWD/$@"
@@ -22,7 +22,7 @@ def compile_program(name, srcs, test = False):
             trap 'rm -rf -- "$$work"' EXIT
             cp $(SRCS) "$$work/"
             cd "$$work"
-            ocamlopt -I +unix unix.cmxa -o "$$out" """ + " ".join(srcs),
+            ocamlopt -I +unix unix.cmxa -o "$$out" """ + " ".join(srcs + linkopts),
     )
 
     if test:
@@ -37,6 +37,7 @@ def compile_program(name, srcs, test = False):
             name = name,
             src = ":" + name + "_compile",
             out = name,
+            testonly = test_binary,
             tags = tags,
             visibility = ["//visibility:public"],
         )

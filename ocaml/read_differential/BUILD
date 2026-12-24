@@ -46,3 +46,11 @@ py_test(
     ],
     deps = [":read_fixture"],
 )
+
+py_test(
+    name = "directory_error_test",
+    srcs = ["directory_error_test.py"],
+    args = ["$(rootpath //ocaml/storage_read:failing_listing)"],
+    data = ["//ocaml/storage_read:failing_listing"],
+    tags = ["manual", "no-remote"],
+)
