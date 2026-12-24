@@ -19,7 +19,8 @@ The shell supplies the native compiler, its Unix library and linker from
 the locked Nix packages. Passing `STORAGE_OCAML_PATH` includes the tool
 paths in Bazel's action key. Builds and tests run locally. The targets
 are marked `manual`, so `//...` and the existing gates need no OCaml
-installation.
+installation. The default gates also exclude the Python characterization.
+Run the [read comparison](read_differential/README.md#tests) separately.
 
 Keep the flat source lists in dependency order with each interface
 before its implementation and the entry point last. Each compilation

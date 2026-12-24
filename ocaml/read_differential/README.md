@@ -1,6 +1,6 @@
 # Checking the local read slice
 
-`storage_read` is a standalone probe for **disposable, immutable local
+`storage_read` is a standalone probe for **healthy, disposable, immutable local
 directories**. Supply one to 128 distinct, existing replica roots in member
 order. Use only regular files and directories. Keep the tree unchanged for
 the whole invocation. Component checks and file opens are separate operations,
@@ -24,14 +24,21 @@ storage_read read PATH OFFSET COUNT ROOT...
   integer and COUNT is at most 16 MiB (16777216 bytes).
 - Success exits 0. Invalid arguments print usage on stderr and exit 2.
   Filesystem errors print a diagnostic on stderr and exit 1. A missing
-  read reports `ENOENT`, a directory read reports `EISDIR`.
+  read reports `ENOENT`, a directory read reports `EISDIR`, and a read
+  below a regular file reports `ENOTDIR`. Diagnostics omit paths to
+  keep filenames private.
 - Multiple holders of a regular file or a file/directory collision cause
   `EEXIST` at the requested name or among a listing's visible children.
   Lookup checks ancestors as well. A missing replica root or an inconclusive
-  probe fails the operation, even if another member answers. The probe
-  has no index, verified checksums
-  or conflict views. It sorts bytes, so comparisons with Python's text
+  stat fails the operation, even if another member answers. Repeating
+  a root can therefore yield `EEXIST` for a single file. The probe has
+  no index, verified checksums or conflict views. It sorts bytes, so comparisons with Python's text
   order assume UTF-8 names.
+
+Directory iteration assumes successful reads after opening the directory.
+The pinned OCaml runtime can treat a mid-scan I/O failure as EOF, omitting
+entries or concealing a collision. Do not rely on these listings to confirm
+absence on fallible storage. Issue #220 tracks error-aware iteration.
 
 ## Tests
 

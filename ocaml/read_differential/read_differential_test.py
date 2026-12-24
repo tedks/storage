@@ -45,6 +45,9 @@ class Differential(read_fixture.ReadCases):
         self.compare(["read", "/link/z", "0", "4"], b"", errno.ELOOP)
         self.compare(["list", "/link"], b"", errno.ELOOP)
 
+    def test_regular_ancestor(self):
+        self.compare(["read", "/bulk/child", "0", "1"], b"", errno.ENOTDIR)
+
     def test_usage(self):
         usage = (b"usage: storage_read list PATH ROOT...\n"
                  b"       storage_read read PATH OFFSET COUNT ROOT...\n")

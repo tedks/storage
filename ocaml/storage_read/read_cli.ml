@@ -46,6 +46,10 @@ let diagnostic = function
   | Unix.ELOOP -> "ELOOP"
   | Unix.EEXIST -> "EEXIST"
   | Unix.EINVAL -> "EINVAL"
+  | Unix.EACCES -> "EACCES"
+  | Unix.EIO -> "EIO"
+  | Unix.EHOSTUNREACH -> "EHOSTUNREACH"
+  | Unix.ENAMETOOLONG -> "ENAMETOOLONG"
   | err -> Unix.error_message err
 
 let run args =

@@ -48,6 +48,20 @@ class ReadCases(unittest.TestCase):
                 self.assertEqual(names, expected)
                 self.compare(["list", path], b"".join(os.fsencode(n) + b"\0" for n in names))
 
+    def test_internal_names(self):
+        hidden = {".storage.rsync-tmp", ".storage.repairs", ".storage.control.sock",
+                  ".storage.mount.x", "x.storage.partial"}
+        visible = {".storage.rsync-tmpx", ".storage.repairsx", ".storage.control.sockx",
+                   ".storage.mount", "x.storage.partialx"}
+        for path in ("/", "/shared"):
+            parent = self.roots[0] / path.lstrip("/")
+            for name in hidden | visible:
+                (parent / name).touch()
+            names = [n for n in self.fs.readdir(path, None) if n not in (".", "..")]
+            self.assertFalse(hidden.intersection(names))
+            self.assertTrue(visible.issubset(names))
+            self.compare(["list", path], b"".join(os.fsencode(n) + b"\0" for n in names))
+
     def test_read(self):
         for path, offset, count, expected in [
             ("/shared/z", 0, 4, b"left"),

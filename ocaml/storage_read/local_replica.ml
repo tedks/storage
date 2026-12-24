@@ -29,6 +29,9 @@ let directory root =
 
 let stat root path = snd (walk (directory root) path)
 
+(* The pinned Unix.readdir reports a null result as End_of_file even
+   on a mid-scan I/O failure. Use only healthy fixture directories until
+   we have an errno-aware iterator (issue #220). *)
 let names path =
   let dir = Unix.opendir path in
   let rec collect acc =

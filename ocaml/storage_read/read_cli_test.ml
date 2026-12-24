@@ -5,6 +5,7 @@ let check args expected =
     failwith ("unexpected parse of " ^ String.concat " " (List.map (Printf.sprintf "%S") args))
 
 let () =
+  if diagnostic Unix.EIO <> "EIO" then failwith "expected symbolic EIO";
   let read off len = ["read"; "/a"; off; len; "/b"; "/c"] in
   check ["list"; "/"; "/b"; "/a"] (Some (List_dir ("/", ["/b"; "/a"])));
   check (read "000" "0") (Some (Read ("/a", 0L, 0, ["/b"; "/c"])));
