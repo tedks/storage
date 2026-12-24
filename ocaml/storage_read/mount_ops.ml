@@ -13,7 +13,7 @@ include (struct
     scratch : scratch option;
     point : string;
     roots : string list;
-    readers : (int, file) Hashtbl.t;
+    files : (int, file) Hashtbl.t;
     mutable last_handle : int;
     mutable stopped : bool;
   }
@@ -34,7 +34,7 @@ include (struct
       invalid_arg "duplicate member";
     if Local_replica.names next point <> [] then
       invalid_arg "the mountpoint must be empty";
-    { scratch = None; point; roots; readers = Hashtbl.create 16; last_handle = 0; stopped = false }
+    { scratch = None; point; roots; files = Hashtbl.create 16; last_handle = 0; stopped = false }
 
   let prepare_scratch target member =
     let state = prepare target [member] in
@@ -53,8 +53,8 @@ include (struct
     Hashtbl.iter (fun _ { reader; _ } ->
         (* No release caller remains. A close failure must not strand others. *)
         try Reader.close_reader reader with Unix.Unix_error _ -> ())
-      state.readers;
-    Hashtbl.clear state.readers
+      state.files;
+    Hashtbl.clear state.files
 
   let call state f =
     if state.stopped then Error Unix.EBADF
@@ -112,7 +112,8 @@ include (struct
       | Some scratch -> scratch in
     let path = Path.name (Path.parse path) in
     if path = "/" then fail Unix.EISDIR;
-    if Filename.dirname path <> "/" then fail Unix.ENOENT;
+    if Filename.dirname path <> "/" || not (Replica_union.visible (Filename.basename path))
+    then fail Unix.ENOENT;
     let real = Filename.concat scratch.root path in
     let flags = match access with
       | Read -> Unix.O_RDONLY | Write -> Unix.O_WRONLY | Both -> Unix.O_RDWR in
@@ -151,7 +152,7 @@ include (struct
                 writer = if access = Read then None else Some fd }
             with exn -> Unix.close fd; raise exn
           end in
-        (try Hashtbl.add state.readers handle file with exn ->
+        (try Hashtbl.add state.files handle file with exn ->
            Reader.close_reader file.reader; raise exn);
         state.last_handle <- handle;
         handle)
@@ -160,17 +161,17 @@ include (struct
 
   let with_handle state handle f =
     call state (fun () ->
-        match Hashtbl.find_opt state.readers handle with
+        match Hashtbl.find_opt state.files handle with
         | None -> raise (Unix.Unix_error (Unix.EBADF, "handle", ""))
-        | Some reader -> f reader)
+        | Some file -> f file)
 
   let fgetattr state handle =
-    with_handle state handle (fun reader ->
-        Reader.reader_stats reader.reader)
+    with_handle state handle (fun file ->
+        Reader.reader_stats file.reader)
 
   let read state handle offset count =
-    with_handle state handle (fun reader ->
-        Reader.read_range reader.reader offset count)
+    with_handle state handle (fun file ->
+        Reader.read_range file.reader offset count)
 
   let writer file = match file.writer with
     | Some fd -> fd
@@ -195,12 +196,12 @@ include (struct
     with_handle state handle (fun file -> Unix.LargeFile.ftruncate (writer file) length)
 
   let fsync state handle =
-    with_handle state handle (fun file -> Option.iter Unix.fsync file.writer)
+    with_handle state handle (fun file -> Reader.sync file.reader)
 
   let release state handle =
-    with_handle state handle (fun reader ->
-        Hashtbl.remove state.readers handle;
-        Reader.close_reader reader.reader)
+    with_handle state handle (fun file ->
+        Hashtbl.remove state.files handle;
+        Reader.close_reader file.reader)
 end : sig
   type t
   type access = Read | Write | Both

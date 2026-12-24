@@ -110,3 +110,32 @@ directories remain for inspection.
   metadata caching. The server uses direct I/O and serial callbacks.
 * Only local members are supported. No caching, writes, replication,
   repair, network backends, or desktop notifications are enabled.
+
+### Disposable write exercise
+
+The default command above stays read-only. For a separate, single-user
+exercise, run the following in the foreground as an unprivileged user.
+
+```sh
+base=$(mktemp -d)
+mkdir -m 700 "$base/view" "$base/scratch"
+echo "$base"
+bazel-bin/ocaml/storage_read/storage_mount --scratch "$base/view" "$base/scratch"
+```
+
+From another terminal set `base` to the printed directory. Try
+`printf abc > "$base/view/example"`, append with `printf d >> "$base/view/example"`,
+then run `fusermount -u "$base/view"`. The bytes remain in
+`"$base/scratch/example"`. Use a fresh empty directory for another run.
+
+This mode accepts one empty, owned 0700 backing directory. Keep it private
+and exclusively under this process's control for its lifetime, with stable
+trusted ancestors and no aliases or other mounts. Identity checks catch a
+changed leaf on writable reopen but cannot prevent concurrent namespace
+changes or inode number reuse. Only create regular files directly in the
+root. Internal names are refused and create permissions are limited to
+owner read/write. Supported operations include read, positional write,
+append, truncate, file fsync and reopen. Direct writes affect the backing
+file immediately. There is no directory durability guarantee, rename,
+unlink, replication, cache or recovery protocol. This is a disposable
+local test mode only.

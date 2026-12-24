@@ -69,6 +69,7 @@ end) : sig
   val open_reader : string -> string -> reader
   val close_reader : reader -> unit
   val with_reader : string -> string -> (reader -> 'a) -> 'a
+  val sync : reader -> unit
   val reader_stats : reader -> Stat.t
   val read_range : reader -> int64 -> int -> string
 end = struct
@@ -98,6 +99,7 @@ end = struct
     | None -> fail Unix.EBADF "reader" reader.path
     | Some fd -> fd
 
+  let sync reader = Unix.fsync (descriptor reader)
   let reader_stats reader = Stat.fstat (descriptor reader)
 
   (* Serialized calls only. Seek for each nonempty range, even after EOF.
