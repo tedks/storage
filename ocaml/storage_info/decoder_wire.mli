@@ -1,4 +1,4 @@
-(** What the xattr/YAML decoder adapter writes: one record per requested path.
+(** What the xattr/YAML decoder adapter writes: one record per visited path, through the first exception.
 
     The slice does not read extended attributes or parse YAML. It asks the
     adapter, which runs the Python implementation's own decoder, and parses

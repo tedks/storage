@@ -3,7 +3,7 @@
 The OCaml `storage info` slice does not read extended attributes or parse
 YAML itself. It runs this adapter with the paths it wants decoded, in the
 order `get_inherited_config` would ask for them, and reads one record per
-path from stdout. Each path goes through
+visited path from stdout, stopping at the first exception. Each path goes through
 `storage.file_config.get_file_config` unchanged, so absence, YAML decoding
 and FileConfig construction are the Python implementation's own.
 
@@ -28,7 +28,7 @@ different dict keys can therefore both be "o" with the same name; every
 other key is distinct on the wire because it is distinct in the dict.
 
 Nothing is written to stderr on success, and nothing but paths is read
-from the command line. The exit status is 0 when every path got a record.
+from the command line. The exit status is 0 after all paths or the first E record.
 """
 
 import sys
@@ -141,7 +141,10 @@ def main(argv) -> int:
     out = sys.stdout.buffer
     out.write(HEADER)
     for raw in argv:
-        out.write(record_for(raw) + b"\n")
+        record = record_for(raw)
+        out.write(record + b"\n")
+        if record.startswith(b"E"):
+            break
     out.flush()
     return 0
 

@@ -158,6 +158,12 @@ class CommandLine(unittest.TestCase):
         status, output, errors = self.run_main(["t/a", "t"], return_value=None)
         self.assertEqual((status, output, errors), (0, b"storage-info-wire 1\nA\nA\n", ""))
 
+    def test_stop_before_ancestors_after_decoder_exception(self):
+        lookup = mock.Mock(side_effect=[None, TypeError(), None])
+        status, output, errors = self.run_main(["t/a/b", "t/a", "t"], side_effect=lookup)
+        self.assertEqual((status, output, errors), (0, adapter.HEADER + b"A\nEs9:TypeError\n", ""))
+        self.assertEqual(lookup.call_count, 2)
+
     def test_no_paths(self):
         status, output, errors = self.run_main([], return_value=None)
         self.assertEqual((status, output, errors), (0, b"storage-info-wire 1\n", ""))

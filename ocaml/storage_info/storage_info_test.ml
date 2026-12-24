@@ -669,6 +669,11 @@ let () =
   failed "the decoder adapter breaks the format" 71
     (slice "decoder adapter: the stream does not start with the version 1 header")
     (Storage_info.run (decoding (Ok "nonsense")) [ leaf ]);
+  failed "early decoder exception ends the walk" 1
+    (slice "invalid user.storage.config on t/a/b: the Python decoder raises TypeError")
+    (Storage_info.run
+       (decoding (Ok (stream [ Decoder_wire.Absent; Decoder_wire.Raised "TypeError" ])))
+       [ leaf ]);
   failed "the decoder adapter answers for too few paths" 71
     (slice "decoder adapter: 1 records for 4 paths")
     (Storage_info.run (decoding (Ok (stream [ Decoder_wire.Absent ]))) [ leaf ]);

@@ -137,7 +137,15 @@ let records world lookups =
         match Decoder_wire.parse stream with
         | Error what -> Error (decoder_failed what)
         | Ok parsed ->
-            if List.length parsed = List.length lookups then Ok parsed
+            let actual = List.length parsed and expected = List.length lookups in
+            (* An exception ends the Python inheritance walk. A short
+               response without that terminal record is a protocol error. *)
+            let stopped =
+              match List.rev parsed with
+              | Decoder_wire.Raised _ :: _ -> actual < expected
+              | _ -> false
+            in
+            if actual = expected || stopped then Ok parsed
             else
               Error
                 (decoder_failed
