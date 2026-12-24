@@ -1,0 +1,16 @@
+id: gh-224
+title: Prepare the OCaml info adapter for wider use
+desc: https://github.com/tedks/storage/issues/224
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-24T04:45:53-00:00
+references: []
+log_events:
+- time: 2026-12-24T04:45:53-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
