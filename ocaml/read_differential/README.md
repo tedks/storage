@@ -78,8 +78,9 @@ filesystem suitable for the Storage cache. Neither mounts FUSE. Each test
 creates its members, cache and SQLite index under TEST_TMPDIR, with sync and
 watchers off. The fixtures check `StorageFS.readdir` and
 `StorageFS.open/read/release` against known names and bytes, then compare
-the executable's exact stdout, stderr and exit status. Metadata comes from `LocalBackend.stat`. The directory-read
-error comes from `LocalBackend.read_file` directly. The standalone CLI contract checks cover
+the executable's exact stdout, stderr and exit status. Expected metadata
+comes from `LocalBackend.stat`. The directory-read error comes from
+`LocalBackend.read_file` directly. The standalone CLI contract checks cover
 ambiguous replicas, symlink traversal, missing roots, extreme EOF, reads
 beneath regular files, large streams, output failures and syntax errors.
 Those checks do not establish Python parity.

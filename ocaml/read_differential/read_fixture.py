@@ -100,6 +100,18 @@ class ReadCases(unittest.TestCase):
                 row = f"{kind} {mode:04o} {st.st_size} {st.st_mtime:.17g}\n"
                 self.compare(["stat", path], row.encode("ascii"))
 
+    def test_stat_fractional_seconds(self):
+        root = self.roots[1]
+        member = self.members[root.name]
+        for ns in (1_700_000_000_123_456_789, 1_700_000_000_999_999_999):
+            with self.subTest(ns=ns):
+                os.utime(root / "bulk", ns=(0, ns))
+                st = member.stat("/bulk")
+                self.assertEqual(st.st_mtime_ns, ns)
+                mode = stat.S_IMODE(st.st_mode)
+                row = f"file {mode:04o} {st.st_size} {st.st_mtime:.17g}\n"
+                self.compare(["stat", "/bulk"], row.encode("ascii"))
+
     def test_stat_errors(self):
         for path, error in [("/missing", errno.ENOENT), ("/bulk/x", errno.ENOTDIR)]:
             with self.assertRaises(OSError) as caught:
