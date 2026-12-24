@@ -489,46 +489,45 @@ class TestFSCoreIntegration(unittest.TestCase):
         return self.cache_dir / name
 
     def test_invalidation_lock_order(self):
-        """Index work under the index lock and never under _fd_lock; the cache lock after both.
-
-        Eviction takes the index lock, then _fd_lock; invalidation must do the
-        same, with the row read, the unlink and the index writes all inside
-        the index lock so no write can be recorded in between.
-        """
+        """Hold allocation through row changes and the unlink charge transfer."""
         self.fs.sync_manager.stop()
         self._clean_file("inv.txt")
         state = self.fs.state_manager
+        cache = self.fs.cache_manager
         index_lock = state.metadata_lock
         seen = []
-        originals = {
-            name: getattr(state, name)
-            for name in ("get_file_metadata", "remove_file_location", "set_file_metadata")
-        }
 
-        def spy(name):
+        def observe(name, fd_held):
+            self.assertTrue(cache.descriptor_accounting_lock.locked(), name)
+            self.assertTrue(cache._lock._is_owned(), name)
+            self.assertTrue(index_lock._is_owned(), name)
+            self.assertEqual(self.fs._fd_lock.locked(), fd_held, name)
+            seen.append(name)
+
+        def spy(owner, name, *, fd_held=False):
+            original = getattr(owner, name)
+
             def call(*args, **kwargs):
-                seen.append((name, index_lock._is_owned(), self.fs._fd_lock.locked()))
-                return originals[name](*args, **kwargs)
-            return call
+                observe(name, fd_held)
+                return original(*args, **kwargs)
 
-        with patch.object(state, "get_file_metadata", side_effect=spy("get_file_metadata")), \
-             patch.object(state, "remove_file_location", side_effect=spy("remove_file_location")), \
-             patch.object(state, "set_file_metadata", side_effect=spy("set_file_metadata")), \
-             patch.object(self.fs.cache_manager, "mark_cache_size_dirty",
-                          side_effect=lambda: seen.append(("mark_cache_size_dirty", index_lock._is_owned(), self.fs._fd_lock.locked()))):
-            self.fs._invalidate_file_cache("/inv.txt")
+            return patch.object(owner, name, side_effect=call)
+
+        guard = cache.cache_invalidation
+
+        def acquire_allocator_first():
+            self.assertFalse(index_lock._is_owned())
+            self.assertFalse(self.fs._fd_lock.locked())
+            return guard()
+
+        with patch.object(cache, "cache_invalidation", side_effect=acquire_allocator_first), \
+                spy(state, "get_file_metadata"), spy(state, "remove_file_location"), \
+                spy(state, "set_file_metadata"), spy(cache, "unlink_invalidated_file", fd_held=True):
+            self.assertIsNone(self.fs._invalidate_file_cache("/inv.txt"))
 
         self.assertFalse((self.cache_dir / "inv.txt").exists())
-        names = [name for name, _, _ in seen]
-        self.assertIn("get_file_metadata", names)
-        self.assertIn("remove_file_location", names)
-        self.assertIn("mark_cache_size_dirty", names)
-        for name, index_owned, fd_held in seen:
-            self.assertFalse(fd_held, name)
-            if name == "mark_cache_size_dirty":
-                self.assertFalse(index_owned, name)
-            else:
-                self.assertTrue(index_owned, name)
+        self.assertEqual(seen, ["get_file_metadata", "unlink_invalidated_file",
+                                "remove_file_location", "set_file_metadata"])
 
     def test_invalidation_keeps_a_file_written_after_its_clean_row(self):
         self.fs.sync_manager.stop()
