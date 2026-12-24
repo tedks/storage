@@ -107,6 +107,19 @@ class ReadCases(unittest.TestCase):
             self.assertEqual(caught.exception.errno, error)
             self.compare(["stat", path], b"", error)
 
+    def test_cat(self):
+        for path in ["/shared/é", "/shared/a\nb", "/bulk"]:
+            with self.subTest(path=path):
+                handle = self.fs.open(path, os.O_RDONLY)
+                data = bytearray()
+                try:
+                    while block := self.fs.read(path, 32768, len(data), handle):
+                        data.extend(block)
+                finally:
+                    self.fs.release(path, handle)
+                self.assertEqual(data, (self.roots[1] / path[1:]).read_bytes())
+                self.compare(["cat", path], bytes(data))
+
     def test_missing(self):
         with self.assertRaises(OSError) as caught:
             self.fs.open("/absent", os.O_RDONLY)

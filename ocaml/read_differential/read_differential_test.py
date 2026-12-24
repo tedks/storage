@@ -37,6 +37,18 @@ class Differential(read_fixture.ReadCases):
         self.compare(["list", "/"], b"", errno.ENOENT)
         self.compare(["read", "/bulk", "0", "1"], b"", errno.ENOENT)
 
+    def test_cat_large(self):
+        # More than one maximum range, with an unaligned tail.
+        data = bytes(range(256)) * 65536 + b"end"
+        (self.roots[1] / "large").write_bytes(data)
+        self.compare(["cat", "/large"], data)
+
+    def test_cat_errors(self):
+        self.compare(["cat", "/shared"], b"", errno.EISDIR)
+        self.compare(["cat", "/absent"], b"", errno.ENOENT)
+        (self.roots[0] / "bulk").touch()
+        self.compare(["cat", "/bulk"], b"", errno.EEXIST)
+
     def test_extreme_eof(self):
         for count in ("0", "1"):
             self.invoke(["read", "/bulk", str(2**63 - 1), count], 0, b"", b"")
@@ -52,6 +64,7 @@ class Differential(read_fixture.ReadCases):
     def test_usage(self):
         usage = (b"usage: storage_read list PATH ROOT...\n"
                  b"       storage_read stat PATH ROOT...\n"
+                 b"       storage_read cat PATH ROOT...\n"
                  b"       storage_read read PATH OFFSET COUNT ROOT...\n")
         for args in (["list", "/../shared"], ["read", "/bulk", "0", "16777217"],
                      ["read", "/bulk", "-1", "1"], ["list", "relative"]):
