@@ -26,6 +26,20 @@ class Differential(read_fixture.ReadCases):
         self.compare(["read", "/shared/z", "0", "4"], b"", errno.EEXIST)
         self.compare(["list", "/shared"], b"", errno.EEXIST)
 
+    def test_ambiguous_ancestor(self):
+        (self.roots[1] / "empty").write_bytes(b"other")
+        self.compare(["read", "/empty/file", "0", "1"], b"", errno.EEXIST)
+        self.compare(["list", "/empty/child"], b"", errno.EEXIST)
+
+    def test_missing_replica_root(self):
+        self.roots.append(self.roots[0] / "nonexistent")
+        self.compare(["list", "/"], b"", errno.ENOENT)
+        self.compare(["read", "/bulk", "0", "1"], b"", errno.ENOENT)
+
+    def test_extreme_eof(self):
+        for count in ("0", "1"):
+            self.invoke(["read", "/bulk", str(2**63 - 1), count], 0, b"", b"")
+
     def test_traversal_refusal(self):
         (self.roots[0] / "link").symlink_to("shared")
         self.compare(["read", "/link/z", "0", "4"], b"", errno.ELOOP)

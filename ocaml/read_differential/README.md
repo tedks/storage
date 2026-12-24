@@ -27,7 +27,9 @@ storage_read read PATH OFFSET COUNT ROOT...
   read reports `ENOENT`, a directory read reports `EISDIR`.
 - Multiple holders of a regular file or a file/directory collision cause
   `EEXIST` at the requested name or among a listing's visible children.
-  Keep ancestors unambiguous. The probe has no index, verified checksums
+  Lookup checks ancestors as well. A missing replica root or an inconclusive
+  probe fails the operation, even if another member answers. The probe
+  has no index, verified checksums
   or conflict views. It sorts bytes, so comparisons with Python's text
   order assume UTF-8 names.
 

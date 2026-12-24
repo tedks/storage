@@ -11,63 +11,86 @@ let visible = function
 
 let conflict path = raise (Unix.Unix_error (Unix.EEXIST, "replica_union", path))
 
-(* Like a cold kernel lookup, prefer a successful probe, then the first
-   concrete error over an unreachable member, then ENOENT. Never mask a
-   callback's path or symlink refusal. Inspect later holders too: without
-   verified checksums even equal-sized files are ambiguous. *)
-let resolve ~stat (roots : string list) path =
-  let rec loop found failure = function
+(* Only ENOENT rules out a holder. An unreadable member may conceal a
+   conflict, even when another member answers. Retain the Python preference
+   for a concrete error over EHOSTUNREACH. *)
+let select ~stat (roots : string list) path =
+  let rec loop found unreachable = function
     | [] ->
-        (match found, failure with
-         | Some choice, _ -> choice
-         | None, Some exn -> raise exn
-         | None, None -> raise (Unix.Unix_error (Unix.ENOENT, "resolve", path)))
+        (match unreachable with
+         | Some exn -> raise exn
+         | None -> List.rev found)
     | root :: rest ->
         match stat root path with
         | (st : Unix.LargeFile.stats) ->
             (match found with
-             | None -> loop (Some (root, st)) failure rest
-             | Some (_, first) ->
-                 if first.Unix.LargeFile.st_kind <> Unix.S_DIR
-                    || st.st_kind <> Unix.S_DIR then conflict path;
-                 loop found failure rest)
-        | exception Unix.Unix_error (Unix.ENOENT, _, _) -> loop found failure rest
-        | exception (Unix.Unix_error ((Unix.ELOOP | Unix.EINVAL), _, _) as exn) ->
-            raise exn
-        | exception (Unix.Unix_error _ as exn) ->
-            let failure =
-              match failure with
-              | None | Some (Unix.Unix_error (Unix.EHOSTUNREACH, _, _)) -> Some exn
-              | _ -> failure
-            in
-            loop found failure rest
+             | (_, prev) :: _ when prev.Unix.LargeFile.st_kind <> Unix.S_DIR
+                                   || st.st_kind <> Unix.S_DIR -> conflict path
+             | _ -> loop ((root, st) :: found) unreachable rest)
+        | exception Unix.Unix_error (Unix.ENOENT, _, _) when path <> "/" ->
+            loop found unreachable rest
+        | exception (Unix.Unix_error (Unix.EHOSTUNREACH, _, _) as exn) ->
+            loop found (Some exn) rest
   in
-  loop None None roots
+  loop [] None roots
+
+(* Validate the entire virtual path before probing even its first member.
+   LocalBackend joins with pathlib, so repeated separators, "." and trailing
+   slashes disappear. The local read subset also forbids ".." and links. *)
+let walk ~stat roots path =
+  let fail errno at = raise (Unix.Unix_error (errno, "lookup", at)) in
+  if Filename.is_relative path || String.contains path '\000' then
+    fail Unix.EINVAL path;
+  let parts = String.split_on_char '/' path in
+  if List.mem ".." parts then fail Unix.EINVAL path;
+  let ordinary root prefix =
+    let st : Unix.LargeFile.stats = stat root prefix in
+    match st.st_kind with
+    | Unix.S_REG | Unix.S_DIR -> st
+    | Unix.S_LNK -> fail Unix.ELOOP prefix
+    | _ -> fail Unix.EINVAL prefix
+  in
+  (* Distinguish confirmed absence and file prefixes from callback errors.
+     Only the former can safely produce an empty directory listing. *)
+  let rec descend candidates prefix remaining =
+    match select ~stat:ordinary candidates prefix with
+    | [] -> `Missing prefix
+    | ((_, st) as choice) :: _ as holders ->
+        let owners = List.map fst holders in
+        match remaining with
+        | [] -> `Found (prefix, choice, owners)
+        | _ when st.st_kind <> Unix.S_DIR -> `Not_directory prefix
+        | name :: rest -> descend owners (Filename.concat prefix name) rest
+  in
+  descend roots "/" (List.filter (fun name -> name <> "" && name <> ".") parts)
+
+let lookup ~stat roots path =
+  match walk ~stat roots path with
+  | `Missing at -> raise (Unix.Unix_error (Unix.ENOENT, "lookup", at))
+  | `Not_directory at -> raise (Unix.Unix_error (Unix.ENOTDIR, "lookup", at))
+  | `Found (_, choice, _) -> choice
+
+let resolve = lookup
 
 module Names = Map.Make (String)
 
-(* LocalBackend lists missing paths and non-directories as empty. As in
-   NamespaceService, merge successful listings, dropping synthetic dots
-   and internal artifacts. Only repeated names need child stats. *)
+(* LocalBackend lists missing paths and non-directories as empty. Every
+   confirmed directory must list successfully to rule out hidden conflicts.
+   Only repeated names need child stats. *)
 let listdir ~listdir ~stat roots path =
-  match resolve ~stat roots path with
-  | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> []
-  | _, st when st.st_kind <> Unix.S_DIR -> []
-  | _ ->
+  match walk ~stat roots path with
+  | `Missing _ | `Not_directory _ -> []
+  | `Found (_, (_, st), _) when st.st_kind <> Unix.S_DIR -> []
+  | `Found (path, _, owners) ->
       let add_member names root =
-        match listdir root path with
-        | exception (Unix.Unix_error ((Unix.ELOOP | Unix.EINVAL), _, _) as exn) ->
-            raise exn
-        | exception Unix.Unix_error _ -> names
-        | entries ->
-            List.fold_left (fun names name ->
-              if not (visible name) then names
-              else Names.update name (function
-                | None -> Some [root]
-                | Some owners -> Some (root :: owners)) names
-            ) names entries
+        List.fold_left (fun names name ->
+          if not (visible name) then names
+          else Names.update name (function
+            | None -> Some [root]
+            | Some members -> Some (root :: members)) names
+        ) names (listdir root path)
       in
-      let names = List.fold_left add_member Names.empty roots in
+      let names = List.fold_left add_member Names.empty owners in
       Names.bindings names |> List.map (fun (name, owners) ->
         (match owners with
          | _ :: _ :: _ ->
