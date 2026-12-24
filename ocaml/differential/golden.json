@@ -1,0 +1,799 @@
+{
+  "cases": {
+    "aliases_multiplied_in_a_field_that_is_not_printed": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "all_members_in_the_middle_sticks": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: -1\n"
+    },
+    "all_members_on_the_leaf": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: -1\n"
+    },
+    "all_members_on_the_top_ancestor": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: -1\n"
+    },
+    "ancestor_config_is_inherited": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 2\n"
+    },
+    "ansi_sequence_in_a_value": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n  Recompute command: make\n"
+    },
+    "ansi_sequence_in_an_extra_argument": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra argument ()\n",
+      "stdout": ""
+    },
+    "ansi_sequence_in_the_path": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/bold:\n  Replica count: 1\n"
+    },
+    "bad_help_before_an_unknown_option": {
+      "exit": 2,
+      "stderr": "Error: Option '--help' does not take a value.\n",
+      "stdout": ""
+    },
+    "child_of_dotdot_inherits_from_dotdot": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for ../x:\n  Replica count: 4\n"
+    },
+    "close_option_given_a_value_suggests_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --hel Did you mean --help?\n",
+      "stdout": ""
+    },
+    "close_option_suggests_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --hel Did you mean --help?\n",
+      "stdout": ""
+    },
+    "configure_all_members": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: -1\n"
+    },
+    "configure_writes_what_info_reads": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 3\n"
+    },
+    "count_beyond_the_native_range": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 4611686018427387904\n"
+    },
+    "custom_containing_itself": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'self': {'self': {...}}}\n"
+    },
+    "custom_date_value": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'when': datetime.date(2020, 1, 1)}\n"
+    },
+    "custom_empty_and_scalar_values": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'empty': '', 'list': [], 'dict': {}, 'none': None, 'zero': 0, 'negative': -3, 'flag': False}\n"
+    },
+    "custom_float_value": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'ratio': 0.5}\n"
+    },
+    "custom_integer_beyond_the_native_range": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'big': 123456789012345678901234567890}\n"
+    },
+    "custom_list": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "custom_merges_by_key_in_first_seen_order": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'b': 1, 'a': 'z', 'c': [1, 'two'], 'd': {'e': None, 'f': True}}\n"
+    },
+    "custom_nested_keys_of_other_types": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'k': {1: 'b', None: 'c'}}\n"
+    },
+    "custom_non_ascii_value": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'name': '\u00e9'}\n"
+    },
+    "custom_non_string_key": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {1: 'a'}\n"
+    },
+    "custom_string_quoting": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Custom config: {'single': \"it's\", 'both': 'it\\'s \"q\"', 'double': 'say \"q\"', 'slash': 'a\\\\b', 'control': 'tab\\there\\nline\\rcr\\x01\\x7f'}\n"
+    },
+    "dangling_symlink": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 'dangling' does not exist.\n",
+      "stdout": ""
+    },
+    "dash_and_equals": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -=\n",
+      "stdout": ""
+    },
+    "dashed_directory_is_inherited_from": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for -d/f:\n  Replica count: 4\n"
+    },
+    "dashed_file_after_double_dash": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for -x:\n  Replica count: 3\n"
+    },
+    "dashed_file_is_taken_for_an_option": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "dashed_file_spelled_with_dot_slash": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for ./-x:\n  Replica count: 3\n"
+    },
+    "default_directory": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a:\n  Replica count: 1\n"
+    },
+    "default_file": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "dot_reads_no_config_at_all": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for .:\n  Replica count: 1\n"
+    },
+    "dotdot_reads_itself": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for ..:\n  Replica count: 4\n"
+    },
+    "double_dash": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a:\n  Replica count: 1\n"
+    },
+    "double_dash_after_the_path": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a:\n  Replica count: 1\n"
+    },
+    "double_dash_alone": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Missing argument 'PATH'.\n",
+      "stdout": ""
+    },
+    "double_dash_and_equals": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --\n",
+      "stdout": ""
+    },
+    "double_dash_between_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra argument (t/a/b)\n",
+      "stdout": ""
+    },
+    "double_dash_ends_option_parsing": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '-x' does not exist.\n",
+      "stdout": ""
+    },
+    "double_dash_twice_names_a_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '--' does not exist.\n",
+      "stdout": ""
+    },
+    "empty_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '' does not exist.\n",
+      "stdout": ""
+    },
+    "empty_payloads_mean_defaults": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "empty_recompute_command": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n"
+    },
+    "encrypted_sticks": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Encrypted: yes\n  Encryption backends: m1, m2\n"
+    },
+    "encrypted_string": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Encrypted: yes\n"
+    },
+    "encrypted_without_backends": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Encrypted: yes\n"
+    },
+    "encryption_backends_hidden_unless_encrypted": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "escape_that_starts_no_sequence_passes_through": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n  Recompute command: a\u001bb \u001b[31 \u001b[;?\n"
+    },
+    "every_field_written_by_configure": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 3\n  Preferred backends: m0, m1\n  Encrypted: yes\n  Encryption backends: m1\n  Recomputable: yes\n  Recompute command: make it\n"
+    },
+    "extra_argument": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra argument (t/a/b)\n",
+      "stdout": ""
+    },
+    "extra_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra arguments (t/a/b x y)\n",
+      "stdout": ""
+    },
+    "falsy_payloads_mean_defaults": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "file_named_double_dash": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for --:\n  Replica count: 1\n"
+    },
+    "file_named_like_the_help_option": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for --help:\n  Replica count: 5\n"
+    },
+    "first_unknown_option_is_the_one_reported": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -a\n",
+      "stdout": ""
+    },
+    "help_after_a_missing_path": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_after_double_dash_is_a_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '--help' does not exist.\n",
+      "stdout": ""
+    },
+    "help_after_the_path": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_among_extra_arguments": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_before_a_missing_path": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_before_double_dash": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_beside_an_ansi_sequence": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_beside_an_argument_that_is_not_utf8": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_given_a_value": {
+      "exit": 2,
+      "stderr": "Error: Option '--help' does not take a value.\n",
+      "stdout": ""
+    },
+    "help_given_a_value_after_help": {
+      "exit": 2,
+      "stderr": "Error: Option '--help' does not take a value.\n",
+      "stdout": ""
+    },
+    "help_given_an_empty_value": {
+      "exit": 2,
+      "stderr": "Error: Option '--help' does not take a value.\n",
+      "stdout": ""
+    },
+    "help_option": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_twice": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "help_wins_over_a_file_named_like_it": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Usage: storage info [OPTIONS] PATH\n\n  Show storage information for a file or directory\n\nOptions:\n  --help  Show this message and exit.\n"
+    },
+    "invalid_utf8": {
+      "exit": 1,
+      "raises": "UnicodeDecodeError",
+      "stdout": ""
+    },
+    "largest_native_count": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 4611686018427387903\n"
+    },
+    "leaf_config": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 3\n"
+    },
+    "leaf_failure_is_reported_before_an_ancestor_failure": {
+      "exit": 1,
+      "raises": "UnicodeDecodeError",
+      "stdout": ""
+    },
+    "lexical_parent_of_a_dotdot_path": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for a/..:\n  Replica count: 6\n"
+    },
+    "longer_close_option_suggests_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --help-me Did you mean --help?\n",
+      "stdout": ""
+    },
+    "longest_option_that_suggests_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --helpxxxxxxxx Did you mean --help?\n",
+      "stdout": ""
+    },
+    "malformed_yaml": {
+      "exit": 1,
+      "raises": "yaml.parser.ParserError",
+      "stdout": ""
+    },
+    "max_ancestor_above_leaf": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 4\n"
+    },
+    "max_in_the_middle": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 5\n"
+    },
+    "missing_non_ascii_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 'n\u00f6pe' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/nope' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_after_double_dash_is_reported_before_extra_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/nope' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_is_reported_before_extra_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/nope' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_with_a_double_quote": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 'say \"q\"' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_with_a_single_quote": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path \"it's\" does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_with_an_ansi_sequence": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '\\x1b[1mnope' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_with_both_quotes": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 'it\\'s \"q\"' does not exist.\n",
+      "stdout": ""
+    },
+    "missing_path_with_control_characters": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 'a\\tb\\nc\\rd\\\\e\\x01\\x7f' does not exist.\n",
+      "stdout": ""
+    },
+    "multiline_recompute_command": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n  Recompute command: one\ntwo\n"
+    },
+    "negative_other_than_all_keeps_the_default": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "no_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Missing argument 'PATH'.\n",
+      "stdout": ""
+    },
+    "non_ascii_path_passes_through": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/\u00fc:\n  Replica count: 2\n"
+    },
+    "non_ascii_values_pass_through": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Preferred backends: m\u00e9moire, \u6771\u4eac\n  Recomputable: yes\n  Recompute command: \u00e9cho \u2713\n"
+    },
+    "non_string_key": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "one_character_too_long_to_suggest_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --helpxxxxxxxxx\n",
+      "stdout": ""
+    },
+    "option_after_the_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "option_at_the_similarity_cutoff_suggests_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --hx Did you mean --help?\n",
+      "stdout": ""
+    },
+    "option_below_the_similarity_cutoff": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --hxx\n",
+      "stdout": ""
+    },
+    "option_in_other_case_suggests_nothing": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --HELP\n",
+      "stdout": ""
+    },
+    "options_after_double_dash_are_extra_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra arguments (-x --help --)\n",
+      "stdout": ""
+    },
+    "path_through_a_file": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/a/b/f/x' does not exist.\n",
+      "stdout": ""
+    },
+    "preferred_backends_integer_item": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "preferred_backends_last_non_empty_wins": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Preferred backends: m2\n"
+    },
+    "preferred_backends_string": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Preferred backends: a, b, c\n"
+    },
+    "recompute_command_cleared_by_a_later_recomputable": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n"
+    },
+    "recompute_command_ignored_unless_recomputable": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "recompute_command_integer": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n  Recompute command: 5\n"
+    },
+    "recompute_command_of_the_last_recomputable": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n  Recompute command: make b\n"
+    },
+    "recompute_command_survives_a_non_recomputable_child": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n  Recomputable: yes\n  Recompute command: make a\n"
+    },
+    "replica_count_bool": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "replica_count_float": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 2.5\n"
+    },
+    "replica_count_null": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "replica_count_string": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "scalar_instead_of_mapping": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "second_double_dash_is_an_argument": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra argument (--)\n",
+      "stdout": ""
+    },
+    "sequence_instead_of_mapping": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "short_help_is_not_an_option": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -h\n",
+      "stdout": ""
+    },
+    "similarity_counts_characters_not_bytes": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --h\u00e9 Did you mean --help?\n",
+      "stdout": ""
+    },
+    "single_dash": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '-' does not exist.\n",
+      "stdout": ""
+    },
+    "single_dash_after_double_dash": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for -:\n  Replica count: 2\n"
+    },
+    "single_dash_as_an_extra_argument": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Got unexpected extra argument (-)\n",
+      "stdout": ""
+    },
+    "single_dash_before_an_unknown_option": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "single_dash_close_to_help_suggests_nothing": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -h\n",
+      "stdout": ""
+    },
+    "single_dash_names_a_file": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for -:\n  Replica count: 2\n"
+    },
+    "spelling_is_normalized_for_lookup_only": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for ./t//a/./b/:\n  Replica count: 5\n"
+    },
+    "suggestion_counts_the_block_before_the_longest": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --xxhelp Did you mean --help?\n",
+      "stdout": ""
+    },
+    "suggestion_follows_the_first_of_equal_blocks": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --eph\n",
+      "stdout": ""
+    },
+    "symlink_ancestor_reads_its_target": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for link/b/f:\n  Replica count: 3\n"
+    },
+    "symlink_leaf_reads_its_target": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for link:\n  Replica count: 3\n"
+    },
+    "three_dashes": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: ---\n",
+      "stdout": ""
+    },
+    "transposed_option_suggests_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --hlep Did you mean --help?\n",
+      "stdout": ""
+    },
+    "unknown_key": {
+      "exit": 1,
+      "raises": "TypeError",
+      "stdout": ""
+    },
+    "unknown_long_option_given_a_value": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --bogus\n",
+      "stdout": ""
+    },
+    "unknown_non_ascii_long_option": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --\u00e9a\n",
+      "stdout": ""
+    },
+    "unknown_non_ascii_short_option": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -\u00e9\n",
+      "stdout": ""
+    },
+    "unknown_option": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --bogus\n",
+      "stdout": ""
+    },
+    "unknown_option_300_characters_long": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\n",
+      "stdout": ""
+    },
+    "unknown_option_after_a_missing_path": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "unknown_option_after_extra_arguments": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "unknown_option_after_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --bogus\n",
+      "stdout": ""
+    },
+    "unknown_option_before_a_bad_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --bogus\n",
+      "stdout": ""
+    },
+    "unknown_option_before_double_dash": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "unknown_option_before_help": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --bogus\n",
+      "stdout": ""
+    },
+    "unknown_option_cluster_names_its_first_letter": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "unknown_option_with_an_ansi_sequence": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: --\n",
+      "stdout": ""
+    },
+    "unknown_option_with_an_escape_that_starts_no_sequence": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -\u001b\n",
+      "stdout": ""
+    },
+    "unknown_short_option_given_a_value": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: No such option: -x\n",
+      "stdout": ""
+    },
+    "unreadable_ancestor_config_is_skipped": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "unreadable_dashed_file": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path '-x' is not readable.\n",
+      "stdout": ""
+    },
+    "unreadable_directory": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/a' is not readable.\n",
+      "stdout": ""
+    },
+    "unreadable_file": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/a/b/f' is not readable.\n",
+      "stdout": ""
+    },
+    "unsafe_yaml_tag_is_refused": {
+      "exit": 1,
+      "raises": "yaml.constructor.ConstructorError",
+      "stdout": ""
+    },
+    "unsearchable_parent": {
+      "exit": 2,
+      "stderr": "Usage: storage info [OPTIONS] PATH\nTry 'storage info --help' for help.\n\nError: Invalid value for 'PATH': Path 't/a/b/f' does not exist.\n",
+      "stdout": ""
+    },
+    "working_directory_config_is_not_consulted": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    },
+    "zero_keeps_the_default": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Storage configuration for t/a/b/f:\n  Replica count: 1\n"
+    }
+  },
+  "recorded_with": {
+    "click": "8.3.1",
+    "python": "3.11.15",
+    "pyyaml": "6.0.3"
+  }
+}
