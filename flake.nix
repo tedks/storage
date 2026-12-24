@@ -87,6 +87,16 @@
         packages.default = storage;
         packages.storage = storage;
 
+        # Only the opt-in Bazel actions need OCaml and its native linker.
+        devShells.ocaml = self.devShells.${system}.default.overrideAttrs (_: {
+          STORAGE_OCAML_PATH = pkgs.lib.makeBinPath [
+            pkgs.ocaml
+            pkgs.stdenv.cc
+            pkgs.binutils
+            pkgs.coreutils
+          ];
+        });
+
         devShells.default = pkgs.mkShell {
           JAVA_HOME = pkgs.jdk21_headless.home;
           packages = [

@@ -875,6 +875,11 @@ Configuration is hierarchical - child directories inherit from parents, with the
 
 Alpha. Do not point it at data you do not have elsewhere.
 
+The experimental [OCaml read probe](ocaml/read_differential/README.md)
+lists directories and reads byte ranges from disposable local replicas.
+It runs separately from the Python CLI and mount. It requires stable
+directories and rejects ambiguous file replicas.
+
 One person has used it on one setup: a laptop mounting three replicas on a
 single SSH host over a home LAN, for media playback and desktop file
 browsing, mostly in February and March 2026. The bugs found that way are
