@@ -25,3 +25,24 @@ Run the [read comparison](read_differential/README.md#tests) separately.
 Keep the flat source lists in dependency order with each interface
 before its implementation and the entry point last. Each compilation
 uses a fresh directory for intermediate files.
+
+## Standalone `storage info`
+
+The same shell builds the info executable and runs its unit tests
+independently of the read modules.
+
+```bash
+nix develop .#ocaml --command bazel build --action_env=STORAGE_OCAML_PATH \
+  //ocaml/storage_info:storage_info
+nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
+  //ocaml/storage_info:storage_info_test
+```
+
+To compare this build with the Python CLI on temporary fixtures, run
+the following after the build. The comparison requires user xattrs.
+
+```bash
+nix develop --command bazel test //ocaml/differential:info_differential_test \
+  --test_arg=--ocaml-binary="$(realpath bazel-bin/ocaml/storage_info/storage_info)" \
+  --nocache_test_results
+```
