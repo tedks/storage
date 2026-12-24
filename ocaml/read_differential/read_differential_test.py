@@ -1,0 +1,50 @@
+"""Compare stdout bytes, stderr and exit status against actual Python operations."""
+
+import argparse
+import errno
+import subprocess
+import unittest
+from pathlib import Path
+
+from ocaml.read_differential import read_fixture
+
+
+class Differential(read_fixture.ReadCases):
+    def invoke(self, args, status, output, diagnostic):
+        result = subprocess.run([self.binary, *args, *self.roots], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertEqual(result.stdout, output)
+        self.assertEqual(result.stderr, diagnostic)
+
+    def compare(self, args, output, error=None):
+        diagnostic = b"" if error is None else f"storage_read: {errno.errorcode[error]}\n".encode()
+        self.invoke(args, int(error is not None), output, diagnostic)
+
+    def test_collision_refusal(self):
+        # Deliberately outside the parity domain. No verified replica checksums.
+        (self.roots[1] / "shared" / "z").write_bytes(b"also")
+        self.compare(["read", "/shared/z", "0", "4"], b"", errno.EEXIST)
+        self.compare(["list", "/shared"], b"", errno.EEXIST)
+
+    def test_traversal_refusal(self):
+        (self.roots[0] / "link").symlink_to("shared")
+        self.compare(["read", "/link/z", "0", "4"], b"", errno.ELOOP)
+        self.compare(["list", "/link"], b"", errno.ELOOP)
+
+    def test_usage(self):
+        usage = (b"usage: storage_read list PATH ROOT...\n"
+                 b"       storage_read read PATH OFFSET COUNT ROOT...\n")
+        for args in (["list", "/../shared"], ["read", "/bulk", "0", "16777217"],
+                     ["read", "/bulk", "-1", "1"], ["list", "relative"]):
+            with self.subTest(args=args):
+                self.invoke(args, 2, b"", usage)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ocaml-binary", type=Path, required=True)
+    binary = parser.parse_args().ocaml_binary
+    if not binary.is_absolute() or not binary.is_file():
+        parser.error("--ocaml-binary must name a file by absolute path")
+    Differential.binary = binary
+    unittest.main(argv=[__file__])
