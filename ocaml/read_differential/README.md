@@ -8,6 +8,7 @@ so this probe cannot confine reads in a tree another process can change.
 
 ```text
 storage_read list PATH ROOT...
+storage_read stat PATH ROOT...
 storage_read read PATH OFFSET COUNT ROOT...
 ```
 
@@ -18,6 +19,12 @@ storage_read read PATH OFFSET COUNT ROOT...
   directories merge. Listings omit synthetic dots and internal Storage
   artifacts. A missing path or a regular file yields an empty listing,
   matching a direct unmounted `StorageFS.readdir` call.
+- `stat` prints a single line with the kind (`file` or `directory`),
+  four octal permission digits, decimal byte size and modification time
+  in seconds since the Unix epoch, separated by spaces. The timestamp
+  uses 17 significant digits of floating-point precision. For a merged
+  directory, all fields come from the first member holding that directory.
+  These are local member attributes, before any mount or cache policy.
 - `read` emits up to COUNT bytes from OFFSET with no framing. EOF and a
   zero count yield empty output on a readable file. Both numbers take
   one to 19 ASCII decimal digits. OFFSET fits a nonnegative signed 64-bit
@@ -66,6 +73,6 @@ filesystem suitable for the Storage cache. Neither mounts FUSE. Each test
 creates its members, cache and SQLite index under TEST_TMPDIR, with sync and
 watchers off. The fixtures check `StorageFS.readdir` and
 `StorageFS.open/read/release` against known names and bytes, then compare
-the executable's exact stdout, stderr and exit status. The directory-read
+the executable's exact stdout, stderr and exit status. Metadata comes from `LocalBackend.stat`. The directory-read
 error comes from `LocalBackend.read_file` directly. Ambiguous replicas,
 symlink traversal and syntax errors are separate CLI contract checks.

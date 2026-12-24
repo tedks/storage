@@ -8,6 +8,9 @@ let () =
   if diagnostic Unix.EIO <> "EIO" then failwith "expected symbolic EIO";
   let read off len = ["read"; "/a"; off; len; "/b"; "/c"] in
   check ["list"; "/"; "/b"; "/a"] (Some (List_dir ("/", ["/b"; "/a"])));
+  check ["stat"; "/x"; "/a"; "/b"] (Some (Stat ("/x", ["/a"; "/b"])));
+  check ["stat"; "/x"] None;
+  check ["stat"; "/x"; "relative"] None;
   check (read "000" "0") (Some (Read ("/a", 0L, 0, ["/b"; "/c"])));
   check (read "9223372036854775807" "16777216")
     (Some (Read ("/a", Int64.max_int, 16_777_216, ["/b"; "/c"])));
@@ -21,6 +24,7 @@ let () =
     [[]; ["ls"; "/"; "/a"]; ["list"]; ["list"; "/"]; ["read"; "/"; "1"; "0"];
      ["read"; "/"; "1"; "/a"]; ["read"; "/"; "1"; "1"; "/a"; "relative"]];
   List.iter (fun path ->
+      check ["stat"; path; "/r"] None;
       check ["list"; path; "/r"] None;
       check ["read"; "/a"; "0"; "1"; path] None)
     [""; "a"; "/.."; "/a/../b"; "/a\000b"; "/" ^ String.make 4095 'b'];
