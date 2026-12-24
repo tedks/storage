@@ -26,6 +26,10 @@ storage_read read PATH OFFSET COUNT ROOT...
   uses 17 significant digits of floating-point precision. For a merged
   directory, all fields come from the first member holding that directory.
   These are local member attributes, before any mount or cache policy.
+  They cannot recover nanosecond precision. For example, at one nanosecond
+  before Unix second 1700000001, Python rounds up to that second and
+  OCaml 5.3 reports 1700000000.9999998. The tests pin this difference.
+  Do not use the displayed time as a file identity or version token.
 - `cat` streams the entire file from a single open descriptor in chunks
   of at most 64 KiB. It stops at the size observed on open. On premature
   EOF it reports `EIO`. Discard any output if the command fails, since an
