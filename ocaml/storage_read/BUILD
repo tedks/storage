@@ -63,3 +63,45 @@ compile_program(
     linkopts = ["-ccopt", "-Wl,--wrap=readdir64"],
     test_binary = True,
 )
+
+MOUNT_MODULES = [
+    "local_replica.ml",
+    "replica_union.ml",
+    "checked_dir.c",
+    "native_metadata.c",
+    "mount_stat.ml",
+    "mount_ops.ml",
+]
+
+compile_program(
+    name = "mount_ops_test",
+    srcs = MOUNT_MODULES + ["mount_ops_test.ml"],
+    test = True,
+)
+
+MOUNT_FLAGS = [
+    "-ccopt", "-D_FILE_OFFSET_BITS=64",
+    "-ccopt", "-I$${STORAGE_FUSE2:?}/include/fuse",
+    "-ccopt", "-I$$STORAGE_FUSE2/include",
+    "-cclib", "-L$${STORAGE_FUSE2:?}/lib",
+    "-cclib", "-Wl,-rpath,$$STORAGE_FUSE2/lib",
+    "-cclib", "-lfuse",
+    "-cclib", "-lpthread",
+]
+
+compile_program(
+    name = "storage_mount",
+    srcs = MOUNT_MODULES + ["mount_bridge.c", "storage_mount.ml"],
+    linkopts = MOUNT_FLAGS,
+)
+
+compile_program(
+    name = "failing_mount",
+    srcs = MOUNT_MODULES + [
+        "inject_readdir_error.c",
+        "mount_bridge.c",
+        "storage_mount.ml",
+    ],
+    linkopts = MOUNT_FLAGS + ["-ccopt", "-Wl,--wrap=readdir64"],
+    test_binary = True,
+)

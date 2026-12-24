@@ -89,6 +89,7 @@
 
         # Only the opt-in Bazel actions need OCaml and its native linker.
         devShells.ocaml = self.devShells.${system}.default.overrideAttrs (_: {
+          STORAGE_FUSE2 = "${fuse2.out}";
           STORAGE_OCAML_PATH = pkgs.lib.makeBinPath [
             pkgs.ocaml
             pkgs.stdenv.cc

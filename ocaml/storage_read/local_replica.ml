@@ -57,26 +57,44 @@ let listdir = listdir_using Unix.readdir
 let check_range path offset count =
   if offset < 0L || count < 0 then fail Unix.EINVAL "read" path
 
-(* A reader borrows one descriptor for the callback. Keep the descriptor and
-   lifetime flag abstract so callers cannot copy the live state or reopen it. *)
-include (struct
+(* Keep the descriptor and lifetime flag abstract. Use with_reader unless
+   ownership must span callbacks, in which case the owner must close it. *)
+module Make_reader (Stat : sig
+  type t
+  val fstat : Unix.file_descr -> t
+end) : sig
+  type reader
+  val open_reader : string -> string -> reader
+  val close_reader : reader -> unit
+  val with_reader : string -> string -> (reader -> 'a) -> 'a
+  val reader_stats : reader -> Stat.t
+  val read_range : reader -> int64 -> int -> string
+end = struct
   type reader = { path : string; mutable fd : Unix.file_descr option }
 
-  let with_reader root path f =
+  let open_reader root path =
     let real, st = walk (directory root) path in
     if st.st_kind = Unix.S_DIR then fail Unix.EISDIR "read" path;
     let fd = Unix.openfile real [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
-    let reader = { path; fd = Some fd } in
-    Fun.protect (fun () -> f reader) ~finally:(fun () ->
+    { path; fd = Some fd }
+
+  let close_reader reader =
+    match reader.fd with
+    | None -> ()
+    | Some fd ->
         reader.fd <- None;
-        Unix.close fd)
+        Unix.close fd
+
+  let with_reader root path f =
+    let reader = open_reader root path in
+    Fun.protect (fun () -> f reader) ~finally:(fun () -> close_reader reader)
 
   let descriptor reader =
     match reader.fd with
     | None -> fail Unix.EBADF "reader" reader.path
     | Some fd -> fd
 
-  let reader_stats reader = Unix.LargeFile.fstat (descriptor reader)
+  let reader_stats reader = Stat.fstat (descriptor reader)
 
   (* Serialized calls only. Seek for each nonempty range, even after EOF.
      Both the size bound and the bytes follow the opened inode across rename. *)
@@ -100,11 +118,11 @@ include (struct
         | exception Unix.Unix_error (Unix.EINTR, _, _) -> fill pos
     in
     fill 0
-end : sig
-  type reader
-  val with_reader : string -> string -> (reader -> 'a) -> 'a
-  val reader_stats : reader -> Unix.LargeFile.stats
-  val read_range : reader -> int64 -> int -> string
+end
+
+include Make_reader (struct
+  type t = Unix.LargeFile.stats
+  let fstat = Unix.LargeFile.fstat
 end)
 
 let read root path offset count =

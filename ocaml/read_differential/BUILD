@@ -70,3 +70,20 @@ py_test(
     legacy_create_init = 0,
     tags = ["manual", "no-remote"],
 )
+
+py_test(
+    name = "mount_test",
+    srcs = ["mount_test.py"],
+    args = [
+        "$(rootpath //ocaml/storage_read:storage_mount)",
+        "$(rootpath //ocaml/storage_read:failing_mount)",
+    ],
+    data = [
+        "//ocaml/storage_read:storage_mount",
+        "//ocaml/storage_read:failing_mount",
+    ],
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    legacy_create_init = 0,
+    tags = ["local", "manual", "no-remote"],
+    deps = [":read_fixture"],
+)

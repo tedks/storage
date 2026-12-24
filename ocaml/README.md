@@ -3,6 +3,7 @@
 This experiment implements `storage info PATH` and its
 `--help`, compared with the Python CLI on stdout, stderr and exit status.
 For local file reads, see [the read probe](read_differential/README.md).
+For the experimental read-only mount, see [the mount contract](BUILDING.md#isolated-linux-read-only-mount).
 The info probe is opt-in and isolated. Nothing in the Python package calls it, no mount
 uses it, and no gate builds or runs it.
 
