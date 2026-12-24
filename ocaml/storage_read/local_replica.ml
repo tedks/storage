@@ -29,9 +29,8 @@ let directory root =
 
 let stat root path = snd (walk (directory root) path)
 
-(* The pinned Unix.readdir reports a null result as End_of_file even
-   on a mid-scan I/O failure. Use only healthy fixture directories until
-   we have an errno-aware iterator (issue #220). *)
+(* The iterator returns a name or raises End_of_file. Propagate any
+   reported error so a partial scan cannot publish a successful result. *)
 let names next path =
   let dir = Unix.opendir path in
   let rec collect acc =
@@ -50,6 +49,9 @@ let listdir_using next root path =
   | real, st -> if st.st_kind = Unix.S_DIR then names next real else []
   | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> []
 
+(* The pinned Unix.readdir can report a mid-scan failure as End_of_file.
+   Use only on healthy fixtures. storage_read_checked supplies an
+   errno-aware iterator instead. *)
 let listdir = listdir_using Unix.readdir
 
 let check_range path offset count =
