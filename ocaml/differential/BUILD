@@ -87,11 +87,11 @@ py_test(
 
 py_binary(
     name = "storage_info_decoder",
-    srcs = ["xattr_yaml_decoder.py"],
+    srcs = ["storage_info_decoder.py"],
     legacy_create_init = 0,
-    main = "xattr_yaml_decoder.py",
+    main = "storage_info_decoder.py",
     tags = ["manual", "no-remote"],
-    deps = ["//storage:storage_core"],
+    deps = [":decoder"],
 )
 
 py_test(
