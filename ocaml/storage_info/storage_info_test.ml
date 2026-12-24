@@ -614,8 +614,8 @@ let () =
   failed "a missing path with an ANSI sequence is quoted, so nothing is removed" 2
     (usage "Invalid value for 'PATH': Path '\\x1b[1mnope' does not exist.")
     (Storage_info.run (world ~missing:[ "\x1b[1mnope" ] []) [ "\x1b[1mnope" ]);
-  failed "the slice's own messages are left alone" 1
-    (slice "invalid user.storage.config on t/\x1b[1mx: the Python decoder raises TypeError")
+  failed "escape control bytes in invalid config paths" 1
+    (slice "invalid user.storage.config on t/\\027[1mx: the Python decoder raises TypeError")
     (Storage_info.run
        (world [ ("t/\x1b[1mx", Decoder_wire.Raised "TypeError") ])
        [ "t/\x1b[1mx" ])
@@ -661,6 +661,11 @@ let () =
     (slice
        "unimplemented: reading user.storage.config without a decoder adapter (set STORAGE_INFO_XATTR_DECODER)")
     (Storage_info.run (decoding (Error Storage_info.No_decoder)) [ leaf ]);
+  failed "adapter diagnostics stay on one line" 71
+    (slice "decoder adapter: bad\\npath\\027[2J")
+    (Storage_info.run
+       (decoding (Error (Storage_info.Decoder_failed "bad\npath\x1b[2J")))
+       [ leaf ]);
   failed "the decoder adapter fails" 71
     (slice "decoder adapter: exited with status 3")
     (Storage_info.run

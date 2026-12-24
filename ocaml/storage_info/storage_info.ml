@@ -16,7 +16,12 @@ let exit_output = 74
 
 let slice = "storage info (OCaml slice): "
 
-let failure status text = { status; stdout = ""; stderr = slice ^ text ^ "\n" }
+(* Keep slice diagnostics on one line even for paths with control bytes.
+   The Click-compatible output and usage paths are separate. *)
+let failure status text =
+  let control c = Char.code c < 32 || Char.code c = 127 in
+  let text = if String.exists control text then String.escaped text else text in
+  { status; stdout = ""; stderr = slice ^ text ^ "\n" }
 
 let unimplemented what = failure exit_unimplemented ("unimplemented: " ^ what)
 
