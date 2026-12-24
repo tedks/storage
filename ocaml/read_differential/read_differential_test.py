@@ -2,6 +2,7 @@
 
 import argparse
 import errno
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -48,7 +49,8 @@ class Differential(read_fixture.ReadCases):
             result = subprocess.run([self.binary, "cat", "/bulk", *self.roots],
                                     stdout=sink, stderr=subprocess.PIPE, timeout=10)
         self.assertEqual(result.returncode, 1)
-        self.assertTrue(result.stderr.startswith(b"storage_read: "), result.stderr)
+        message = os.strerror(errno.ENOSPC).encode()
+        self.assertEqual(result.stderr, b"storage_read: " + message + b"\n")
 
     def test_cat_errors(self):
         self.compare(["cat", "/shared"], b"", errno.EISDIR)
