@@ -135,17 +135,52 @@ class MountedRead(unittest.TestCase):
         self.assert_errno(errno.ENOENT, (point / ".storage.repairs").write_bytes, b"x")
         self.assertFalse((scratch / ".storage.repairs").exists())
 
+    def test_scratch_storage_bytes(self):
+        # Compare the write-visible contract, without enabling Python sync
+        # or requiring identical cache placement and replication behavior.
+        scratch = self.left / "scratch"
+        scratch.mkdir(mode=0o700)
+        point = self.mount(scratch=scratch)
+        fs, name = self.fixture.fs, "/sample"
+        path = point / "sample"
+        writer = fs.create(name, 0o600)
+        try:
+            with path.open("xb", buffering=0) as out:
+                for offset, data in [(0, bytes(range(256)) * 1025), (7, b"abc"), (300000, b"!")]:
+                    expected = fs.write(name, data, offset, writer)
+                    self.assertEqual(os.pwrite(out.fileno(), data, offset), expected)
+                fs.fsync(name, False, writer)
+                os.fsync(out.fileno())
+        finally:
+            fs.release(name, writer)
+        for length in (None, 20, 37):
+            if length is not None:
+                fs.truncate(name, length)
+                os.truncate(path, length)
+            reader = fs.open(name, os.O_RDONLY)
+            try:
+                expected = fs.read(name, 300002, 0, reader)
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(path.stat().st_size, len(expected))
+            finally:
+                fs.release(name, reader)
+
     def test_scratch_preflight(self):
-        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
-            point = Path(tmp).resolve()
-            unsafe = self.left / "wide"
-            unsafe.mkdir()
-            unsafe.chmod(0o755)
-            for roots in ([self.left], [unsafe], [self.left, self.right], [point]):
-                with self.subTest(roots=roots):
-                    result = subprocess.run([binary, "--scratch", point, *roots], timeout=5)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIsNone(fuse_mount_id(point))
+        point = Path(tempfile.mkdtemp(dir=os.environ["TEST_TMPDIR"])).resolve()
+        self.addCleanup(point.rmdir)
+        unsafe = self.left / "wide"
+        unsafe.mkdir()
+        unsafe.chmod(0o755)
+        for roots in ([self.left], [unsafe], [self.left, self.right], [point]):
+            with self.subTest(roots=roots):
+                self.assertIsNone(fuse_mount_id(point))
+                self.mount_id = None
+                server = subprocess.Popen([binary, "--scratch", point, *roots])
+                try:
+                    self.assertEqual(server.wait(timeout=5), 1)
+                finally:
+                    if server.poll() is None or fuse_mount_id(point) is not None:
+                        self.stop_mount(point, server)
 
     def test_namespace_and_metadata(self):
         (self.left / "shared").chmod(0o750)

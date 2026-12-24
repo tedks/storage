@@ -117,8 +117,8 @@ The default command above stays read-only. For a separate, single-user
 exercise, run the following in the foreground as an unprivileged user.
 
 ```sh
-base=$(mktemp -d)
-mkdir -m 700 "$base/view" "$base/scratch"
+base=$(mktemp -d) || exit 1
+mkdir -m 700 "$base/view" "$base/scratch" || exit 1
 echo "$base"
 bazel-bin/ocaml/storage_read/storage_mount --scratch "$base/view" "$base/scratch"
 ```
