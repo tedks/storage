@@ -6,14 +6,32 @@ include (struct
   module Reader = Local_replica.Make_reader (Mount_stat)
 
   type t = {
+    point : string;
     roots : string list;
     readers : (int, Reader.reader) Hashtbl.t;
     mutable last_handle : int;
     mutable stopped : bool;
   }
 
-  let create roots =
-    { roots; readers = Hashtbl.create 16; last_handle = 0; stopped = false }
+  (* Only a checked, nonempty member list can reach the callbacks.
+     The caller must keep the directories stable after this check. *)
+  let within parent path =
+    parent = "/" || path = parent || String.starts_with ~prefix:(parent ^ "/") path
+
+  let prepare target members =
+    if members = [] then invalid_arg "at least one member is required";
+    let directory path = fst (Local_replica.directory path) in
+    let point = directory target in
+    let roots = List.map directory members in
+    if List.exists (fun root -> within root point || within point root) roots then
+      invalid_arg "the mountpoint and members must be disjoint";
+    if List.length roots <> List.length (List.sort_uniq String.compare roots) then
+      invalid_arg "duplicate member";
+    if Local_replica.names next point <> [] then
+      invalid_arg "the mountpoint must be empty";
+    { point; roots; readers = Hashtbl.create 16; last_handle = 0; stopped = false }
+
+  let mountpoint state = state.point
 
   let shutdown state =
     state.stopped <- true;
@@ -102,7 +120,8 @@ include (struct
         Reader.close_reader reader)
 end : sig
   type t
-  val create : string list -> t
+  val prepare : string -> string list -> t
+  val mountpoint : t -> string
   val shutdown : t -> unit
   val getattr : t -> string -> (Mount_stat.t, Unix.error) result
   val fgetattr : t -> int -> (Mount_stat.t, Unix.error) result

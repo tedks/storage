@@ -49,8 +49,10 @@ nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
 ## Isolated Linux read-only mount
 
 This experiment serves disposable local members with the OCaml read path.
-It needs the locked OCaml and libfuse 2 headers and libraries, /dev/fuse
-access, and the host's working unprivileged fusermount helper. The extra
+The tested target is Linux x86-64 with the locked OCaml 5.3 and libfuse 2
+headers and libraries. Run the tests as an unprivileged user with access
+to /dev/fuse and a working host fusermount helper. Permission failure
+tests depend on the user being subject to ordinary file mode checks. The extra
 Bazel tests include an actual mount in a private fixture directory.
 
 ```bash

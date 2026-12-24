@@ -22,6 +22,30 @@ let put path bytes =
 
 let attrs path = Mount_stat.lstat path
 
+(* Rejected plans never call the native mount loop. *)
+let test_prepare tmp roots =
+  let point = Filename.concat tmp "first-view" in
+  Unix.mkdir point 0o700;
+  let reject name expected target members =
+    match M.prepare target members with
+    | _ -> failwith name
+    | exception Invalid_argument message -> check name (message = expected)
+  in
+  let member = List.hd roots in
+  let overlap = "the mountpoint and members must be disjoint" in
+  reject "empty union" "at least one member is required" point [];
+  reject "same path" overlap point [point ^ "/."];
+  reject "mount below member" overlap point [tmp];
+  let child = Filename.concat point "nested" in
+  Unix.mkdir child 0o700;
+  reject "member below mount" overlap point [child];
+  reject "nonempty point" "the mountpoint must be empty" point roots;
+  Unix.rmdir child;
+  reject "normalized duplicate" "duplicate member" point [member; member ^ "//."];
+  let state = M.prepare (point ^ "//.") roots in
+  check "canonical sibling mountpoint" (M.mountpoint state = point);
+  state
+
 let test_namespace state first second =
   let ls = M.readdir state and stat = M.getattr state and open_file = M.open_file state in
   check "first directory holder"
@@ -128,7 +152,7 @@ let () =
   put (first "mixed") "";
   Unix.mkdir (second "mixed") 0o700;
   put (second "mixed/child") "";
-  let state = M.create roots in
+  let state = test_prepare tmp roots in
   Fun.protect ~finally:(fun () -> M.shutdown state) (fun () ->
       test_namespace state first second;
       test_handles state second);
