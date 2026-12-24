@@ -64,6 +64,8 @@ module Make_reader (Stat : sig
   val fstat : Unix.file_descr -> t
 end) : sig
   type reader
+  (* Takes ownership, including close. *)
+  val adopt : string -> Unix.file_descr -> reader
   val open_reader : string -> string -> reader
   val close_reader : reader -> unit
   val with_reader : string -> string -> (reader -> 'a) -> 'a
@@ -72,11 +74,13 @@ end) : sig
 end = struct
   type reader = { path : string; mutable fd : Unix.file_descr option }
 
+  let adopt path fd = { path; fd = Some fd }
+
   let open_reader root path =
     let real, st = walk (directory root) path in
     if st.st_kind = Unix.S_DIR then fail Unix.EISDIR "read" path;
     let fd = Unix.openfile real [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
-    { path; fd = Some fd }
+    adopt path fd
 
   let close_reader reader =
     match reader.fd with

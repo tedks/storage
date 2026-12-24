@@ -65,15 +65,19 @@ static int mount_fgetattr(const char *path, struct stat *st,
     return attributes("storage_fgetattr", Val_long(fi->fh), st);
 }
 
-static int mount_open(const char *path, struct fuse_file_info *fi)
+static int open_handle(const char *path, struct fuse_file_info *fi, int mode)
 {
     CAMLparam0();
-    CAMLlocal2(arg, handle);
-    if ((fi->flags & O_ACCMODE) != O_RDONLY ||
-        (fi->flags & (O_CREAT | O_TRUNC)))
-        CAMLreturnT(int, -EROFS);
-    arg = caml_copy_string(path);
-    int error = invoke("storage_open_file", 1, &arg, &handle);
+    CAMLlocal1(handle);
+    CAMLlocalN(args, 4);
+    int access = fi->flags & O_ACCMODE;
+    if (access != O_RDONLY && access != O_WRONLY && access != O_RDWR)
+        CAMLreturnT(int, -EINVAL);
+    args[0] = caml_copy_string(path);
+    args[1] = Val_int(access);
+    args[2] = Val_int(mode);
+    args[3] = Val_bool(fi->flags & O_TRUNC);
+    int error = invoke("storage_open_file", 4, args, &handle);
     if (error)
         CAMLreturnT(int, error);
     if (Long_val(handle) <= 0)
@@ -82,6 +86,61 @@ static int mount_open(const char *path, struct fuse_file_info *fi)
     fi->direct_io = 1;
     fi->keep_cache = 0;
     CAMLreturnT(int, 0);
+}
+
+static int mount_open(const char *path, struct fuse_file_info *fi)
+{
+    return open_handle(path, fi, -1);
+}
+
+static int mount_create(const char *path, mode_t mode, struct fuse_file_info *fi)
+{
+    return open_handle(path, fi, mode & 0777);
+}
+
+static int mount_write(const char *path, const char *buf, size_t size, off_t offset,
+                       struct fuse_file_info *fi)
+{
+    (void)path;
+    CAMLparam0();
+    CAMLlocal1(count);
+    CAMLlocalN(args, 3);
+    if (size > INT_MAX)
+        CAMLreturnT(int, -EOVERFLOW);
+    args[0] = Val_long(fi->fh);
+    args[1] = caml_copy_int64(offset);
+    args[2] = caml_alloc_initialized_string(size, buf);
+    int error = invoke("storage_write", 3, args, &count);
+    CAMLreturnT(int, error ? error : Int_val(count));
+}
+
+static int resize_file(const char *name, value arg, off_t length)
+{
+    CAMLparam1(arg);
+    CAMLlocalN(args, 2);
+    value unit;
+    args[1] = caml_copy_int64(length);
+    args[0] = arg;
+    CAMLreturnT(int, invoke(name, 2, args, &unit));
+}
+
+static int mount_truncate(const char *path, off_t length)
+{
+    return resize_file("storage_truncate", caml_copy_string(path), length);
+}
+
+static int mount_ftruncate(const char *path, off_t length, struct fuse_file_info *fi)
+{
+    (void)path;
+    return resize_file("storage_ftruncate", Val_long(fi->fh), length);
+}
+
+static int mount_fsync(const char *path, int data_only, struct fuse_file_info *fi)
+{
+    (void)path;
+    (void)data_only;
+    value handle = Val_long(fi->fh), unit;
+    return invoke("storage_fsync", 1, &handle, &unit);
 }
 
 static int mount_read(const char *path, char *buf, size_t size, off_t offset,
@@ -187,6 +246,11 @@ static const struct fuse_operations operations = {
     .fgetattr = mount_fgetattr,
     .open = mount_open,
     .read = mount_read,
+    .create = mount_create,
+    .write = mount_write,
+    .truncate = mount_truncate,
+    .ftruncate = mount_ftruncate,
+    .fsync = mount_fsync,
     .release = mount_release,
     .opendir = mount_opendir,
     .readdir = mount_readdir,
@@ -195,9 +259,9 @@ static const struct fuse_operations operations = {
     .flag_nopath = 1,
 };
 
-CAMLprim value storage_mount_run(value mountpoint)
+CAMLprim value storage_mount_run(value mountpoint, value writable)
 {
-    CAMLparam1(mountpoint);
+    CAMLparam2(mountpoint, writable);
     if (!caml_string_is_c_safe(mountpoint) || String_val(mountpoint)[0] != '/')
         CAMLreturn(Val_int(1));
     /* argv must survive arbitrary collections during the loop. */
@@ -208,8 +272,10 @@ CAMLprim value storage_mount_run(value mountpoint)
     }
     char *argv[] = {
         "storage_mount", "-f", "-s", "-o",
-        "ro,default_permissions,direct_io,attr_timeout=0,entry_timeout=0,"
-        "negative_timeout=0", path, NULL
+        Bool_val(writable)
+          ? "rw,default_permissions,direct_io,attr_timeout=0,entry_timeout=0,negative_timeout=0"
+          : "ro,default_permissions,direct_io,attr_timeout=0,entry_timeout=0,negative_timeout=0",
+        path, NULL
     };
     struct directory *dirs = NULL;
     int status = 1;
