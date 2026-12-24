@@ -127,6 +127,37 @@ let test_handles state second =
   error "release after shutdown" Unix.EBADF (M.release state again);
   error "open after shutdown" Unix.EBADF (M.open_file state path)
 
+let test_scratch tmp =
+  let point = Filename.concat tmp "scratch-view" in
+  let root = Filename.concat tmp "scratch" in
+  Unix.mkdir point 0o700;
+  Unix.mkdir root 0o700;
+  let state = M.prepare_scratch point root in
+  let create path = M.open_as state path M.Both (Some 0o600) false in
+  Fun.protect ~finally:(fun () -> M.shutdown state) (fun () ->
+    List.iter (fun name -> error name Unix.ENOENT (create name))
+      ["/.storage.rsync-tmp"; "/.storage.mount.test"; "/.storage.control.sock";
+       "/.storage.repairs"; "/example.storage.partial"; "/missing/child"];
+    error "parent write" Unix.EINVAL (create "/../file");
+    let handle = ok "create" (create "/file") in
+    error "exclusive" Unix.EEXIST (create "/file");
+    let read = ok "reader" (M.open_file state "/file") in
+    error "read handle write" Unix.EBADF (M.write state read 0L "bad");
+    error "read handle truncate" Unix.EBADF (M.ftruncate state read 1L);
+    let name = Filename.concat root "file" in
+    let saved = Filename.concat root "saved" in
+    Unix.rename name saved;
+    put name "replacement";
+    error "replaced truncate" Unix.EPERM (M.truncate state "/file" 0L);
+    error "replaced open" Unix.EPERM (M.open_as state "/file" M.Write None true);
+    check "still held" (ok "write" (M.write state handle 0L "old") = 3);
+    ok "sync" (M.fsync state handle);
+    check "pinned read" (ok "read" (M.read state read 0L 4) = "old");
+    check "replacement" (Local_replica.read root "/file" 0L 12 = "replacement");
+    ok "close writer" (M.release state handle);
+    error "stale write" Unix.EBADF (M.write state handle 0L "bad"));
+  error "stopped create" Unix.EBADF (create "/extra")
+
 let () =
   let tmp = Unix.realpath (Sys.getenv "TEST_TMPDIR") in
   let roots = List.map (Filename.concat tmp) ["first"; "second"] in
@@ -152,7 +183,9 @@ let () =
   put (first "mixed") "";
   Unix.mkdir (second "mixed") 0o700;
   put (second "mixed/child") "";
+  test_scratch tmp;
   let state = test_prepare tmp roots in
+  error "readonly create" Unix.EROFS (M.open_as state "/new" M.Write (Some 0o600) false);
   Fun.protect ~finally:(fun () -> M.shutdown state) (fun () ->
       test_namespace state first second;
       test_handles state second);

@@ -1,4 +1,4 @@
-"""Exercise the foreground read-only mount on disposable local members."""
+"""Exercise the foreground mount on disposable local members."""
 
 import errno
 import os
@@ -35,14 +35,16 @@ class MountedRead(unittest.TestCase):
         self.fixture.setUp()
         self.left, self.right = self.fixture.roots
 
-    def mount(self, *, fault=False):
+    def mount(self, *, fault=False, scratch=None):
         # Keep the mount outside the fixture's recursive cleanup. Even after
         # a failed unmount, rmdir cannot descend into the served namespace.
         point = Path(tempfile.mkdtemp(dir=os.environ["TEST_TMPDIR"])).resolve()
         self.addCleanup(point.rmdir)
         self.assertIsNone(fuse_mount_id(point))
         self.mount_id = None
-        server = subprocess.Popen([fault_binary if fault else binary, point, self.left, self.right])
+        args = ([binary, "--scratch", point, scratch] if scratch is not None else
+                [fault_binary if fault else binary, point, self.left, self.right])
+        server = subprocess.Popen(args)
         self.server = server
         self.addCleanup(self.stop_mount, point, server)
         # Bound even a blocking kernel read if a callback hangs.
@@ -54,6 +56,9 @@ class MountedRead(unittest.TestCase):
             self.assertIsNone(server.poll(), "mount exited during startup")
             self.mount_id = fuse_mount_id(point)
             if self.mount_id is not None:
+                if scratch is not None:
+                    self.assertFalse(os.statvfs(point).f_flag & os.ST_RDONLY)
+                    return point
                 self.assertTrue(os.statvfs(point).f_flag & os.ST_RDONLY)
                 self.assertEqual((point / "shared/z").read_bytes(), b"left")
                 return point
@@ -96,6 +101,86 @@ class MountedRead(unittest.TestCase):
         with self.assertRaises(OSError) as caught:
             operation(*args)
         self.assertEqual(caught.exception.errno, expected)
+
+    def test_scratch_writes(self):
+        scratch = self.left / "scratch"
+        scratch.mkdir(mode=0o700)
+        point = self.mount(scratch=scratch)
+
+        def exercise(path):
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600)
+            try:
+                self.assert_errno(errno.EEXIST, os.open, path, os.O_CREAT | os.O_EXCL, 0o600)
+                self.assertEqual(os.write(fd, b"a\x00cd"), 4)
+                self.assertEqual(os.pwrite(fd, b"XY", 1), 2)
+                self.assertEqual(os.pwrite(fd, b"!", 8), 1)
+                first = os.pread(fd, 20, 0)
+                os.fsync(fd)
+                with path.open("ab", buffering=0) as out:
+                    out.write(b"tail")
+                second = os.pread(fd, 20, 0)
+                os.ftruncate(fd, 3)
+                third = os.fstat(fd).st_size, path.read_bytes()
+                os.truncate(path, 6)
+                fourth = os.pread(fd, 20, 0)
+                path.write_bytes(b"new")
+                return first, second, third, fourth, os.pread(fd, 20, 0)
+            finally:
+                os.close(fd)
+
+        expected = exercise(self.right / "reference")
+        self.assertEqual(exercise(point / "example"), expected)
+        self.assertEqual((scratch / "example").read_bytes(), b"new")
+        self.assertEqual(os.listdir(point), ["example"])
+        self.assert_errno(errno.ENOENT, (point / ".storage.repairs").write_bytes, b"x")
+        self.assertFalse((scratch / ".storage.repairs").exists())
+
+    def test_scratch_storage_bytes(self):
+        # Compare the write-visible contract, without enabling Python sync
+        # or requiring identical cache placement and replication behavior.
+        scratch = self.left / "scratch"
+        scratch.mkdir(mode=0o700)
+        point = self.mount(scratch=scratch)
+        fs, name = self.fixture.fs, "/sample"
+        path = point / "sample"
+        writer = fs.create(name, 0o600)
+        try:
+            with path.open("xb", buffering=0) as out:
+                for offset, data in [(0, bytes(range(256)) * 1025), (7, b"abc"), (300000, b"!")]:
+                    expected = fs.write(name, data, offset, writer)
+                    self.assertEqual(os.pwrite(out.fileno(), data, offset), expected)
+                fs.fsync(name, False, writer)
+                os.fsync(out.fileno())
+        finally:
+            fs.release(name, writer)
+        for length in (None, 20, 37):
+            if length is not None:
+                fs.truncate(name, length)
+                os.truncate(path, length)
+            reader = fs.open(name, os.O_RDONLY)
+            try:
+                expected = fs.read(name, 300002, 0, reader)
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(path.stat().st_size, len(expected))
+            finally:
+                fs.release(name, reader)
+
+    def test_scratch_preflight(self):
+        point = Path(tempfile.mkdtemp(dir=os.environ["TEST_TMPDIR"])).resolve()
+        self.addCleanup(point.rmdir)
+        unsafe = self.left / "wide"
+        unsafe.mkdir()
+        unsafe.chmod(0o755)
+        for roots in ([self.left], [unsafe], [self.left, self.right], [point]):
+            with self.subTest(roots=roots):
+                self.assertIsNone(fuse_mount_id(point))
+                self.mount_id = None
+                server = subprocess.Popen([binary, "--scratch", point, *roots])
+                try:
+                    self.assertEqual(server.wait(timeout=5), 1)
+                finally:
+                    if server.poll() is None or fuse_mount_id(point) is not None:
+                        self.stop_mount(point, server)
 
     def test_namespace_and_metadata(self):
         (self.left / "shared").chmod(0o750)

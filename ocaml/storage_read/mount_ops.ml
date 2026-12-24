@@ -1,14 +1,19 @@
-(* Single-threaded, read-only callbacks for preflighted local roots.
+(* Single-threaded callbacks for preflighted local roots.
    Parents must remain stable. Regular leaves may be replaced atomically. *)
 include (struct
   external next : Unix.dir_handle -> string = "storage_read_dir_entry"
 
   module Reader = Local_replica.Make_reader (Mount_stat)
 
+  type file = { reader : Reader.reader; writer : Unix.file_descr option }
+  type access = Read | Write | Both
+  type scratch = { root : string; created : (string, int * int) Hashtbl.t }
+
   type t = {
+    scratch : scratch option;
     point : string;
     roots : string list;
-    readers : (int, Reader.reader) Hashtbl.t;
+    files : (int, file) Hashtbl.t;
     mutable last_handle : int;
     mutable stopped : bool;
   }
@@ -29,17 +34,27 @@ include (struct
       invalid_arg "duplicate member";
     if Local_replica.names next point <> [] then
       invalid_arg "the mountpoint must be empty";
-    { point; roots; readers = Hashtbl.create 16; last_handle = 0; stopped = false }
+    { scratch = None; point; roots; files = Hashtbl.create 16; last_handle = 0; stopped = false }
 
+  let prepare_scratch target member =
+    let state = prepare target [member] in
+    let root = List.hd state.roots in
+    let st = Unix.LargeFile.lstat root in
+    if st.st_uid <> Unix.geteuid () || st.st_perm <> 0o700 ||
+       Local_replica.names next root <> [] then
+      invalid_arg "scratch requires an empty, owned 0700 directory";
+    { state with scratch = Some { root; created = Hashtbl.create 16 } }
+
+  let writable state = Option.is_some state.scratch
   let mountpoint state = state.point
 
   let shutdown state =
     state.stopped <- true;
-    Hashtbl.iter (fun _ reader ->
+    Hashtbl.iter (fun _ { reader; _ } ->
         (* No release caller remains. A close failure must not strand others. *)
         try Reader.close_reader reader with Unix.Unix_error _ -> ())
-      state.readers;
-    Hashtbl.clear state.readers
+      state.files;
+    Hashtbl.clear state.files
 
   let call state f =
     if state.stopped then Error Unix.EBADF
@@ -87,39 +102,127 @@ include (struct
           ~stat:Local_replica.stat state.roots path
         |> Array.of_list)
 
-  let open_file state path =
-    at_path state path (fun path root _ ->
-        (* Never let a stale handle alias a reused descriptor. *)
-        if state.last_handle = max_int then
-          raise (Unix.Unix_error (Unix.EOVERFLOW, "open", path));
+  let fail code = Local_replica.fail code "scratch" ""
+
+  (* The owner supplies an exclusive scratch tree. Never follow another
+     name to write, even when a member is replaced between callbacks. *)
+  let scratch_fd state path access create =
+    let scratch = match state.scratch with
+      | None -> fail Unix.EROFS
+      | Some scratch -> scratch in
+    let path = Path.name (Path.parse path) in
+    if path = "/" then fail Unix.EISDIR;
+    if Filename.dirname path <> "/" || not (Replica_union.visible (Filename.basename path))
+    then fail Unix.ENOENT;
+    let real = Filename.concat scratch.root path in
+    let flags = match access with
+      | Read -> Unix.O_RDONLY | Write -> Unix.O_WRONLY | Both -> Unix.O_RDWR in
+    let extra, perm = match create with
+      | Some mode -> [Unix.O_CREAT; Unix.O_EXCL], mode land 0o600
+      | None ->
+          let _, st = Local_replica.inspect real in
+          if st.st_kind <> Unix.S_REG then fail Unix.EISDIR;
+          [], 0 in
+    let fd = Unix.openfile real (flags :: Unix.O_CLOEXEC :: Unix.O_NONBLOCK :: extra) perm in
+    try
+      let st = Unix.LargeFile.fstat fd in
+      let identity = st.st_dev, st.st_ino in
+      if st.st_kind <> Unix.S_REG || st.st_nlink <> 1 then fail Unix.EPERM;
+      (match create with
+       | Some _ -> Hashtbl.replace scratch.created path identity
+       | None -> if Hashtbl.find_opt scratch.created path <> Some identity then
+           fail Unix.EPERM);
+      fd
+    with exn -> Unix.close fd; raise exn
+
+  let open_as state path access create truncate =
+    call state (fun () ->
+        if state.last_handle = max_int then fail Unix.EOVERFLOW;
         let handle = state.last_handle + 1 in
-        let reader = Reader.open_reader root path in
-        (try Hashtbl.add state.readers handle reader with exn ->
-           Reader.close_reader reader;
-           raise exn);
+        let file =
+          if access = Read && create = None && not truncate then
+            let root, _ = lookup state (Path.parse path) in
+            { reader = Reader.open_reader root path; writer = None }
+          else begin
+            if truncate && access = Read then fail Unix.EACCES;
+            let fd = scratch_fd state path access create in
+            try
+              if truncate then Unix.LargeFile.ftruncate fd 0L;
+              { reader = Reader.adopt path fd;
+                writer = if access = Read then None else Some fd }
+            with exn -> Unix.close fd; raise exn
+          end in
+        (try Hashtbl.add state.files handle file with exn ->
+           Reader.close_reader file.reader; raise exn);
         state.last_handle <- handle;
         handle)
 
+  let open_file state path = open_as state path Read None false
+
   let with_handle state handle f =
     call state (fun () ->
-        match Hashtbl.find_opt state.readers handle with
+        match Hashtbl.find_opt state.files handle with
         | None -> raise (Unix.Unix_error (Unix.EBADF, "handle", ""))
-        | Some reader -> f reader)
+        | Some file -> f file)
 
   let fgetattr state handle =
-    with_handle state handle (fun reader ->
-        Reader.reader_stats reader)
+    with_handle state handle (fun file ->
+        Reader.reader_stats file.reader)
 
   let read state handle offset count =
-    with_handle state handle (fun reader ->
-        Reader.read_range reader offset count)
+    with_handle state handle (fun file ->
+        Reader.read_range file.reader offset count)
+
+  let writer file = match file.writer with
+    | Some fd -> fd
+    | None -> fail Unix.EBADF
+
+  (* FUSE supplies the position, including for append. The single-thread
+     loop owns the descriptor offset. OCaml can split one FUSE request
+     into multiple system calls. Report partial progress on a later fault. *)
+  let write state handle offset bytes =
+    with_handle state handle (fun file ->
+        let fd = writer file in
+        if offset < 0L then fail Unix.EINVAL;
+        ignore (Unix.LargeFile.lseek fd offset Unix.SEEK_SET);
+        let length = String.length bytes in
+        let rec write_from pos =
+          if pos = length then pos
+          else
+            match Unix.single_write_substring fd bytes pos (length - pos) with
+            | 0 -> if pos = 0 then fail Unix.EIO else pos
+            | n -> write_from (pos + n)
+            | exception Unix.Unix_error (Unix.EINTR, _, _) -> write_from pos
+            | exception Unix.Unix_error _ when pos > 0 -> pos
+        in
+        write_from 0)
+
+  let truncate state path length =
+    call state (fun () ->
+        let fd = scratch_fd state path Write None in
+        Fun.protect ~finally:(fun () -> Unix.close fd)
+          (fun () -> Unix.LargeFile.ftruncate fd length))
+
+  let ftruncate state handle length =
+    with_handle state handle (fun file -> Unix.LargeFile.ftruncate (writer file) length)
+
+  let fsync state handle =
+    with_handle state handle (fun file -> Reader.sync file.reader)
 
   let release state handle =
-    with_handle state handle (fun reader ->
-        Hashtbl.remove state.readers handle;
-        Reader.close_reader reader)
+    with_handle state handle (fun file ->
+        Hashtbl.remove state.files handle;
+        Reader.close_reader file.reader)
 end : sig
   type t
+  type access = Read | Write | Both
+  val prepare_scratch : string -> string -> t
+  val writable : t -> bool
+  val open_as : t -> string -> access -> int option -> bool -> (int, Unix.error) result
+  val write : t -> int -> int64 -> string -> (int, Unix.error) result
+  val truncate : t -> string -> int64 -> (unit, Unix.error) result
+  val ftruncate : t -> int -> int64 -> (unit, Unix.error) result
+  val fsync : t -> int -> (unit, Unix.error) result
   val prepare : string -> string list -> t
   val mountpoint : t -> string
   val shutdown : t -> unit
