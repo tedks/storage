@@ -2,6 +2,7 @@
 type command =
   | List_dir of string * string list
   | Stat of string * string list
+  | Cat of string * string list
   | Read of string * int64 * int * string list
 
 let valid_path path =
@@ -26,6 +27,8 @@ let parse = function
       Some (List_dir (path, roots))
   | "stat" :: path :: roots when valid_paths path roots ->
       Some (Stat (path, roots))
+  | "cat" :: path :: roots when valid_paths path roots ->
+      Some (Cat (path, roots))
   | "read" :: path :: offset :: count :: roots when valid_paths path roots ->
       (match decimal offset, decimal count with
        | Some off, Some len when off >= 0L && len >= 0L && len <= 16_777_216L ->
@@ -42,6 +45,9 @@ let execute = function
       let _, st = Replica_union.lookup ~stat:Local_replica.stat roots path in
       let kind = if st.st_kind = Unix.S_DIR then "directory" else "file" in
       Printf.printf "%s %04o %Ld %.17g\n" kind st.st_perm st.st_size st.st_mtime
+  | Cat (path, roots) ->
+      let root, _ = Replica_union.resolve ~stat:Local_replica.stat roots path in
+      Local_replica.iter_chunks root path (output_string stdout)
   | Read (path, offset, count, roots) ->
       let root, _ = Replica_union.resolve ~stat:Local_replica.stat roots path in
       output_string stdout (Local_replica.read root path offset count)
@@ -62,7 +68,7 @@ let diagnostic = function
 let run args =
   match parse args with
   | None ->
-      prerr_endline "usage: storage_read list PATH ROOT...\n       storage_read stat PATH ROOT...\n       storage_read read PATH OFFSET COUNT ROOT...";
+      prerr_endline "usage: storage_read list PATH ROOT...\n       storage_read stat PATH ROOT...\n       storage_read cat PATH ROOT...\n       storage_read read PATH OFFSET COUNT ROOT...";
       2
   | Some command ->
       try

@@ -9,6 +9,7 @@ so this probe cannot confine reads in a tree another process can change.
 ```text
 storage_read list PATH ROOT...
 storage_read stat PATH ROOT...
+storage_read cat PATH ROOT...
 storage_read read PATH OFFSET COUNT ROOT...
 ```
 
@@ -25,6 +26,10 @@ storage_read read PATH OFFSET COUNT ROOT...
   uses 17 significant digits of floating-point precision. For a merged
   directory, all fields come from the first member holding that directory.
   These are local member attributes, before any mount or cache policy.
+- `cat` streams the entire file from a single open descriptor in chunks
+  of at most 64 KiB. It stops at the size observed on open. On premature
+  EOF it reports `EIO`. Discard any output if the command fails, since an
+  earlier chunk may already have reached stdout.
 - `read` emits up to COUNT bytes from OFFSET with no framing. EOF and a
   zero count yield empty output on a readable file. Both numbers take
   one to 19 ASCII decimal digits. OFFSET fits a nonnegative signed 64-bit

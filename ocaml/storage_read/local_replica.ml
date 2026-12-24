@@ -106,3 +106,19 @@ end)
 let read root path offset count =
   check_range path offset count;
   with_reader root path (fun reader -> read_range reader offset count)
+
+(* Capture EOF once. Name replacement cannot redirect a live stream.
+   A sink can already have received bytes when a later read fails. *)
+let iter_chunks root path emit =
+  with_reader root path (fun reader ->
+      let size = (reader_stats reader).st_size in
+      let rec copy offset =
+        if offset < size then begin
+          let count = Int64.to_int (Int64.min 65536L (Int64.sub size offset)) in
+          let chunk = read_range reader offset count in
+          if String.length chunk <> count then fail Unix.EIO "read" path;
+          emit chunk;
+          copy (Int64.add offset (Int64.of_int count))
+        end
+      in
+      copy 0L)
