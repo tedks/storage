@@ -50,15 +50,31 @@ py_test(
     deps = [":harness"],
 )
 
-# Needs the OCaml executable, which this tree cannot build: no OCaml
-# toolchain is declared here. Build it elsewhere and name it:
-#   --test_arg=--ocaml-binary=/absolute/path/to/storage_info
-# manual, so that //... does not run it without one.
+# Optional comparison with an externally built binary. Disable result reuse.
 py_test(
     name = "info_differential_test",
     srcs = ["info_differential_test.py"],
     env_inherit = ["FUSE_LIBRARY_PATH"],
     legacy_create_init = 0,
+    tags = [
+        "manual",
+        "no-remote",
+    ],
+    deps = [
+        ":harness",
+        "@pypi//click",
+    ],
+)
+
+# The local comparison includes the exact native binary in the action key.
+py_test(
+    name = "local_info_parity_test",
+    srcs = ["info_differential_test.py"],
+    args = ["--ocaml-binary=$(rootpath //ocaml/storage_info:storage_info)"],
+    data = ["//ocaml/storage_info:storage_info"],
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    legacy_create_init = 0,
+    main = "info_differential_test.py",
     tags = [
         "manual",
         "no-remote",

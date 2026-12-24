@@ -1,10 +1,7 @@
 """Compare the OCaml `storage info` slice with the Python CLI, case by case.
 
-    bazel test //ocaml/differential:info_differential_test \\
-        --test_arg=--ocaml-binary=/absolute/path/to/storage_info
-
-This tree declares no OCaml toolchain, so the slice is built elsewhere and
-named here by absolute path. Both implementations run in the same fixture
+Bazel supplies the native binary as a runfile for the local comparison.
+Both implementations run in the same fixture
 with the same arguments and environment; the slice reads configs through
 the decoder adapter (xattr_yaml_decoder.py). What must agree, per case, is
 set by the case's `expect` (see cases.py).
@@ -263,9 +260,11 @@ if __name__ == "__main__":
     parser.add_argument("--ocaml-binary", default=os.environ.get("STORAGE_INFO_OCAML"))
     arguments, remaining = parser.parse_known_args()
     binary = arguments.ocaml_binary
-    if not binary or not os.path.isabs(binary) or not os.access(binary, os.X_OK):
+    if binary:
+        binary = os.path.abspath(binary)
+    if not binary or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         print(
-            "info_differential_test needs --ocaml-binary=/absolute/path of the built OCaml "
+            "info_differential_test needs --ocaml-binary=PATH of the built OCaml "
             f"`storage info` slice (got {binary!r}); see ocaml/README.md",
             file=sys.stderr,
         )

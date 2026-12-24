@@ -1,8 +1,9 @@
 # OCaml transition: `storage info`
 
-A first vertical slice of Storage in OCaml: `storage info PATH` and its
+This experiment implements `storage info PATH` and its
 `--help`, compared with the Python CLI on stdout, stderr and exit status.
-It is opt-in and isolated. Nothing in the Python package calls it, no mount
+For local file reads, see [the read probe](read_differential/README.md).
+The info probe is opt-in and isolated. Nothing in the Python package calls it, no mount
 uses it, and no gate builds or runs it.
 
 ## What is here
@@ -76,18 +77,18 @@ nix develop --command bazel test //ocaml/differential:info_characterization_test
 nix develop --command bazel run //ocaml/differential:characterize -- --write   # re-record
 ```
 
-No OCaml toolchain is declared in this tree, so the OCaml is built
-elsewhere. Any build works that compiles the modules in dependency order
-(listed in `storage_info/BUILD`) with OCaml 4.14 or later and links the
-executable with the distribution's `unix` library. Then:
+Use the [OCaml shell](BUILDING.md) to compare the in-tree implementation.
+Bazel tracks the executable as a test input.
 
 ```bash
-nix develop --command bazel test //ocaml/differential:info_differential_test \
-  --test_arg=--ocaml-binary=/absolute/path/to/storage_info
+nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
+  //ocaml/differential:local_info_parity_test
 ```
 
-`--test_env=STORAGE_INFO_OCAML=/absolute/path` does the same and can be
-given alongside other test targets. The target is `manual`.
+For an external executable, use the manual target
+`//ocaml/differential:info_differential_test` with
+`--test_arg=--ocaml-binary=/absolute/path/to/storage_info` and
+`--nocache_test_results`.
 
 ## What the characterization found
 

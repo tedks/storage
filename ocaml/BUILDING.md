@@ -38,11 +38,10 @@ nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
   //ocaml/storage_info:storage_info_test
 ```
 
-To compare this build with the Python CLI on temporary fixtures, run
-the following after the build. The comparison requires user xattrs.
+To compare the native build with the Python CLI on temporary fixtures,
+use a filesystem with user xattrs.
 
 ```bash
-nix develop --command bazel test //ocaml/differential:info_differential_test \
-  --test_arg=--ocaml-binary="$(realpath bazel-bin/ocaml/storage_info/storage_info)" \
-  --nocache_test_results
+nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
+  //ocaml/differential:local_info_parity_test
 ```
