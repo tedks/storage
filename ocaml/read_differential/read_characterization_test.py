@@ -1,4 +1,4 @@
-"""Check Python behavior independently of the private executable."""
+"""Check Python behavior independently of the native executable."""
 
 import unittest
 
