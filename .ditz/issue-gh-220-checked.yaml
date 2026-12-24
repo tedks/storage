@@ -5,8 +5,8 @@ type: task
 component: default
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: unstarted
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-12-24T04:45:53-00:00
 references: []
 log_events:
@@ -18,5 +18,10 @@ log_events:
   who: Ted Smith
   what: blocks gh-220
   comment: ""
+- time: 2026-12-24T04:46:16-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: 'PR #226 merged at ff72bd2b. The checked Linux executable rejects an injected
+    EIO with no partial output and closes the handle.'
 blocks:
 - gh-220
