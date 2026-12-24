@@ -43,6 +43,13 @@ class Differential(read_fixture.ReadCases):
         (self.roots[1] / "large").write_bytes(data)
         self.compare(["cat", "/large"], data)
 
+    def test_cat_output_failure(self):
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([self.binary, "cat", "/bulk", *self.roots],
+                                    stdout=sink, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(result.stderr.startswith(b"storage_read: "), result.stderr)
+
     def test_cat_errors(self):
         self.compare(["cat", "/shared"], b"", errno.EISDIR)
         self.compare(["cat", "/absent"], b"", errno.ENOENT)

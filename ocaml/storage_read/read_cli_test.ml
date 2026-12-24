@@ -9,6 +9,8 @@ let () =
   let read off len = ["read"; "/a"; off; len; "/b"; "/c"] in
   check ["list"; "/"; "/b"; "/a"] (Some (List_dir ("/", ["/b"; "/a"])));
   check ["stat"; "/x"; "/a"; "/b"] (Some (Stat ("/x", ["/a"; "/b"])));
+  check ["cat"; "/x"; "/a"] (Some (Cat ("/x", ["/a"])));
+  check ["cat"; "/x"] None;
   check ["stat"; "/x"] None;
   check ["stat"; "/x"; "relative"] None;
   check (read "000" "0") (Some (Read ("/a", 0L, 0, ["/b"; "/c"])));
