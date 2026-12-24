@@ -134,7 +134,14 @@ class MountedRead(unittest.TestCase):
         for i, name in enumerate(names):
             (self.fixture.roots[i % 2] / "shared" / name).touch()
         point = self.mount()
-        self.assertCountEqual(os.listdir(point / "shared"), names + ["a\nb", "z", "é"])
+        fd = os.open(point / "shared", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            first = os.listdir(fd)
+            self.assertCountEqual(first, names + ["a\nb", "z", "é"])
+            os.lseek(fd, 0, os.SEEK_SET)
+            self.assertEqual(os.listdir(fd), first)
+        finally:
+            os.close(fd)
 
     def test_ranges(self):
         offset = 2**32 + 3
