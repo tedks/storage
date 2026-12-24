@@ -2,6 +2,7 @@
 
 import errno
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,6 +83,29 @@ class ReadCases(unittest.TestCase):
                     self.fs.release(path, handle)
                 self.assertEqual(data, expected)
                 self.compare(["read", path, str(offset), str(count)], data)
+
+    def test_stat(self):
+        # Attribute selection follows member order for merged directories.
+        first, second = self.roots
+        (first / "shared").chmod(0o750)
+        (second / "shared").chmod(0o700)
+        for path, holder in [("/", first), ("/shared", first),
+                             ("/shared/z", first), ("/shared/a\nb", second),
+                             ("/shared/é", second)]:
+            with self.subTest(path=path):
+                os.utime(holder / path.lstrip("/"), (0, 1234567890.25))
+                st = self.members[holder.name].stat(path)
+                kind = "directory" if stat.S_ISDIR(st.st_mode) else "file"
+                mode = stat.S_IMODE(st.st_mode)
+                row = f"{kind} {mode:04o} {st.st_size} {st.st_mtime:.17g}\n"
+                self.compare(["stat", path], row.encode("ascii"))
+
+    def test_stat_errors(self):
+        for path, error in [("/missing", errno.ENOENT), ("/bulk/x", errno.ENOTDIR)]:
+            with self.assertRaises(OSError) as caught:
+                self.members["second member"].stat(path)
+            self.assertEqual(caught.exception.errno, error)
+            self.compare(["stat", path], b"", error)
 
     def test_missing(self):
         with self.assertRaises(OSError) as caught:

@@ -25,6 +25,7 @@ class Differential(read_fixture.ReadCases):
         (self.roots[1] / "shared" / "z").write_bytes(b"also")
         self.compare(["read", "/shared/z", "0", "4"], b"", errno.EEXIST)
         self.compare(["list", "/shared"], b"", errno.EEXIST)
+        self.compare(["stat", "/shared/z"], b"", errno.EEXIST)
 
     def test_ambiguous_ancestor(self):
         (self.roots[1] / "empty").write_bytes(b"other")
@@ -50,6 +51,7 @@ class Differential(read_fixture.ReadCases):
 
     def test_usage(self):
         usage = (b"usage: storage_read list PATH ROOT...\n"
+                 b"       storage_read stat PATH ROOT...\n"
                  b"       storage_read read PATH OFFSET COUNT ROOT...\n")
         for args in (["list", "/../shared"], ["read", "/bulk", "0", "16777217"],
                      ["read", "/bulk", "-1", "1"], ["list", "relative"]):
