@@ -144,7 +144,9 @@ let parse stream =
     if !position = length then List.rev parsed
     else begin
       let one = record () in
-      records (one :: parsed)
+      match one with
+      | Raised _ when !position < length -> fail "data after decoder exception"
+      | _ -> records (one :: parsed)
     end
   in
   if

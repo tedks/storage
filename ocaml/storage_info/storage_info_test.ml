@@ -410,13 +410,14 @@ let world ?(missing = []) ?(unreadable = []) answers =
     decode =
       (fun paths ->
         asked := paths;
-        Ok
-          (stream
-             (List.map
-                (fun path ->
-                  Option.value ~default:Decoder_wire.Absent
-                    (List.assoc_opt path answers))
-                paths)));
+        let rec visit = function
+          | [] -> []
+          | path :: rest ->
+              match List.assoc_opt path answers with
+              | Some (Decoder_wire.Raised _ as error) -> [error]
+              | answer -> Option.value ~default:Decoder_wire.Absent answer :: visit rest
+        in
+        Ok (stream (visit paths)));
   }
 
 let decoding answer =
@@ -674,6 +675,11 @@ let () =
   failed "the decoder adapter breaks the format" 71
     (slice "decoder adapter: the stream does not start with the version 1 header")
     (Storage_info.run (decoding (Ok "nonsense")) [ leaf ]);
+  failed "an exception must end the response" 71
+    (slice "decoder adapter: data after decoder exception at byte 34")
+    (Storage_info.run
+       (decoding (Ok (stream [ Decoder_wire.Raised "TypeError"; Decoder_wire.Absent ])))
+       [ "t/a" ]);
   failed "early decoder exception ends the walk" 1
     (slice "invalid user.storage.config on t/a/b: the Python decoder raises TypeError")
     (Storage_info.run
