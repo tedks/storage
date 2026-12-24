@@ -178,13 +178,24 @@ include (struct
     | None -> fail Unix.EBADF
 
   (* FUSE supplies the position, including for append. The single-thread
-     loop owns the descriptor offset. A short direct write stays short. *)
+     loop owns the descriptor offset. OCaml can split one FUSE request
+     into multiple system calls. Report partial progress on a later fault. *)
   let write state handle offset bytes =
     with_handle state handle (fun file ->
         let fd = writer file in
         if offset < 0L then fail Unix.EINVAL;
         ignore (Unix.LargeFile.lseek fd offset Unix.SEEK_SET);
-        Unix.single_write_substring fd bytes 0 (String.length bytes))
+        let length = String.length bytes in
+        let rec write_from pos =
+          if pos = length then pos
+          else
+            match Unix.single_write_substring fd bytes pos (length - pos) with
+            | 0 -> if pos = 0 then fail Unix.EIO else pos
+            | n -> write_from (pos + n)
+            | exception Unix.Unix_error (Unix.EINTR, _, _) -> write_from pos
+            | exception Unix.Unix_error _ when pos > 0 -> pos
+        in
+        write_from 0)
 
   let truncate state path length =
     call state (fun () ->
