@@ -30,3 +30,19 @@ py_test(
     ],
     deps = [":read_fixture"],
 )
+
+# Declare the binary as a test input so changing OCaml sources reruns the comparison.
+py_test(
+    name = "local_read_parity_test",
+    srcs = ["read_differential_test.py"],
+    args = ["--ocaml-binary=$(rootpath //ocaml/storage_read:storage_read)"],
+    data = ["//ocaml/storage_read:storage_read"],
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    legacy_create_init = 0,
+    main = "read_differential_test.py",
+    tags = [
+        "manual",
+        "no-remote",
+    ],
+    deps = [":read_fixture"],
+)

@@ -1,0 +1,42 @@
+"""Local builds of small, flat OCaml programs with the Nix compiler."""
+
+load("@bazel_skylib//rules:native_binary.bzl", "native_binary", "native_test")
+
+def compile_program(name, srcs, test = False):
+    """Compile the listed basenames in dependency order, entry point last."""
+    tags = ["manual", "no-remote"]
+
+    # ocamlopt writes intermediate files beside its inputs. Give each action
+    # its own copies, even when the sandbox is disabled.
+    native.genrule(
+        name = name + "_compile",
+        srcs = srcs,
+        outs = [name + ".bin"],
+        executable = True,
+        tags = tags,
+        testonly = test,
+        cmd = """
+            export PATH="$${STORAGE_OCAML_PATH:?Use nix develop .#ocaml and --action_env=STORAGE_OCAML_PATH}"
+            out="$$PWD/$@"
+            work=$$(mktemp -d "$$PWD/$(@D)/ocaml.XXXXXXXX")
+            trap 'rm -rf -- "$$work"' EXIT
+            cp $(SRCS) "$$work/"
+            cd "$$work"
+            ocamlopt -I +unix unix.cmxa -o "$$out" """ + " ".join(srcs),
+    )
+
+    if test:
+        native_test(
+            name = name,
+            src = ":" + name + "_compile",
+            size = "small",
+            tags = tags,
+        )
+    else:
+        native_binary(
+            name = name,
+            src = ":" + name + "_compile",
+            out = name,
+            tags = tags,
+            visibility = ["//visibility:public"],
+        )

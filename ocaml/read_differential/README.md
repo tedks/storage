@@ -1,0 +1,62 @@
+# Checking the local read slice
+
+`storage_read` is a standalone probe for **disposable, immutable local
+directories**. Supply one to 128 distinct, existing replica roots in member
+order. Use only regular files and directories. Keep the tree unchanged for
+the whole invocation. Component checks and file opens are separate operations,
+so this probe cannot confine reads in a tree another process can change.
+
+```text
+storage_read list PATH ROOT...
+storage_read read PATH OFFSET COUNT ROOT...
+```
+
+- PATH is absolute within the virtual filesystem. Each ROOT is an absolute
+  host directory. Each argument naming a path is limited to 4095 bytes.
+  Parent components (`..`) and symlink traversal are refused.
+- `list` emits sorted filename bytes, each followed by a NUL. Overlapping
+  directories merge. Listings omit synthetic dots and internal Storage
+  artifacts. A missing path or a regular file yields an empty listing,
+  matching a direct unmounted `StorageFS.readdir` call.
+- `read` emits up to COUNT bytes from OFFSET with no framing. EOF and a
+  zero count yield empty output on a readable file. Both numbers take
+  one to 19 ASCII decimal digits. OFFSET fits a nonnegative signed 64-bit
+  integer and COUNT is at most 16 MiB (16777216 bytes).
+- Success exits 0. Invalid arguments print usage on stderr and exit 2.
+  Filesystem errors print a diagnostic on stderr and exit 1. A missing
+  read reports `ENOENT`, a directory read reports `EISDIR`.
+- Multiple holders of a regular file or a file/directory collision cause
+  `EEXIST` at the requested name or among a listing's visible children.
+  Keep ancestors unambiguous. The probe has no index, verified checksums
+  or conflict views. It sorts bytes, so comparisons with Python's text
+  order assume UTF-8 names.
+
+## Tests
+
+From the repository root, build and compare the native program in one step.
+Bazel tracks the binary as a test input. See [the build notes](../BUILDING.md)
+for the individual OCaml unit tests.
+
+```sh
+nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
+  //ocaml/read_differential:local_read_parity_test
+```
+
+Run the Python characterization independently. For the differential, supply
+the absolute path of the separately built native executable. Disable test
+result reuse because Bazel cannot track changes to that external file.
+
+```sh
+nix develop --command bazel test //ocaml/read_differential:read_characterization_test
+nix develop --command bazel test //ocaml/read_differential:read_differential_test \
+  --nocache_test_results --test_arg=--ocaml-binary=/absolute/path/to/storage_read
+```
+
+Both tests require Linux, libfuse 2 for Python imports, and a temporary
+filesystem suitable for the Storage cache. Neither mounts FUSE. Each test
+creates its members, cache and SQLite index under TEST_TMPDIR, with sync and
+watchers off. The fixtures check `StorageFS.readdir` and
+`StorageFS.open/read/release` against known names and bytes, then compare
+the executable's exact stdout, stderr and exit status. The directory-read
+error comes from `LocalBackend.read_file` directly. Ambiguous replicas,
+symlink traversal and syntax errors are separate CLI contract checks.

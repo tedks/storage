@@ -43,8 +43,8 @@ class Differential(read_fixture.ReadCases):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--ocaml-binary", type=Path, required=True)
-    binary = parser.parse_args().ocaml_binary
-    if not binary.is_absolute() or not binary.is_file():
-        parser.error("--ocaml-binary must name a file by absolute path")
+    binary = parser.parse_args().ocaml_binary.absolute()
+    if not binary.is_file():
+        parser.error("--ocaml-binary must name a file")
     Differential.binary = binary
     unittest.main(argv=[__file__])

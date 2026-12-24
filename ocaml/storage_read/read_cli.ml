@@ -1,4 +1,4 @@
-(* Private read-only probe for controlled local replicas. *)
+(* Standalone read-only probe for controlled local replicas. *)
 type command =
   | List_dir of string * string list
   | Read of string * int64 * int * string list
