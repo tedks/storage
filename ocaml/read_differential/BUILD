@@ -67,5 +67,6 @@ py_test(
     srcs = ["directory_error_test.py"],
     args = ["$(rootpath //ocaml/storage_read:failing_listing)"],
     data = ["//ocaml/storage_read:failing_listing"],
+    legacy_create_init = 0,
     tags = ["manual", "no-remote"],
 )

@@ -1,5 +1,5 @@
 (* Linux native test. All files belong to Bazel's disposable TEST_TMPDIR.
-   Only the generation test changes the tree, after opening its reader. *)
+   Replacement and truncation fixtures mutate only their own open files. *)
 module R = Local_replica
 
 let checks = ref 0
@@ -35,6 +35,18 @@ let make_fixture root data high =
   Unix.symlink "sub/data" (at "link");
   Unix.symlink "absent" (at "dangling");
   Unix.mkfifo (at "pipe") 0o600
+
+let test_directory_cleanup root =
+  let captured = ref None in
+  let fail_read dir =
+    captured := Some dir;
+    raise (Unix.Unix_error (Unix.EIO, "readdir", ""))
+  in
+  expect_error "propagate directory failure" Unix.EIO
+    (fun () -> R.listdir_using fail_read root "/sub");
+  let dir = Option.get !captured in
+  expect_error "directory closed after failure" Unix.EBADF
+    (fun () -> Unix.readdir dir)
 
 let test_generation root =
   R.with_reader root "/current" (fun old ->
@@ -174,6 +186,7 @@ let () =
   expect_error "root ancestor link" Unix.ELOOP
     (fun () -> R.stat (root ^ "/alias/data") "/");
   expect_error "special file" Unix.EINVAL (fun () -> stat "/pipe");
+  test_directory_cleanup root;
   test_stream root data;
   test_generation root;
   test_lifetime root;

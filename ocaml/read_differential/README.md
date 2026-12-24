@@ -26,7 +26,7 @@ storage_read read PATH OFFSET COUNT ROOT...
   uses 17 significant digits of floating-point precision. For a merged
   directory, all fields come from the first member holding that directory.
   These are local member attributes, before any mount or cache policy.
-  They cannot recover nanosecond precision. For example, at one nanosecond
+  The displayed modification time cannot recover nanosecond precision. For example, at one nanosecond
   before Unix second 1700000001, Python rounds up to that second and
   OCaml 5.3 reports 1700000000.9999998. The tests pin this difference.
   Do not use the displayed time as a file identity or version token.
@@ -51,10 +51,29 @@ storage_read read PATH OFFSET COUNT ROOT...
   no index, verified checksums or conflict views. It sorts bytes, so comparisons with Python's text
   order assume UTF-8 names.
 
-Directory iteration assumes successful reads after opening the directory.
+The standard-library executable assumes successful directory reads after open.
 The pinned OCaml runtime can treat a mid-scan I/O failure as EOF, omitting
 entries or concealing a collision. Do not rely on these listings to confirm
-absence on fallible storage. Issue #220 tracks error-aware iteration.
+absence on fallible storage.
+
+## Checked directory reads on Linux
+
+For the same command set with error-aware directory iteration, build
+the separate Linux executable with the matching OCaml C headers.
+
+```sh
+nix develop .#ocaml --command bazel build --action_env=STORAGE_OCAML_PATH \
+  //ocaml/storage_read:storage_read_checked
+nix develop .#ocaml --command bazel test --action_env=STORAGE_OCAML_PATH \
+  //ocaml/read_differential:checked_read_parity_test \
+  //ocaml/read_differential:directory_error_test
+```
+
+The checked executable uses the Linux glibc `readdir64` interface. It checks
+errno before treating a null result as EOF. A read failure aborts the listing
+before it emits names. The error test links a test-only wrapper that fails
+after a real entry. This variant still requires a controlled immutable tree.
+The original executable has no C stub and retains the limitation above.
 
 ## Tests
 
@@ -83,7 +102,9 @@ creates its members, cache and SQLite index under TEST_TMPDIR, with sync and
 watchers off. The fixtures check `StorageFS.readdir` and
 `StorageFS.open/read/release` against known names and bytes, then compare
 the executable's exact stdout, stderr and exit status. Expected metadata
-comes from `LocalBackend.stat`. The directory-read error comes from
+comes from `LocalBackend.stat`, except for the explicit rollover difference.
+The fractional tests skip on filesystems that round their input nanoseconds.
+The directory-read error comes from
 `LocalBackend.read_file` directly. The standalone CLI contract checks cover
 ambiguous replicas, symlink traversal, missing roots, extreme EOF, reads
 beneath regular files, large streams, output failures and syntax errors.
