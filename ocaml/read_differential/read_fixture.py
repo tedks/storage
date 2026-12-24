@@ -1,7 +1,6 @@
 """Cold unmounted Python Storage operations over disposable local members."""
 
 import errno
-import math
 import os
 import stat
 import tempfile
@@ -101,26 +100,20 @@ class ReadCases(unittest.TestCase):
                 row = f"{kind} {mode:04o} {st.st_size} {st.st_mtime:.17g}\n"
                 self.compare(["stat", path], row.encode("ascii"))
 
-    def test_stat_fractional_seconds(self):
+    def bulk_stat_at(self, ns):
         root = self.roots[1]
-        member = self.members[root.name]
-        for ns in (1_700_000_000_123_456_789, 1_700_000_000_999_999_999):
-            with self.subTest(ns=ns):
-                os.utime(root / "bulk", ns=(0, ns))
-                st = member.stat("/bulk")
-                if st.st_mtime_ns != ns:
-                    self.skipTest("fixture filesystem rounded the requested nanoseconds")
-                seconds = st.st_mtime
-                if ns == 1_700_000_000_999_999_999:
-                    # A deliberate runtime difference, separate from parity:
-                    # OCaml 5.3 avoids rounding into the next whole second.
-                    self.assertEqual(seconds, 1_700_000_001.0)
-                    seconds = math.nextafter(seconds, -math.inf)
-                else:
-                    self.assertNotEqual(f"{seconds:.12g}", f"{seconds:.17g}")
-                mode = stat.S_IMODE(st.st_mode)
-                row = f"file {mode:04o} {st.st_size} {seconds:.17g}\n"
-                self.compare(["stat", "/bulk"], row.encode("ascii"))
+        os.utime(root / "bulk", ns=(0, ns))
+        st = self.members[root.name].stat("/bulk")
+        if st.st_mtime_ns != ns:
+            self.skipTest("fixture filesystem rounded the requested nanoseconds")
+        return st
+
+    def test_stat_fractional_seconds(self):
+        st = self.bulk_stat_at(1_700_000_000_123_456_789)
+        self.assertNotEqual(f"{st.st_mtime:.12g}", f"{st.st_mtime:.17g}")
+        mode = stat.S_IMODE(st.st_mode)
+        row = f"file {mode:04o} {st.st_size} {st.st_mtime:.17g}\n"
+        self.compare(["stat", "/bulk"], row.encode("ascii"))
 
     def test_stat_errors(self):
         for path, error in [("/missing", errno.ENOENT), ("/bulk/x", errno.ENOTDIR)]:

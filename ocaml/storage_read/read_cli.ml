@@ -36,9 +36,9 @@ let parse = function
        | _ -> None)
   | _ -> None
 
-let execute = function
+let execute ~listdir = function
   | List_dir (path, roots) ->
-      Replica_union.listdir ~listdir:Local_replica.listdir ~stat:Local_replica.stat
+      Replica_union.listdir ~listdir ~stat:Local_replica.stat
         roots path
       |> List.iter (fun name -> output_string stdout name; output_char stdout '\000')
   | Stat (path, roots) ->
@@ -65,14 +65,14 @@ let diagnostic = function
   | Unix.ENAMETOOLONG -> "ENAMETOOLONG"
   | err -> Unix.error_message err
 
-let run args =
+let run ?(listdir = Local_replica.listdir) args =
   match parse args with
   | None ->
       prerr_endline "usage: storage_read list PATH ROOT...\n       storage_read stat PATH ROOT...\n       storage_read cat PATH ROOT...\n       storage_read read PATH OFFSET COUNT ROOT...";
       2
   | Some command ->
       try
-        execute command;
+        execute ~listdir command;
         flush stdout;
         0
       with

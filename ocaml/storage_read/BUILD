@@ -44,3 +44,22 @@ test_suite(
         ":replica_union_test",
     ],
 )
+
+compile_program(
+    name = "storage_read_checked",
+    srcs = READ_MODULES + [
+        "checked_dir.c",
+        "storage_read_checked.ml",
+    ],
+)
+
+compile_program(
+    name = "failing_listing",
+    srcs = READ_MODULES + [
+        "inject_readdir_error.c",
+        "checked_dir.c",
+        "storage_read_checked.ml",
+    ],
+    linkopts = ["-ccopt", "-Wl,--wrap=readdir64"],
+    test_binary = True,
+)

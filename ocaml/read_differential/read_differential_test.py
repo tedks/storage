@@ -2,7 +2,9 @@
 
 import argparse
 import errno
+import math
 import os
+import stat
 import subprocess
 import unittest
 from pathlib import Path
@@ -20,6 +22,13 @@ class Differential(read_fixture.ReadCases):
     def compare(self, args, output, error=None):
         diagnostic = b"" if error is None else f"storage_read: {errno.errorcode[error]}\n".encode()
         self.invoke(args, int(error is not None), output, diagnostic)
+
+    def test_stat_rollover_runtime_difference(self):
+        st = self.bulk_stat_at(1_700_000_000_999_999_999)
+        self.assertEqual(st.st_mtime, 1_700_000_001.0)
+        seconds = math.nextafter(st.st_mtime, -math.inf)
+        row = f"file {stat.S_IMODE(st.st_mode):04o} {st.st_size} {seconds:.17g}\n"
+        self.compare(["stat", "/bulk"], row.encode("ascii"))
 
     def test_collision_refusal(self):
         # Deliberately outside the parity domain. No verified replica checksums.
