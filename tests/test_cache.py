@@ -1430,6 +1430,27 @@ class TestCacheAccounting(unittest.TestCase):
             writer.join(timeout=5.0)
         self.assertEqual(errors, [])
 
+    def _gated_growth(self, virtual_path):
+        """An empty member file that grows by one block on the first copy."""
+        source = self.backend_dir / virtual_path.lstrip("/")
+        source.touch()
+        os.utime(source, (1_000_000_000, 1_000_000_000))
+        copying, grow = threading.Event(), threading.Event()
+        self.addCleanup(grow.set)
+        payload = b"g" * self.cache_manager.block_size
+
+        class GrowingBackend(LocalBackend):
+            def copy_to_local(self, virtual_path, local_path):
+                if not copying.is_set():
+                    copying.set()
+                    assert grow.wait(10.0)
+                    source.write_bytes(payload)
+                    os.utime(source, (1_100_000_000, 1_100_000_000))
+                return super().copy_to_local(virtual_path, local_path)
+
+        backend = GrowingBackend("member", str(self.backend_dir))
+        return backend, backend.stat(virtual_path), copying, grow
+
     def test_the_victim_prefix_that_covers_the_allowance_too_is_taken(self):
         manager = self.cache_manager
         block = manager.block_size
@@ -1534,8 +1555,11 @@ class TestCacheAccounting(unittest.TestCase):
                 with patch.object(manager, "_lock", ObservedLock()), \
                         patch.object(manager, "_unlink_eviction_victim", side_effect=unlink):
                     if finishing:
-                        (self.backend_dir / "grown").write_bytes(b"g" * block)
-                        self.assertTrue(manager.fetch_into_cache(self.backend, "/grown", self.cache_dir / "grown"))
+                        source = self.backend_dir / "grown"
+                        source.write_bytes(b"g" * block)
+                        self.assertTrue(manager.fetch_into_cache(
+                            self.backend, "/grown", self.cache_dir / "grown", member_stat=source.stat(),
+                        ))
                     else:
                         with self._partial("stream") as (_, fd):
                             self.assertTrue(manager.write_streaming_chunk(fd, 0, b"x"))
@@ -1604,14 +1628,17 @@ class TestCacheAccounting(unittest.TestCase):
         manager.max_size_bytes += free_after_retry * block
         destination = self.cache_dir / "grown"
         payload = b"g" * block
-        (self.backend_dir / "grown").write_bytes(payload)
+        source = self.backend_dir / "grown"
+        source.write_bytes(payload)
         waiting = threading.Event()
         outcomes = []
         real_wait = manager._settled.wait
 
         def fetch():
             try:
-                outcomes.append(manager.fetch_into_cache(self.backend, "/grown", destination))
+                outcomes.append(manager.fetch_into_cache(
+                    self.backend, "/grown", destination, member_stat=source.stat(),
+                ))
             except OSError as exc:
                 outcomes.append(exc)
 
@@ -1662,7 +1689,9 @@ class TestCacheAccounting(unittest.TestCase):
                 self.assertTrue(retrying.wait(5.0))
                 self.assertFalse(temp.exists())
                 self.assertEqual(manager.get_free_space_needed(block), block)
-                self.assertTrue(manager.fetch_into_cache(self.backend, "/grown", self.cache_dir / "grown"))
+                self.assertTrue(manager.fetch_into_cache(
+                    self.backend, "/grown", self.cache_dir / "grown", member_stat=source.stat(),
+                ))
                 self.assertFalse(victim.exists())
                 self.assertTrue(second.exists())
                 self.assertIsNone(manager._shortfall)
@@ -1791,12 +1820,14 @@ class TestCacheAccounting(unittest.TestCase):
         block = manager.block_size
         copying, grow, waiting = threading.Event(), threading.Event(), threading.Event()
         self.addCleanup(grow.set)
+        source = self.backend_dir / "grown"
+        source.write_bytes(b"g" * block)
 
         class GrowingBackend(LocalBackend):
             def copy_to_local(self, virtual_path, local_path):
                 copying.set()
                 assert grow.wait(10.0)
-                Path(local_path).write_bytes(b"g" * block)
+                super().copy_to_local(virtual_path, local_path)
 
         backend = GrowingBackend("member", str(self.backend_dir))
         destination = self.cache_dir / "grown"
@@ -1805,7 +1836,10 @@ class TestCacheAccounting(unittest.TestCase):
 
         def fetch():
             try:
-                outcome.append(manager.fetch_into_cache(backend, "/grown", destination, expected_size=0))
+                # Exercise post-copy excess admission with real version evidence.
+                outcome.append(manager.fetch_into_cache(
+                    backend, "/grown", destination, member_stat=source.stat(), expected_size=0,
+                ))
             except OSError as exc:
                 outcome.append(exc.errno)
 
@@ -1854,23 +1888,13 @@ class TestCacheAccounting(unittest.TestCase):
         kept."""
         manager = self.cache_manager
         manager.ALLOWANCE_WAIT_SECONDS = 0.2
-        block = manager.block_size
-        copying, grow = threading.Event(), threading.Event()
-        self.addCleanup(grow.set)
-
-        class GrowingBackend(LocalBackend):
-            def copy_to_local(self, virtual_path, local_path):
-                copying.set()
-                assert grow.wait(10.0)
-                Path(local_path).write_bytes(b"g" * block)
-
-        backend = GrowingBackend("member", str(self.backend_dir))
+        backend, probe, copying, grow = self._gated_growth("/grown")
         outcome = []
 
         def fetch():
             try:
-                manager.fetch_into_cache(backend, "/grown", self.cache_dir / "grown",
-                                         expected_size=0)
+                manager.fetch_into_cache(backend, "/grown", self.cache_dir / "grown", probe,
+                                         expected_size=0, bound_size=0)
                 outcome.append(None)
             except OSError as exc:
                 outcome.append(exc.errno)
@@ -1878,8 +1902,10 @@ class TestCacheAccounting(unittest.TestCase):
         fetching = threading.Thread(target=fetch)
         victim, writer, gate, errors = self._full_with_victim(
             1, before_write=lambda: (fetching.start(), self.assertTrue(copying.wait(5.0))))
-        grow.set()
-        fetching.join(timeout=5.0)
+        with patch.object(manager._settled, "wait", wraps=manager._settled.wait) as wait:
+            grow.set()
+            fetching.join(timeout=5.0)
+        wait.assert_called()
         self.assertEqual(outcome, [errno.ENOSPC])
         self.assertTrue(victim.exists())
         self.assertFalse((self.cache_dir / "grown").exists())
@@ -1926,22 +1952,14 @@ class TestCacheAccounting(unittest.TestCase):
         the victim its own growth needs."""
         manager = self.cache_manager
         block = manager.block_size
-        copying, grow = threading.Event(), threading.Event()
-        self.addCleanup(grow.set)
-
-        class GrowingBackend(LocalBackend):
-            def copy_to_local(self, virtual_path, local_path):
-                copying.set()
-                assert grow.wait(10.0)
-                Path(local_path).write_bytes(b"g" * block)
-
-        backend = GrowingBackend("member", str(self.backend_dir))
+        backend, probe, copying, grow = self._gated_growth("/grown")
         outcome = []
 
         def fetch():
             try:
                 outcome.append(manager.fetch_into_cache(
-                    backend, "/grown", self.cache_dir / "grown", expected_size=0))
+                    backend, "/grown", self.cache_dir / "grown", probe,
+                    expected_size=0, bound_size=0))
             except OSError as exc:
                 outcome.append(exc.errno)
 
@@ -1969,21 +1987,15 @@ class TestCacheAccounting(unittest.TestCase):
     def _copy_waiting_for_allowance(self, expected_size, grows):
         """A whole copy refused only for a pending allowance, waiting in
         _admit_whole_copy (at the reservation, or at its growth check when
-        `grows`). Returns (fetching thread, outcome list, copied list,
+        `grows`). Returns (fetching thread, outcome list, copy spy,
         victim, writer, gate, errors)."""
         manager = self.cache_manager
-        block = manager.block_size
-        copied, grow = [], threading.Event()
-        self.addCleanup(grow.set)
-
-        class Backend(LocalBackend):
-            def copy_to_local(self, virtual_path, local_path):
-                copied.append(1)
-                if grows:
-                    assert grow.wait(10.0)
-                Path(local_path).write_bytes(b"g" * block)
-
-        backend = Backend("member", str(self.backend_dir))
+        if grows:
+            backend, probe, copying, grow = self._gated_growth("/won")
+        else:
+            (self.backend_dir / "won").write_bytes(b"g" * expected_size)
+            backend = self.backend
+            probe = backend.stat("/won")
         outcome, waiting = [], threading.Event()
         real_wait = manager._settled.wait
 
@@ -1994,16 +2006,20 @@ class TestCacheAccounting(unittest.TestCase):
         def fetch():
             try:
                 outcome.append(manager.fetch_into_cache(
-                    backend, "/won", self.cache_dir / "won", expected_size=expected_size))
+                    backend, "/won", self.cache_dir / "won", probe,
+                    expected_size=expected_size, bound_size=expected_size))
             except OSError as exc:
                 outcome.append(exc.errno)
 
         patcher = patch.object(manager._settled, "wait", side_effect=noting_wait)
         patcher.start()
         self.addCleanup(patcher.stop)
+        copy = patch.object(backend, "copy_to_local", wraps=backend.copy_to_local)
+        copied = copy.start()
+        self.addCleanup(copy.stop)
         fetching = threading.Thread(target=fetch)
         if grows:
-            before = lambda: (fetching.start(), self.assertTrue(self._wait_copy(copied)))
+            before = lambda: (fetching.start(), self.assertTrue(copying.wait(5.0)))
             victim, writer, gate, errors = self._full_with_victim(1, before_write=before)
             grow.set()
         else:
@@ -2012,17 +2028,10 @@ class TestCacheAccounting(unittest.TestCase):
         self.assertTrue(waiting.wait(5.0))
         return fetching, outcome, copied, victim, writer, gate, errors
 
-    @staticmethod
-    def _wait_copy(copied):
-        deadline = time.monotonic() + 5.0
-        while not copied and time.monotonic() < deadline:
-            time.sleep(0.01)
-        return bool(copied)
-
     def test_a_winner_installed_while_a_grown_copy_waits_keeps_the_victim(self):
         """Another fill installs the file while the grown copy waits for an
-        allowance; its retry sees the winner and goes straight to the
-        no-replace link, which keeps it: no eviction for a losing copy."""
+        allowance; admission sees the winner and returns without another
+        transfer or an eviction."""
         fetching, outcome, copied, victim, writer, gate, errors = \
             self._copy_waiting_for_allowance(0, grows=True)
         (self.cache_dir / "won").write_bytes(b"winner")
@@ -2031,6 +2040,7 @@ class TestCacheAccounting(unittest.TestCase):
         writer.join(timeout=5.0)
         self.assertEqual(errors, [])
         self.assertEqual(outcome, [False])
+        copied.assert_called_once()
         self.assertTrue(victim.exists())
         self.assertEqual((self.cache_dir / "won").read_bytes(), b"winner")
 
@@ -2044,7 +2054,7 @@ class TestCacheAccounting(unittest.TestCase):
         writer.join(timeout=5.0)
         self.assertEqual(errors, [])
         self.assertEqual(outcome, [False])
-        self.assertEqual(copied, [])
+        copied.assert_not_called()
         self.assertTrue(victim.exists())
 
     def _shortfall_cache(self):
@@ -2141,7 +2151,8 @@ class TestCacheAccounting(unittest.TestCase):
         backend_file = self.backend_dir / "copy.bin"
         backend_file.write_bytes(b"c" * block)
         self.assertTrue(manager.fetch_into_cache(
-            self.backend, "/copy.bin", self.cache_dir / "copy.bin", expected_size=block))
+            self.backend, "/copy.bin", self.cache_dir / "copy.bin", self.backend.stat("/copy.bin"),
+            expected_size=block, bound_size=block))
         gate.set()
         writer.join(timeout=5.0)
         self.assertEqual(errors, [])
@@ -2195,6 +2206,381 @@ class _GatedBackend(LocalBackend):
             if self.fail:
                 raise OSError("member went away mid-transfer")
             f.write(data[len(data) // 2:])
+
+
+class TestBoundedCopy(unittest.TestCase):
+    """CTO-208-BOUNDED: a capped copy_to_local reads one open of the source
+    and stops at the cap, however fast a writer appends (here after every
+    chunk read, with the producer capped at a guard)."""
+
+    CAP, GUARD = 40, 10_000
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+
+    def appending_reader(self, read, append):
+        """read() that appends to the source after every chunk it returns."""
+        appended = []
+
+        def read_and_grow(n):
+            data = read(n)
+            if sum(appended) < self.GUARD:
+                appended.append(append())
+            return data
+        return read_and_grow
+
+    def check(self, bound, dst):
+        self.assertTrue(bound.grew)
+        self.assertLessEqual(bound.written, self.CAP)
+        self.assertLessEqual(bound.read, self.CAP + 1)
+        self.assertEqual(dst.stat().st_size, self.CAP)
+
+    def test_local_member_copy_stops_at_the_cap(self):
+        from storage.backends import base, local
+        root = self.temp_dir / "member"
+        root.mkdir()
+        src = root / "f.log"
+        src.write_bytes(b"x" * self.CAP)
+        backend = LocalBackend("m", str(root))
+        real_stream = local.copy_bounded_stream
+
+        def stream(read, write, bound):
+            def append():
+                with open(src, "ab") as f:
+                    f.write(b"+" * 7)
+                return 7
+            return real_stream(self.appending_reader(read, append), write, bound)
+
+        dst = self.temp_dir / "copy"
+        with patch.object(base, "COPY_CHUNK", 8), patch.object(local, "copy_bounded_stream", stream), \
+                base.bounded_copy(self.CAP) as bound:
+            backend.copy_to_local("/f.log", dst)
+        self.check(bound, dst)
+        self.assertEqual(dst.read_bytes(), b"x" * self.CAP)
+
+    def test_ssh_member_copy_stops_at_the_cap(self):
+        from types import SimpleNamespace
+        from storage.backends import base
+        from storage.backends.ssh import SSHBackend
+        data = bytearray(b"y" * self.CAP)
+        offset = {"at": 0}
+
+        class GrowingRemote:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n):
+                chunk = bytes(data[offset["at"]:offset["at"] + n])
+                offset["at"] += len(chunk)
+                return chunk
+
+            def prefetch(self, file_size=None, max_concurrent_requests=None):
+                prefetches.append(file_size)
+
+            def stat(self):
+                return SimpleNamespace(st_size=len(data), st_mtime=2.0)
+
+        prefetches = []
+        remote = GrowingRemote()
+        requested = []
+        read = remote.read
+
+        def recorded(n):
+            requested.append(n)
+            return read(n)
+        remote.read = self.appending_reader(recorded, lambda: data.extend(b"+" * 7) or 7)
+        sftp = SimpleNamespace(open=lambda path, mode: remote,
+                               get=lambda *a: self.fail("an unbounded get"))
+        backend = SSHBackend.__new__(SSHBackend)
+        backend._resolve_path = lambda path: "/remote" + path
+        backend.sftp_operation_timeout = 1.0
+        backend._with_sftp = lambda what, path, fn, **kw: fn(sftp)
+        dst = self.temp_dir / "copy"
+        with patch.object(base, "COPY_CHUNK", 8), base.bounded_copy(self.CAP) as bound:
+            backend.copy_to_local("/f.log", dst)
+        self.check(bound, dst)
+        # Read-ahead queued for the cap only, never for an open-ended size,
+        # and no more than the cap requested before the one-byte probe.
+        self.assertEqual(prefetches, [self.CAP])
+        self.assertEqual(sum(requested[:-1]), self.CAP)
+        self.assertEqual(requested[-1], 1)
+        # The open handle's own attributes are the copy's evidence (S4).
+        self.assertEqual([st.st_mtime for st in bound.source_stats], [2.0])
+
+    def test_ssh_copy_is_not_replayed_after_the_source_opened(self):
+        from types import SimpleNamespace
+        from storage.backends import base
+        from storage.backends.ssh import SSHBackend
+        opens = []
+
+        class Dropping:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def prefetch(self, file_size=None, max_concurrent_requests=None):
+                pass
+
+            def read(self, n):
+                raise ConnectionResetError("connection dropped mid-copy")
+
+        sftp = SimpleNamespace(open=lambda path, mode: opens.append(path) or Dropping())
+        backend = SSHBackend.__new__(SSHBackend)
+        backend._resolve_path = lambda path: "/remote" + path
+        backend.sftp_operation_timeout = 1.0
+
+        def with_sftp(what, path, fn, retry=False, **kw):
+            # As _with_sftp: with retry, a connection error runs fn again.
+            for attempt in range(2 if retry else 1):
+                try:
+                    return fn(sftp)
+                except ConnectionResetError:
+                    if not retry or attempt:
+                        raise
+        backend._with_sftp = with_sftp
+        with base.bounded_copy(self.CAP), self.assertRaises(ConnectionResetError):
+            backend.copy_to_local("/f.log", self.temp_dir / "copy")
+        self.assertEqual(len(opens), 1)
+
+    def test_local_copy_refuses_a_fifo_without_blocking(self):
+        from storage.backends import base
+        root = self.temp_dir / "member"
+        root.mkdir()
+        os.mkfifo(root / "f.log")  # the name became a FIFO after the probe
+        result = {}
+
+        def copy():
+            try:
+                with base.bounded_copy(self.CAP):
+                    LocalBackend("m", str(root)).copy_to_local("/f.log", self.temp_dir / "copy")
+            except OSError as exc:
+                result["errno"] = exc.errno
+
+        worker = threading.Thread(target=copy, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the copy blocked on a FIFO")
+        self.assertEqual(result.get("errno"), errno.EINVAL)
+
+    def test_a_source_of_exactly_the_cap_copies_whole(self):
+        from storage.backends import base
+        root = self.temp_dir / "member"
+        root.mkdir()
+        (root / "f.log").write_bytes(b"z" * self.CAP)
+        dst = self.temp_dir / "copy"
+        with base.bounded_copy(self.CAP) as bound:
+            LocalBackend("m", str(root)).copy_to_local("/f.log", dst)
+        self.assertFalse(bound.grew)
+        self.assertEqual(dst.read_bytes(), b"z" * self.CAP)
+
+    def test_a_member_that_cannot_bound_its_copy_gives_eagain(self):
+        state = StateManager(str(self.temp_dir / "state.db"))
+        self.addCleanup(state.close)
+        cache = CacheManager(self.temp_dir / "cache", state, 10_000)
+        backend = LocalBackend("m", str(self.temp_dir))
+        (self.temp_dir / "f.log").write_bytes(b"abc")
+        with patch.object(LocalBackend, "supports_bounded_copy", False), \
+                patch.object(backend, "copy_to_local",
+                             side_effect=AssertionError("an unbounded copy")):
+            self.assertFalse(cache.cache_file("/f.log", backend))
+        self.assertEqual(cache.take_fill_errno(), errno.EAGAIN)
+
+    def test_local_fill_rejects_a_ctime_only_change(self):
+        from storage.backends import local
+
+        state = StateManager(str(self.temp_dir / "state.db"))
+        self.addCleanup(state.close)
+        cache = CacheManager(self.temp_dir / "cache", state, 10_000)
+        backend = LocalBackend("m", str(self.temp_dir))
+        real_fstat, real_stat = os.fstat, backend.stat
+        real_stream, real_copy = local.copy_bounded_stream, backend.copy_to_local
+
+        for before_close in (True, False):
+            with self.subTest(before_closing_fstat=before_close):
+                path = f"/source-{before_close}.bin"
+                source = self.temp_dir / path.lstrip("/")
+                source.write_bytes(b"original")
+                initial = source.stat()
+                ctime_ns = 1_700_000_000_000_000_000
+
+                def versioned(st):
+                    # Keep the observations one nanosecond apart even on a
+                    # filesystem whose clock has not ticked during the test.
+                    return os.stat_result(st, {
+                        "st_atime_ns": st.st_atime_ns, "st_mtime_ns": st.st_mtime_ns,
+                        "st_ctime": 1_700_000_000.0, "st_ctime_ns": ctime_ns,
+                    })
+
+                def source_fstat(fd):
+                    st = real_fstat(fd)
+                    if (st.st_dev, st.st_ino) == (initial.st_dev, initial.st_ino):
+                        return versioned(st)
+                    return st
+
+                def rewrite():
+                    nonlocal ctime_ns
+                    source.write_bytes(b"newbytes")
+                    os.utime(source, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+                    ctime_ns += 1
+
+                def stream(read, write, bound):
+                    real_stream(read, write, bound)
+                    if before_close:
+                        rewrite()
+
+                def copy(source_path, dest):
+                    real_copy(source_path, dest)
+                    if not before_close:
+                        rewrite()
+
+                with patch.object(os, "fstat", side_effect=source_fstat), \
+                        patch.object(backend, "stat", side_effect=lambda p: versioned(real_stat(p))), \
+                        patch.object(local, "copy_bounded_stream", side_effect=stream), \
+                        patch.object(backend, "copy_to_local", side_effect=copy) as copies:
+                    self.assertFalse(cache.cache_file(path, backend))
+                self.assertEqual(cache.take_fill_errno(), errno.EAGAIN)
+                self.assertEqual(copies.call_count, 1)
+                self.assertEqual(source.read_bytes(), b"newbytes")
+                self.assertFalse(cache.get_cache_path(path).exists())
+
+
+class TestConfirmedLargerRetryBudget(unittest.TestCase):
+    """A full fill whose member is confirmed to have grown is fetched again
+    only after raising the physical reservation and logical transfer cap."""
+
+    def make(self, blocks):
+        self.temp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.temp_dir, True)
+        cache_dir = Path(self.temp_dir) / "cache"
+        backend_dir = Path(self.temp_dir) / "backend"
+        cache_dir.mkdir()
+        backend_dir.mkdir()
+        state = StateManager(str(Path(self.temp_dir) / "state.db"))
+        self.addCleanup(state.close)
+        self.cache = CacheManager(cache_dir, state, 0)
+        block = self.cache.block_size
+        self.cache.max_size_bytes = blocks * block
+        self.backend = LocalBackend("backend", str(backend_dir))
+        self.source = backend_dir / "f.bin"
+        self.source.write_bytes(b"x" * 100)
+        self.cache_dir = cache_dir
+        copy = self.backend.copy_to_local
+        self.reserved_during = []
+
+        def grows_once(path, temp):
+            self.reserved_during.append(self.reservation())
+            if len(self.reserved_during) == 1:
+                self.source.write_bytes(b"y" * (self.cache.block_size + 100))  # after the probe: larger
+            copy(path, temp)
+
+        return patch.object(self.backend, "copy_to_local", side_effect=grows_once)
+
+    def reservation(self):
+        from storage.backends.base import current_copy_bound
+
+        bound = current_copy_bound()
+        return sum(self.cache._whole_file_temps.values()), bound.cap if bound else None
+
+    def test_confirmed_larger_retry_reserves_the_difference(self):
+        with self.make(blocks=3):
+            self.assertTrue(self.cache.cache_file("/f.bin", self.backend))
+        self.assertEqual(self.reserved_during, [(self.cache.block_size, 100),
+                                               (2 * self.cache.block_size, self.cache.block_size + 100)])
+        self.assertEqual(self.cache._whole_file_temps, {})
+        self.assertEqual(self.cache.get_cache_path("/f.bin").read_bytes(), b"y" * (self.cache.block_size + 100))
+
+    def probe_then(self, after):
+        """Member stat: a probe of the original 100 bytes, then after(path)."""
+        from types import SimpleNamespace
+        real, seen = self.backend.stat, []
+
+        def stats(path):
+            seen.append(path)
+            if len(seen) == 1:
+                st = real(path)
+                return SimpleNamespace(st_size=100, st_mtime=st.st_mtime, st_mode=st.st_mode)
+            return after(path)
+        return patch.object(self.backend, "stat", side_effect=stats)
+
+    def test_confirmed_larger_retry_reserves_the_newer_stats_size(self):
+        # The member grows after the first copy: the retry is reserved for
+        # the newer stat's size, not for what the first transfer was.
+        with self.make(blocks=3):
+            real_copy = LocalBackend.copy_to_local.__get__(self.backend)
+            calls = []
+
+            def grows_after(path, temp):
+                calls.append(self.reservation())
+                real_copy(path, temp)
+                if len(calls) == 1:
+                    self.source.write_bytes(b"y" * (self.cache.block_size + 100))
+
+            with patch.object(self.backend, "copy_to_local", side_effect=grows_after):
+                self.assertTrue(self.cache.cache_file("/f.bin", self.backend))
+        self.assertEqual(calls, [(self.cache.block_size, 100),
+                                 (2 * self.cache.block_size, self.cache.block_size + 100)])
+        self.assertEqual(self.cache._whole_file_temps, {})
+
+    def test_confirmed_larger_retry_needs_a_newer_token(self):
+        # CHANGED (the transfer is another size) and the stat after it has no
+        # token (it failed, or reports a size but no mtime): nothing to retry
+        # against, so no retry and nothing installed.
+        from types import SimpleNamespace
+
+        def fails(path):
+            raise OSError(5, "stat failed")
+        for after in (fails, lambda path: SimpleNamespace(st_size=400)):
+            with self.subTest(after=after):
+                with self.make(blocks=3), self.probe_then(after):
+                    self.assertFalse(self.cache.cache_file("/f.bin", self.backend))
+                self.assertEqual(self.reserved_during, [(self.cache.block_size, 100)])
+                self.assertEqual(self.cache._whole_file_temps, {})
+                self.assertFalse(self.cache.get_cache_path("/f.bin").exists())
+
+    def test_confirmed_larger_retry_that_changes_again_fails(self):
+        # The retry's probe is the newer stat (400 bytes, reserved); its
+        # transfer then finds another size again: never installed.
+        with self.make(blocks=3):
+            copy = self.backend.copy_to_local.side_effect
+
+            def grows_twice(path, temp):
+                if len(self.reserved_during) == 1:
+                    self.source.write_bytes(b"z" * (self.cache.block_size + 200))
+                copy(path, temp)
+
+            with patch.object(self.backend, "copy_to_local", side_effect=grows_twice):
+                self.assertFalse(self.cache.cache_file("/f.bin", self.backend))
+        self.assertEqual(self.reserved_during, [(self.cache.block_size, 100),
+                                               (2 * self.cache.block_size, self.cache.block_size + 100)])
+        self.assertEqual(self.cache._whole_file_temps, {})
+        self.assertFalse(self.cache.get_cache_path("/f.bin").exists())
+
+    def test_confirmed_larger_retry_without_a_probe_never_installs_another_size(self):
+        # No probe, and the stat after the copy reports another size.
+        from types import SimpleNamespace
+        with self.make(blocks=3):
+            with patch.object(self.backend, "stat", side_effect=lambda path: SimpleNamespace(
+                    st_size=999, st_mtime=1.0)):
+                with self.assertRaises(OSError):
+                    self.cache.fetch_into_cache(self.backend, "/f.bin",
+                                                self.cache.get_cache_path("/f.bin"), None)
+        self.assertEqual(len(self.reserved_during), 1)  # one transfer, no retry
+        self.assertFalse(self.cache.get_cache_path("/f.bin").exists())
+
+    def test_confirmed_larger_retry_fails_when_it_cannot_reserve(self):
+        with self.make(blocks=1), self.assertRaises(OSError) as refused:
+            self.cache.cache_file("/f.bin", self.backend)
+        self.assertEqual(refused.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.reserved_during, [(self.cache.block_size, 100)])  # no second transfer
+        self.assertEqual(self.cache._whole_file_temps, {})
+        self.assertFalse(self.cache.get_cache_path("/f.bin").exists())
+        self.assertEqual(sorted(p.name for p in self.cache_dir.rglob(f"*{PARTIAL_SUFFIX}")), [])
 
 
 class TestFetchThroughTempFile(unittest.TestCase):
@@ -2388,32 +2774,38 @@ class TestFetchThroughTempFile(unittest.TestCase):
         self.assertEqual(manager.get_total_cache_size(), block)
 
     def test_a_grown_copy_that_exactly_fits_is_installed(self):
-        """The growth check counts the finished copy by its measured data
-        blocks, the measure the total then charges, not by its allocation
-        (which here includes an external xattr block)."""
+        """A bounded retry for the larger version fits exactly by logical
+        size. The installed copy is charged for its measured data blocks,
+        even when its allocation includes an external xattr block."""
         manager = self.cache_manager
         block = manager.block_size
         manager.max_size_bytes = 2 * block
         reported = _ReportedBlocks()
 
-        class SparseBackend(LocalBackend):
-            def copy_to_local(self, virtual_path, local_path):
-                with open(local_path, "wb") as f:
-                    f.write(b"d" * block)
-                    f.seek(3 * block)
-                    f.write(b"e" * block)
+        source = self.backend_dir / "f.bin"
+        source.write_bytes(b"d" * block)
+        os.utime(source, (1_000_000_000, 1_000_000_000))
+        backend = LocalBackend("backend", str(self.backend_dir))
+        copy = backend.copy_to_local
+
+        def grow_then_copy(virtual_path, local_path):
+            if source.stat().st_size == block:
+                with source.open("ab") as stream:
+                    stream.write(b"e" * block)
+                os.utime(source, (1_100_000_000, 1_100_000_000))
+            copy(virtual_path, local_path)
+            if local_path.stat().st_size == 2 * block:
                 # Two data blocks, three allocated (one for an xattr).
                 reported.set(local_path, 3 * block)
 
-        backend = SparseBackend("backend", str(self.backend_dir))
-        with reported:
-            self.assertTrue(manager.fetch_into_cache(
-                backend, "/f.bin", self.cache_path, expected_size=block))
+        with reported, patch.object(backend, "copy_to_local", side_effect=grow_then_copy) as copies:
+            self.assertEqual(manager.cache_file_result("/f.bin", backend).name, "INSTALLED")
+            self.assertEqual(copies.call_count, 2)
             self.assertEqual(manager.get_total_cache_size(), 2 * block)
             manager.mark_cache_size_dirty()
             self.assertEqual(manager.get_total_cache_size(), 2 * block)
         self.assertEqual(self._partials(), [])
-        self.assertEqual(os.path.getsize(self.cache_path), 4 * block)
+        self.assertEqual(self.cache_path.read_bytes(), b"d" * block + b"e" * block)
 
     def test_no_room_for_a_copy_raises_enospc_before_downloading(self):
         manager = self.cache_manager
