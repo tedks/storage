@@ -5,8 +5,8 @@ type: task
 component: default
 release:
 reporter: Ted Smith <tedks@riseup.net>
-status: unstarted
-disposition:
+status: closed
+disposition: fixed
 creation_time: 2026-12-24T04:45:53-00:00
 references: []
 log_events:
@@ -18,5 +18,10 @@ log_events:
   who: Ted Smith
   what: blocked by gh-222-stat
   comment: ""
+- time: 2026-12-24T04:46:24-00:00
+  who: Ted Smith
+  what: 'closed: fixed'
+  comment: 'PR #225 verified both outputs. PR #226 separated the rollover fixture
+    and documented the coarse filesystem limit.'
 blocked_by:
 - gh-222-stat
