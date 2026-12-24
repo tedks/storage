@@ -69,6 +69,25 @@ go to the adapter as arguments.
 
 ## Running it
 
+Build both entry points and run them on a disposable relative path.
+Keep the adapter executable and its Bazel runfiles together.
+
+```bash
+nix develop .#ocaml --command bazel build --action_env=STORAGE_OCAML_PATH \
+  //ocaml/storage_info:storage_info //ocaml/differential:storage_info_decoder
+(
+  set -eu
+  cli="$PWD/bazel-bin/ocaml/storage_info/storage_info"
+  export STORAGE_INFO_XATTR_DECODER="$PWD/bazel-bin/ocaml/differential/storage_info_decoder"
+  scratch=$(mktemp -d)
+  cd "$scratch"
+  touch sample
+  "$cli" sample
+  unlink sample
+  rmdir "$scratch"
+)
+```
+
 The characterization needs only this tree:
 
 ```bash

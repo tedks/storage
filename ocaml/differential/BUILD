@@ -84,3 +84,28 @@ py_test(
         "@pypi//click",
     ],
 )
+
+py_binary(
+    name = "storage_info_decoder",
+    srcs = ["xattr_yaml_decoder.py"],
+    legacy_create_init = 0,
+    main = "xattr_yaml_decoder.py",
+    tags = ["manual", "no-remote"],
+    deps = ["//storage:storage_core"],
+)
+
+py_test(
+    name = "info_launch_test",
+    srcs = ["info_launch_test.py"],
+    args = [
+        "$(rootpath //ocaml/storage_info:storage_info)",
+        "$(rootpath :storage_info_decoder)",
+    ],
+    data = [
+        ":storage_info_decoder",
+        "//ocaml/storage_info:storage_info",
+    ],
+    env_inherit = ["FUSE_LIBRARY_PATH"],
+    legacy_create_init = 0,
+    tags = ["manual", "no-remote"],
+)
