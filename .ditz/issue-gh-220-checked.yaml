@@ -1,0 +1,16 @@
+id: gh-220-checked
+title: Verify a Linux EIO after a real directory entry and close the failed scan
+desc: ""
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-24T04:45:53-00:00
+references: []
+log_events:
+- time: 2026-12-24T04:45:53-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
