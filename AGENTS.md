@@ -23,6 +23,8 @@ agent genuinely needs divergent instructions.
 
 ## Project structure
 
+- `ocaml/` - opt-in probes and isolated comparisons with Python. See
+  [the build notes](ocaml/BUILDING.md) for the separate Bazel targets.
 - `storage/` - the Python package: FUSE filesystem (`fs.py`), SQLite
   operational index (`state.py`), cache and cache-metadata xattrs
   (`cache.py`, `cache_metadata.py`), replication and sync workers, CLI
