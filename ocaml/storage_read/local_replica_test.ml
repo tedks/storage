@@ -56,6 +56,24 @@ let test_generation root =
         (R.read_range old 0L max_int = "old\000bytes");
       check "one-shot resolves anew" (R.read root "/current" 0L 9 = "new"))
 
+let test_stream root data =
+  let path = Filename.concat root "stream" in
+  let replacement = path ^ "-new" in
+  let put name bytes = Out_channel.with_open_bin name (fun out -> output_string out bytes) in
+  put path data;
+  put replacement "fresh";
+  let seen = Buffer.create 0 in
+  R.iter_chunks root "/stream" (fun bytes ->
+      check "nonempty bounded chunk" (String.length bytes > 0 && String.length bytes <= 65536);
+      if Buffer.length seen = 0 then Unix.rename replacement path;
+      Buffer.add_string seen bytes);
+  check "stream held old descriptor" (Buffer.contents seen = data);
+  check "next open sees new file" (R.read root "/stream" 0L 10 = "fresh");
+  R.iter_chunks root "/sub/.hidden" (fun _ -> failwith "empty file emitted bytes");
+  put path data;
+  expect_error "truncated stream" Unix.EIO (fun () ->
+      R.iter_chunks root "/stream" (fun _ -> Unix.truncate path 0))
+
 let test_lifetime root =
   (* Linux open returns the lowest free fd. In this single-threaded test
      observe that slot directly, so merely invalidating a leaked fd fails. *)
@@ -156,6 +174,7 @@ let () =
   expect_error "root ancestor link" Unix.ELOOP
     (fun () -> R.stat (root ^ "/alias/data") "/");
   expect_error "special file" Unix.EINVAL (fun () -> stat "/pipe");
+  test_stream root data;
   test_generation root;
   test_lifetime root;
   test_range_bounds root high;

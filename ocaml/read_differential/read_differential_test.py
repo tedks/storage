@@ -25,6 +25,7 @@ class Differential(read_fixture.ReadCases):
         (self.roots[1] / "shared" / "z").write_bytes(b"also")
         self.compare(["read", "/shared/z", "0", "4"], b"", errno.EEXIST)
         self.compare(["list", "/shared"], b"", errno.EEXIST)
+        self.compare(["stat", "/shared/z"], b"", errno.EEXIST)
 
     def test_ambiguous_ancestor(self):
         (self.roots[1] / "empty").write_bytes(b"other")
@@ -35,6 +36,25 @@ class Differential(read_fixture.ReadCases):
         self.roots.append(self.roots[0] / "nonexistent")
         self.compare(["list", "/"], b"", errno.ENOENT)
         self.compare(["read", "/bulk", "0", "1"], b"", errno.ENOENT)
+
+    def test_cat_large(self):
+        # More than one maximum range, with an unaligned tail.
+        data = bytes(range(256)) * 65536 + b"end"
+        (self.roots[1] / "large").write_bytes(data)
+        self.compare(["cat", "/large"], data)
+
+    def test_cat_output_failure(self):
+        with open("/dev/full", "wb") as sink:
+            result = subprocess.run([self.binary, "cat", "/bulk", *self.roots],
+                                    stdout=sink, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(result.stderr.startswith(b"storage_read: "), result.stderr)
+
+    def test_cat_errors(self):
+        self.compare(["cat", "/shared"], b"", errno.EISDIR)
+        self.compare(["cat", "/absent"], b"", errno.ENOENT)
+        (self.roots[0] / "bulk").touch()
+        self.compare(["cat", "/bulk"], b"", errno.EEXIST)
 
     def test_extreme_eof(self):
         for count in ("0", "1"):
@@ -50,6 +70,8 @@ class Differential(read_fixture.ReadCases):
 
     def test_usage(self):
         usage = (b"usage: storage_read list PATH ROOT...\n"
+                 b"       storage_read stat PATH ROOT...\n"
+                 b"       storage_read cat PATH ROOT...\n"
                  b"       storage_read read PATH OFFSET COUNT ROOT...\n")
         for args in (["list", "/../shared"], ["read", "/bulk", "0", "16777217"],
                      ["read", "/bulk", "-1", "1"], ["list", "relative"]):
