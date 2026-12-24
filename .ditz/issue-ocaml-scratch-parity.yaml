@@ -1,0 +1,17 @@
+id: ocaml-scratch-parity
+title: OCaml scratch parity for read-only exclusive creation, partial errors, preflight
+  and cleanup
+desc: ""
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-24T18:02:05-00:00
+references: []
+log_events:
+- time: 2026-12-24T18:02:05-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
