@@ -1,0 +1,16 @@
+id: gh-220
+title: Require error-aware directory enumeration
+desc: https://github.com/tedks/storage/issues/220
+type: task
+component: default
+release:
+reporter: Ted Smith <tedks@riseup.net>
+status: unstarted
+disposition:
+creation_time: 2026-12-24T04:45:52-00:00
+references: []
+log_events:
+- time: 2026-12-24T04:45:52-00:00
+  who: Ted Smith
+  what: created
+  comment: ""
